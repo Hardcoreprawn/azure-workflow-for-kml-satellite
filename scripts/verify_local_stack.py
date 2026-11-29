@@ -425,19 +425,47 @@ def _verify_api_identity_without_org(client: httpx.Client, *, api_base: str, tok
         raise ValueError("Wrong-user verifier token must not belong to an organization")
 
 
-def _export_access_denied(
+def _is_canonical_run_denial(response: httpx.Response, expected_message: str) -> bool:
+    if response.status_code != 404:
+        return False
+    content_type = response.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
+    if content_type != "application/json":
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload == {"error": expected_message}
+
+
+def _check_api_access_denials(
     client: httpx.Client,
     api_base: str,
     instance_id: str,
-    token: str | None = None,
-) -> int:
-    headers = _bearer_headers(token) if token else {}
-    response = client.get(
-        f"{api_base.rstrip('/')}/api/export/{instance_id}/eudr-pdf",
-        headers=headers,
-        timeout=30.0,
+    wrong_user_token: str,
+    wrong_org_token: str,
+) -> list[Result]:
+    routes = (
+        ("status", f"orchestrator/{instance_id}", "Run not found"),
+        *((fmt, f"export/{instance_id}/{fmt}", "Pipeline not found or not complete") for fmt in EXPORT_FORMATS),
     )
-    return response.status_code
+    results: list[Result] = []
+    for identity, token in (("anonymous", None), ("wrong-user", wrong_user_token), ("wrong-org", wrong_org_token)):
+        identity_results: list[Result] = []
+        for name, route, denial_message in routes:
+            response = client.get(
+                f"{api_base.rstrip('/')}/api/{route}",
+                headers=_bearer_headers(token) if token else {},
+                timeout=30.0,
+            )
+            denied = (
+                response.status_code == 401 if token is None else _is_canonical_run_denial(response, denial_message)
+            )
+            _print_result(f"{identity} {name} denied ({401 if token is None else 404})", denied)
+            identity_results.append((f"api-only:{identity}-{name}-denied", denied))
+        results.extend(identity_results)
+        results.append((f"api-only:{identity}-denied", all(ok for _, ok in identity_results)))
+    return results
 
 
 def check_api_only_journey() -> list[Result]:
@@ -546,20 +574,21 @@ def check_api_only_journey() -> list[Result]:
                 raise ValueError("Authenticated analysis history does not contain the completed submitted run")
             results.append(("api-only:submission-status-history", True))
 
-            stage = "negative access controls"
-            anonymous_status = _export_access_denied(client, api_base, upload["submissionId"])
-            wrong_user_status = _export_access_denied(client, api_base, upload["submissionId"], wrong_user_token)
-            wrong_org_status = _export_access_denied(client, api_base, upload["submissionId"], wrong_org_token)
+            stage = "wrong-org history verification"
+            wrong_org_history = _get_history(client, api_base, wrong_org_token)
+            if wrong_org_history["orgId"] != wrong_org_identity["orgId"]:
+                raise ValueError("Wrong-org history changed its organisation identity")
+            foreign_runs = wrong_org_history.get("runs")
+            if not isinstance(foreign_runs, list):
+                raise ValueError("Wrong-org history is missing its run list")
+            if any(isinstance(run, dict) and run.get("instanceId") == upload["submissionId"] for run in foreign_runs):
+                raise ValueError("Wrong-org history exposes the owner's submitted run")
+            results.append(("api-only:wrong-org-history", True))
 
-        api_results = [
-            ("api-only:anonymous-denied", anonymous_status == 401),
-            ("api-only:wrong-user-denied", _run_denial_is_hidden(wrong_user_status)),
-            ("api-only:wrong-org-denied", _run_denial_is_hidden(wrong_org_status)),
-        ]
-        _print_result("anonymous export denied (401)", api_results[0][1])
-        _print_result("wrong-user export denied", api_results[1][1])
-        _print_result("wrong-org export denied", api_results[2][1])
-        results.extend(api_results)
+            stage = "negative access controls"
+            results.extend(
+                _check_api_access_denials(client, api_base, upload["submissionId"], wrong_user_token, wrong_org_token)
+            )
 
         stage = "EUDR artifact downloads"
         results.extend(check_exports(upload["submissionId"], token=owner_token, api_base=api_base))
