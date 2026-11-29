@@ -36,6 +36,10 @@ This repository uses the following free GitHub security features:
   `@Hardcoreprawn` as the reviewer for auth, billing, ownership, workflow, and
   infrastructure paths. `pr-watchdog` highlights those changes as needing an
   owner opinion; it does not infer approval or replace the owner's merge decision.
+- **KML ingestion** — structural validation rejects DOCTYPE declarations,
+  including UTF-16 input, before geometry extraction. Validation disables entity
+  resolution, DTD loading/validation, and network access; valid UTF-16 KML remains
+  accepted.
 
 ## Open-Source Documentation Posture
 
