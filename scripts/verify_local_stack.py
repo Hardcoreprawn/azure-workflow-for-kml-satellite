@@ -46,6 +46,7 @@ from pathlib import Path
 
 import httpx
 from _azurite import AZURITE_CONN_STR
+from application_contract import decode
 from azure.storage.blob import BlobServiceClient
 from dev_event_grid_relay import _fetch_eventgrid_key
 from e2e_local import assert_pipeline_succeeded, poll_orchestration
@@ -432,7 +433,7 @@ def _is_canonical_run_denial(response: httpx.Response, expected_message: str) ->
     if content_type != "application/json":
         return False
     try:
-        payload = response.json()
+        payload = decode(response.content)
     except ValueError:
         return False
     return isinstance(payload, dict) and payload == {"error": expected_message}
@@ -581,7 +582,10 @@ def check_api_only_journey() -> list[Result]:
             foreign_runs = wrong_org_history.get("runs")
             if not isinstance(foreign_runs, list):
                 raise ValueError("Wrong-org history is missing its run list")
-            if any(isinstance(run, dict) and run.get("instanceId") == upload["submissionId"] for run in foreign_runs):
+            foreign_records = [*foreign_runs, wrong_org_history.get("activeRun")]
+            if any(
+                isinstance(run, dict) and run.get("instanceId") == upload["submissionId"] for run in foreign_records
+            ):
                 raise ValueError("Wrong-org history exposes the owner's submitted run")
             results.append(("api-only:wrong-org-history", True))
 

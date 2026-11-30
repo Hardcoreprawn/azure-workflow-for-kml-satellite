@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from verify_local_stack import EXPORT_FORMATS, summarize
 
@@ -79,13 +80,9 @@ class TestExportFormats:
         assert set(EXPORT_FORMATS) == {"eudr-pdf", "eudr-geojson", "eudr-csv"}
 
 
-def _api_denial_response(url: str, *, authenticated: bool) -> SimpleNamespace:
+def _api_denial_response(url: str, *, authenticated: bool) -> httpx.Response:
     message = "Run not found" if "/api/orchestrator/" in url else "Pipeline not found or not complete"
-    return SimpleNamespace(
-        status_code=404 if authenticated else 401,
-        headers={"content-type": "application/json"},
-        json=lambda: {"error": message},
-    )
+    return httpx.Response(404 if authenticated else 401, json={"error": message})
 
 
 def test_exports_use_authenticated_owned_run() -> None:
@@ -469,7 +466,7 @@ def api_journey_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespa
         {"orgId": "wrong-org", "runs": []},
     ]
 
-    def denied_response(url: str, **kwargs: object) -> SimpleNamespace:
+    def denied_response(url: str, **kwargs: object) -> httpx.Response:
         return _api_denial_response(url, authenticated=bool(kwargs["headers"]))
 
     with (
@@ -506,6 +503,51 @@ def test_api_journey_rejects_owner_run_in_foreign_history(api_journey_probe: Sim
 
     assert ("api-only:journey", False) in results
     assert ("api-only:wrong-org-history-verification", False) in results
+
+
+def test_api_journey_rejects_owner_active_run_in_foreign_history(api_journey_probe: SimpleNamespace) -> None:
+    api_journey_probe.histories[-1]["activeRun"] = {
+        "instanceId": "run-1",
+        "runtimeStatus": "Running",
+        "artifacts": {"manifest": "run-1/manifest.json"},
+    }
+
+    results = api_journey_probe.run()
+
+    assert ("api-only:wrong-org-history-verification", False) in results
+    assert ("api-only:journey", False) in results
+
+
+def test_api_journey_accepts_unrelated_foreign_active_run(api_journey_probe: SimpleNamespace) -> None:
+    api_journey_probe.histories[-1]["activeRun"] = {"instanceId": "foreign-run", "runtimeStatus": "Running"}
+
+    assert ("api-only:journey", True) in api_journey_probe.run()
+
+
+@pytest.mark.parametrize(
+    "route,raw",
+    [
+        (
+            "orchestrator/run-1",
+            b'{"error":{"instanceId":"run-1","artifacts":{"manifest":"run-1/manifest.json"}},"error":"Run not found"}',
+        ),
+        (
+            "export/run-1/eudr-csv",
+            b'{"error":{"instanceId":"run-1"},"error":"Pipeline not found or not complete"}',
+        ),
+    ],
+)
+def test_api_journey_rejects_duplicate_json_keys_in_foreign_404(
+    api_journey_probe: SimpleNamespace, route: str, raw: bytes
+) -> None:
+    def leaking_response(url: str, **kwargs: object) -> httpx.Response:
+        if url == f"http://orch.test/api/{route}" and kwargs["headers"] == {"Authorization": "Bearer wrong-org-token"}:
+            return httpx.Response(404, content=raw, headers={"content-type": "application/json"})
+        return api_journey_probe.denied_response(url, **kwargs)
+
+    api_journey_probe.client.get.side_effect = leaking_response
+
+    assert ("api-only:journey", False) in api_journey_probe.run()
 
 
 @pytest.mark.parametrize(
@@ -557,13 +599,9 @@ def test_api_journey_requires_canonical_foreign_status_denial(
 
 
 def test_api_journey_rejects_run_details_in_foreign_404(api_journey_probe: SimpleNamespace) -> None:
-    def leaking_response(url: str, **kwargs: object) -> SimpleNamespace:
+    def leaking_response(url: str, **kwargs: object) -> httpx.Response:
         if url.endswith("/api/orchestrator/run-1") and kwargs["headers"] == {"Authorization": "Bearer wrong-org-token"}:
-            return SimpleNamespace(
-                status_code=404,
-                headers={"content-type": "application/json"},
-                json=lambda: {"error": "Run run-1 not found"},
-            )
+            return httpx.Response(404, json={"error": "Run run-1 not found"})
         return api_journey_probe.denied_response(url, **kwargs)
 
     api_journey_probe.client.get.side_effect = leaking_response
