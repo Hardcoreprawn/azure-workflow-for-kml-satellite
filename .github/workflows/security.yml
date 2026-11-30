@@ -80,7 +80,7 @@ jobs:
                 '(expected YYYY-MM-DD)'
               )
               continue
-            if expiry < today:
+            if expiry <= today:
               errors.append(
                 f'line {line_no}: {vuln} expired on {expiry.isoformat()}'
               )
@@ -244,7 +244,7 @@ jobs:
           tofu_version: "1.13.2"
           tofu_wrapper: false
 
-      - name: Enforce foundation phases and expiring owner-scoped exception proofs
+      - name: Enforce foundation phases and scoped by-design exception proofs
         uses: ./.github/actions/trivy-scan
         with:
           scan: foundation
@@ -284,6 +284,19 @@ jobs:
         with:
           sarif_file: trivy-iac.sarif
           category: trivy-iac
+
+      - name: Retain IaC scan and exception-proof evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-iac-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            trivy-*.sarif*
+            .validation/foundation/exception-proofs/*.json
+            .validation/foundation/exception-proofs/*.log
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: error
 
   # ── 4. Trivy — filesystem (Python deps + Dockerfile) ───────
   trivy-fs:

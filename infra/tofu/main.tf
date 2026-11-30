@@ -122,11 +122,15 @@ resource "azurerm_storage_management_policy" "main" {
   }
 }
 
-# ---------- Storage diagnostics (write + delete, no read/audit) ----------
+# ---------- Blob diagnostics (read, write and delete) ----------
 resource "azurerm_monitor_diagnostic_setting" "storage_blob" {
   name                       = "diag-blob-${local.name_suffix}"
   target_resource_id         = "${azurerm_storage_account.main.id}/blobServices/default"
   log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
+
+  enabled_log {
+    category = "StorageRead"
+  }
 
   enabled_log {
     category = "StorageWrite"

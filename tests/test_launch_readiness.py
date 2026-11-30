@@ -1592,6 +1592,61 @@ class TestSemgrepConsistency:
 class TestTrivySignalQuality:
     """Ensure Trivy scans stay actionable and exceptions remain explicit."""
 
+    @pytest.mark.parametrize(
+        ("expiry", "expected_exit"),
+        [("2026-11-28", 1), ("2026-11-29", 1), ("2026-11-30", 0)],
+    )
+    def test_expiry_hygiene_blocks_on_the_expiry_date(self, tmp_path: Path, expiry: str, expected_exit: int):
+        workflow = yaml.safe_load(SECURITY_YML.read_text())
+        step = next(
+            step
+            for step in workflow["jobs"]["trivyignore-hygiene"]["steps"]
+            if step.get("name") == "Validate .trivyignore expiries"
+        )
+        script = step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        clock = "today = datetime.now(UTC).date()"
+        assert script.count(clock) == 1
+        script = script.replace(clock, "today = date(2026, 11, 29)", 1)
+        (tmp_path / ".trivyignore").write_text(f"AZU-0012 # exp:{expiry}\n")
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == expected_exit, result.stdout + result.stderr
+
+    def test_legacy_blob_diagnostics_cover_reads_writes_and_deletes(self):
+        source = MAIN_TF.read_text()
+        block = re.search(
+            r'resource "azurerm_monitor_diagnostic_setting" "storage_blob" \{(.*?)\n\}',
+            source,
+            re.DOTALL,
+        )
+        assert block is not None
+        categories = set(re.findall(r'enabled_log\s*\{\s*category\s*=\s*"([^"]+)"', block.group(1)))
+        assert categories == {"StorageRead", "StorageWrite", "StorageDelete"}
+
+    def test_failed_iac_reports_are_retained_as_downloadable_evidence(self):
+        workflow = yaml.safe_load(SECURITY_YML.read_text())
+        uploads = [
+            step
+            for step in workflow["jobs"]["trivy-iac"]["steps"]
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        assert len(uploads) == 1
+        upload = uploads[0]
+        assert upload["if"] == "always()"
+        paths = upload["with"]["path"].splitlines()
+        assert "trivy-*.sarif*" in paths
+        assert ".validation/foundation/exception-proofs/*.json" in paths
+        assert ".validation/foundation/exception-proofs/*.log" in paths
+        assert upload["with"]["include-hidden-files"] is True
+        assert upload["with"]["retention-days"] == 14
+        assert upload["with"]["if-no-files-found"] == "error"
+
     def test_security_trivy_fs_ignores_unfixed(self):
         makefile = MAKEFILE.read_text()
         assert (

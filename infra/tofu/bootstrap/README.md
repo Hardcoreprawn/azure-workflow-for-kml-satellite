@@ -237,18 +237,28 @@ The required CI Lint job runs this same test target without OIDC permission.
 The Trivy IaC job also runs `make scan-bootstrap`, using the pinned scanner,
 synthetic `tests/scan.tfvars` and the full `state` phase, then each explicit
 application namespace/custody/encryption fixture. Medium/high/critical
-findings fail it except for the three owner-approved, path-scoped entries in
-`.trivyignore.yaml`, expiring **2026-11-27**:
+findings fail it unless covered by an active owner-approved, path-scoped
+exception. `.trivyignore.yaml` records three individually reviewed entries:
 
 - AZU-0010: retain the stricter `bypass=None` storage firewall; no trusted-service
-  state access is required.
+  state access is required. Owner-approved by design on **2026-11-29**, without
+  calendar expiry. Re-review when state consumers, service dependencies, firewall
+  controls, or the scanner rule change.
 - AZU-0057: its implementation checks legacy queue logging. State uses blobs, with
-  modern read/write/delete diagnostics and separate key audit logs.
+  modern read/write/delete diagnostics and separate key audit logs. Owner-approved
+  by design on **2026-11-29**, without calendar expiry. Re-review if storage
+  services, diagnostic coverage, or the scanner rule change; missing Blob
+  diagnostic coverage is not accepted.
 - AZU-0014: the scanner cannot evaluate `plantimestamp()` in the computed initial
   expiry. Native tests assert the exact 180-day lifetime and 90-day rotation;
-  the effective-key postcondition still rejects an expired key.
+  the effective-key postcondition still rejects an expired key. Owner renewed
+  this exception on **2026-11-29** to **2026-12-29**; #1682 tracks scanner
+  evaluation and rotation evidence.
 
-Review these exceptions before cloud authorization or expiry, whichever is first.
+Review temporary exceptions before cloud authorization or expiry, whichever is
+first. A temporary exception expires at the start of its UTC expiry date.
+The by-design exceptions do not waive cloud reachability, permission, or actual
+log-delivery proofs.
 The repository-wide legacy exceptions do not apply to this blocking target.
 Scanning only the default identity phase must not conceal later storage/key
 resources. Never use scanner inputs for Azure.

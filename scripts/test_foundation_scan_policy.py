@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-from datetime import UTC, datetime
 from pathlib import Path
 
 from scripts.application_contract import ContractError, encode, read_artifact
@@ -61,7 +60,7 @@ def scan_case(trivy: str, name: str, policy: Path, findings: set[str], directory
 
 
 def prove_mutations(trivy: str) -> None:
-    policy = validate_policy(read_artifact(POLICY), datetime.now(UTC).date())
+    policy = validate_policy(read_artifact(POLICY))
     directory = Path(".validation/foundation/exception-proofs")
     directory.mkdir(parents=True, exist_ok=True)
     for name, change in (
@@ -73,7 +72,7 @@ def prove_mutations(trivy: str) -> None:
         path = directory / f"{name}.yaml"
         path.write_bytes(raw)
         try:
-            validate_policy(raw, datetime.now(UTC).date())
+            validate_policy(raw)
         except ContractError:
             pass
         else:

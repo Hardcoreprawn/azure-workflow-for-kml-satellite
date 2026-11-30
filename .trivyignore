@@ -8,14 +8,17 @@
 # expiry, whichever comes first. Production freeze and authentication stay intact.
 # Private networking and additional paid Defender coverage remain deferred;
 # obsolete scanner exceptions are not reinstated by this cost decision. #1500
-AZU-0012 # exp:2026-12-12 Storage network ACL - owner-accepted pre-customer risk; #1500; #1362
-AZU-0013 # exp:2026-12-12 Key Vault network ACL - owner-accepted pre-customer risk; #1500; #1361
+# Owner reviewed 2026-11-29: prioritize public-endpoint ACL remediation, not
+# renewal. Preserve browser uploads, runtime access and CMK/secret access.
+AZU-0012 # exp:2026-12-12 Storage network ACL - owner-accepted pre-customer risk; #1500; #1683
+AZU-0013 # exp:2026-12-12 Key Vault network ACL - owner-accepted pre-customer risk; #1500; #1684
 # AZU-0022 removed — Cosmos public network is now env-scoped via cosmos_public_network_access
 
-# AVD-AZU-0057: Modern diagnostics cover blob writes/deletes, not reads or all
+# AVD-AZU-0057: Modern diagnostics cover blob reads/writes/deletes, not all
 # storage services. Equivalence to the scanner's logging requirement is unproven.
 # Owner accepted this residual coverage gap for the same pre-customer period.
-AVD-AZU-0057 # exp:2026-12-12 logging coverage - owner-accepted pre-customer risk; #1500; #1360
+# Owner reviewed 2026-11-29: prioritize used-service audit coverage, not renewal.
+AVD-AZU-0057 # exp:2026-12-12 logging coverage - owner-accepted pre-customer risk; #1500; #1685
 
 # Container CVEs may only be suppressed when all of these are true:
 # - the component is vendored by an upstream runtime and cannot be upgraded here;
