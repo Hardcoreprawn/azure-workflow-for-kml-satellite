@@ -315,6 +315,12 @@ def test_admission_retains_public_http_blueprints():
     assert len(http_bps) == 14
 
 
+def test_local_browser_api_config_targets_admission():
+    config = json.loads((REPO_ROOT / "website" / "api-config.json").read_text())
+
+    assert config["apiBase"] == "http://localhost:7072"
+
+
 def test_orchestrator_includes_billing_upload_and_ops():
     """Billing, upload, and ops blueprints must be reachable via the orchestrator (#1407)."""
     from blueprints.billing import bp as billing_bp
