@@ -368,6 +368,21 @@ proves local JWT discovery, signature,
 audience, authorization, and artifact behavior; it does not prove deployed CIAM
 configuration, cloud identity, or production-provider behavior.
 
+After owner completion, the API-only gate re-reads the separate organization's
+history and fails if `runs` or `activeRun` contains the submitted owner run,
+regardless of the listed run status, or if its organization identity changes.
+It also probes
+`/api/orchestrator/{id}` and each supported journey export (`eudr-pdf`,
+`eudr-geojson`, `eudr-csv`) for all three negative controls: anonymous requests
+must return `401`; authenticated wrong-user and wrong-org requests must return
+the canonical non-disclosing JSON `404` (`{"error":"Run not found"}` for status
+and `{"error":"Pipeline not found or not complete"}` for exports), with no
+additional response fields. Denial checks decode the raw JSON with the shared
+strict decoder, rejecting duplicate keys rather than discarding transmitted
+owner evidence. A successful owner download or a distinct history
+`orgId` alone is not isolation evidence. These checks strengthen the local
+acceptance harness, not backend authorization or production readiness.
+
 ### Admission/worker HTTP boundary (#1526)
 
 `func` (7071, `PIPELINE_ROLE=full`) exposes only GET/OPTIONS `/api/health` and
