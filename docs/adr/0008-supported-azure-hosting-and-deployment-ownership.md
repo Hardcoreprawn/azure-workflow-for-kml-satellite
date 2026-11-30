@@ -20,6 +20,14 @@ merged the proposal for #1622 under #1620:
   (AZU-0010/AZU-0057 plus AZU-0014 for computed initial key expiry), expiring
   2026-11-27 or reviewed before cloud use.
   This approves code scope, not workspace spend or claims of delivered logs.
+  On 2026-11-29, the owner renewed only bootstrap AZU-0014 to 2026-12-29
+  with follow-up #1682, and approved bootstrap AZU-0010 and AZU-0057 as by-design
+  exceptions without calendar expiry. AZU-0010 retains `bypass=None` and requires review
+  when state consumers, service dependencies, firewall controls, or the scanner
+  rule change. AZU-0057 requires review when storage services, diagnostic
+  coverage, or the scanner rule change; missing Blob diagnostics and unproven
+  actual log delivery are not waived. The same individual foundation approvals
+  are recorded below; legacy dispositions require their own review.
 - Approve #1627's bounded application Blob, dedicated CMK and audit scope, with
   the protection defaults below. Foundation administers only its application
   key; governance controls its grants.
@@ -240,8 +248,13 @@ semantic validator as fixtures and declares `persistent-blob-core/not-activated`
 Cosmos, browser bindings, runtime identities, alerting/budgets and other service
 families remain deferred. Mocked plans prove declarations only. The owner approved
 foundation-only `AZU-0010`/`AZU-0057` exceptions on 2026-10-29 through 2026-11-27
-00:00 UTC, retaining the stricter firewall and Blob diagnostics. Mandatory metadata,
-expiry and wrong-path proofs bound those exceptions; no key-expiry exception exists.
+00:00 UTC, retaining the stricter firewall and Blob diagnostics. On 2026-11-29,
+the owner individually approved both foundation exceptions as by design without
+calendar expiry. Changes to consumers, service dependencies, firewall controls,
+storage services, diagnostic coverage or scanner rules trigger review. Exact
+ID/path/approval metadata and unsuppressed, expired-copy and wrong-path scanner
+proofs remain mandatory; no key-expiry exception exists. Missing Blob diagnostic
+coverage is not accepted.
 No cloud permissions, recovery, audit delivery or readiness is established here.
 
 Separate foundation and workload states/principals per environment; shared

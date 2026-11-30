@@ -248,7 +248,7 @@ sast: ## Semgrep static analysis (pinned version + packs — reproducible local 
 # local runs match CI ("make updates first, like the pipeline").
 # CI sets TRIVY_FORMAT=sarif + TRIVY_OUTPUT=<file> to emit SARIF for Code
 # Scanning; the base-image reconcile sets TRIVY_IGNOREFILE= to scan unsuppressed.
-TRIVY_VERSION ?= 0.74.0
+TRIVY_VERSION ?= 0.76.2
 TRIVY ?= trivy
 TRIVY_FORMAT ?= table
 TRIVY_OUTPUT ?=
@@ -284,7 +284,7 @@ scan-bootstrap: ## Block bootstrap misconfigurations with only scoped, owner-app
 		"$$T" config infra/tofu/bootstrap --tf-vars "tests/fixtures/application_governance/scan-$$phase.tfvars.json" --ignorefile "$(TRIVY_IGNOREFILE)" --severity CRITICAL,HIGH,MEDIUM --exit-code 1 --format $(TRIVY_FORMAT) $(if $(TRIVY_OUTPUT),--output "$(TRIVY_OUTPUT).$$phase",) || exit $$?; \
 	done
 
-scan-foundation: test-foundation ## Scan all actual phase plans with only two expiring owner-approved foundation exceptions
+scan-foundation: test-foundation ## Scan all actual phase plans with only two scoped owner-approved by-design exceptions
 	python3 -m scripts.foundation_scan_policy
 	@$(_trivy); "$$T" config .validation/foundation/plans --misconfig-scanners terraformplan-json --ignorefile infra/tofu/foundation/.trivyignore.yaml --severity CRITICAL,HIGH,MEDIUM --exit-code 1 --format $(TRIVY_FORMAT) $(_TRIVY_OUT) && python3 -m scripts.test_foundation_scan_policy --trivy "$$T"
 
