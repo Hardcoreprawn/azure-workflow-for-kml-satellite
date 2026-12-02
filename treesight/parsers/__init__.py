@@ -1,5 +1,7 @@
 """KML parsing (§7)."""
 
+from __future__ import annotations
+
 import re
 import zipfile
 from io import BytesIO
@@ -101,10 +103,20 @@ def validate_kml_bytes(data: bytes) -> None:
 
     import lxml.etree as etree
 
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        load_dtd=False,
+        dtd_validation=False,
+        no_network=True,
+    )
     try:
-        root = etree.fromstring(data)
+        root = etree.fromstring(data, parser=parser)
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"Malformed XML: {exc}") from exc
+
+    # XML document metadata detects declarations in non-ASCII encodings too.
+    if root.getroottree().docinfo.internalDTD is not None:
+        raise ValueError("KML contains a DOCTYPE declaration — DTD/entity declarations are not permitted")
 
     # Verify KML namespace on root element
     ns = etree.QName(root).namespace or ""
