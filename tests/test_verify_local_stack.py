@@ -9,9 +9,11 @@ tests/test_corpus_runner.py / tests/test_validate_blueprint_parity.py.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from verify_local_stack import EXPORT_FORMATS, summarize
 
@@ -76,6 +78,11 @@ class TestSummarize:
 class TestExportFormats:
     def test_covers_the_three_eudr_formats(self):
         assert set(EXPORT_FORMATS) == {"eudr-pdf", "eudr-geojson", "eudr-csv"}
+
+
+def _api_denial_response(url: str, *, authenticated: bool) -> httpx.Response:
+    message = "Run not found" if "/api/orchestrator/" in url else "Pipeline not found or not complete"
+    return httpx.Response(404 if authenticated else 401, json={"error": message})
 
 
 def test_exports_use_authenticated_owned_run() -> None:
@@ -444,6 +451,187 @@ def test_ensure_api_verifier_org_reuses_existing_membership() -> None:
     client.post.assert_not_called()
 
 
+@pytest.fixture
+def api_journey_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    import verify_local_stack as verifier
+
+    monkeypatch.setenv("VERIFY_BEARER_TOKEN", "owner-token")
+    monkeypatch.setenv("VERIFY_WRONG_USER_BEARER_TOKEN", "wrong-user-token")
+    monkeypatch.setenv("VERIFY_WRONG_ORG_BEARER_TOKEN", "wrong-org-token")
+    monkeypatch.setattr(verifier, "ORCH_BASE", "http://orch.test/")
+    histories = [
+        {"orgId": "owner-org", "runs": []},
+        {"orgId": "wrong-org", "runs": []},
+        {"orgId": "owner-org", "runs": [{"instanceId": "run-1", "runtimeStatus": "Completed"}]},
+        {"orgId": "wrong-org", "runs": []},
+    ]
+
+    def denied_response(url: str, **kwargs: object) -> httpx.Response:
+        return _api_denial_response(url, authenticated=bool(kwargs["headers"]))
+
+    with (
+        patch("verify_local_stack.httpx.Client") as client_factory,
+        patch("verify_local_stack._verify_api_identity_without_org"),
+        patch("verify_local_stack._get_history", side_effect=histories) as history,
+        patch("verify_local_stack.mint_upload_token", return_value={"submissionId": "run-1", "sasUrl": "sas"}),
+        patch("verify_local_stack._upload_api_kml"),
+        patch("verify_local_stack.poll_orchestrator", return_value={"runtimeStatus": "Completed"}),
+        patch(
+            "verify_local_stack.verify_completed_output_shape",
+            return_value={"status": "completed", "artifacts": {"manifest": "run-1/manifest.json"}},
+        ),
+        patch("verify_local_stack._collect_artifact_paths", return_value=["run-1/manifest.json"]),
+        patch("verify_local_stack.check_exports", return_value=[(f"export:{fmt}", True) for fmt in EXPORT_FORMATS]),
+    ):
+        client = client_factory.return_value.__enter__.return_value
+        client.get.side_effect = denied_response
+        yield SimpleNamespace(
+            run=verifier.check_api_only_journey,
+            histories=histories,
+            history=history,
+            client=client,
+            denied_response=denied_response,
+        )
+
+
+def test_api_journey_rejects_owner_run_in_foreign_history(api_journey_probe: SimpleNamespace) -> None:
+    api_journey_probe.histories[-1]["runs"] = [
+        {"instanceId": "run-1", "runtimeStatus": "Completed", "artifacts": {"manifest": "run-1/manifest.json"}}
+    ]
+
+    results = api_journey_probe.run()
+
+    assert ("api-only:journey", False) in results
+    assert ("api-only:wrong-org-history-verification", False) in results
+
+
+def test_api_journey_rejects_owner_active_run_in_foreign_history(api_journey_probe: SimpleNamespace) -> None:
+    api_journey_probe.histories[-1]["activeRun"] = {
+        "instanceId": "run-1",
+        "runtimeStatus": "Running",
+        "artifacts": {"manifest": "run-1/manifest.json"},
+    }
+
+    results = api_journey_probe.run()
+
+    assert ("api-only:wrong-org-history-verification", False) in results
+    assert ("api-only:journey", False) in results
+
+
+def test_api_journey_accepts_unrelated_foreign_active_run(api_journey_probe: SimpleNamespace) -> None:
+    api_journey_probe.histories[-1]["activeRun"] = {"instanceId": "foreign-run", "runtimeStatus": "Running"}
+
+    assert ("api-only:journey", True) in api_journey_probe.run()
+
+
+@pytest.mark.parametrize(
+    "route,raw",
+    [
+        (
+            "orchestrator/run-1",
+            b'{"error":{"instanceId":"run-1","artifacts":{"manifest":"run-1/manifest.json"}},"error":"Run not found"}',
+        ),
+        (
+            "export/run-1/eudr-csv",
+            b'{"error":{"instanceId":"run-1"},"error":"Pipeline not found or not complete"}',
+        ),
+    ],
+)
+def test_api_journey_rejects_duplicate_json_keys_in_foreign_404(
+    api_journey_probe: SimpleNamespace, route: str, raw: bytes
+) -> None:
+    def leaking_response(url: str, **kwargs: object) -> httpx.Response:
+        if url == f"http://orch.test/api/{route}" and kwargs["headers"] == {"Authorization": "Bearer wrong-org-token"}:
+            return httpx.Response(404, content=raw, headers={"content-type": "application/json"})
+        return api_journey_probe.denied_response(url, **kwargs)
+
+    api_journey_probe.client.get.side_effect = leaking_response
+
+    assert ("api-only:journey", False) in api_journey_probe.run()
+
+
+@pytest.mark.parametrize(
+    "foreign_history",
+    [
+        {"orgId": "wrong-org", "runs": [{"instanceId": "run-1", "runtimeStatus": "Running"}]},
+        {"orgId": "owner-org", "runs": []},
+        {"orgId": "wrong-org"},
+    ],
+)
+def test_api_journey_rejects_invalid_post_completion_foreign_history(
+    api_journey_probe: SimpleNamespace, foreign_history: dict[str, object]
+) -> None:
+    api_journey_probe.histories[-1].clear()
+    api_journey_probe.histories[-1].update(foreign_history)
+
+    assert ("api-only:journey", False) in api_journey_probe.run()
+
+
+@pytest.mark.parametrize("identity", ["anonymous", "wrong-user", "wrong-org"])
+@pytest.mark.parametrize("route", ["orchestrator/run-1", *(f"export/run-1/{fmt}" for fmt in EXPORT_FORMATS)])
+def test_api_journey_rejects_access_on_each_protected_run_route(
+    api_journey_probe: SimpleNamespace, identity: str, route: str
+) -> None:
+    target_headers = {} if identity == "anonymous" else {"Authorization": f"Bearer {identity}-token"}
+
+    def leaked_response(url: str, **kwargs: object) -> SimpleNamespace:
+        if url == f"http://orch.test/api/{route}" and kwargs["headers"] == target_headers:
+            return SimpleNamespace(status_code=200)
+        return api_journey_probe.denied_response(url, **kwargs)
+
+    api_journey_probe.client.get.side_effect = leaked_response
+
+    assert ("api-only:journey", False) in api_journey_probe.run()
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 503])
+def test_api_journey_requires_canonical_foreign_status_denial(
+    api_journey_probe: SimpleNamespace, status_code: int
+) -> None:
+    def noncanonical_response(url: str, **kwargs: object) -> SimpleNamespace:
+        if url.endswith("/api/orchestrator/run-1") and kwargs["headers"] == {"Authorization": "Bearer wrong-org-token"}:
+            return SimpleNamespace(status_code=status_code)
+        return api_journey_probe.denied_response(url, **kwargs)
+
+    api_journey_probe.client.get.side_effect = noncanonical_response
+
+    assert ("api-only:journey", False) in api_journey_probe.run()
+
+
+def test_api_journey_rejects_run_details_in_foreign_404(api_journey_probe: SimpleNamespace) -> None:
+    def leaking_response(url: str, **kwargs: object) -> httpx.Response:
+        if url.endswith("/api/orchestrator/run-1") and kwargs["headers"] == {"Authorization": "Bearer wrong-org-token"}:
+            return httpx.Response(404, json={"error": "Run run-1 not found"})
+        return api_journey_probe.denied_response(url, **kwargs)
+
+    api_journey_probe.client.get.side_effect = leaking_response
+
+    assert ("api-only:journey", False) in api_journey_probe.run()
+
+
+def test_api_journey_checks_foreign_history_after_completion_and_all_denial_routes(
+    api_journey_probe: SimpleNamespace,
+) -> None:
+    assert ("api-only:journey", True) in api_journey_probe.run()
+    assert [call.args[2] for call in api_journey_probe.history.call_args_list] == [
+        "owner-token",
+        "wrong-org-token",
+        "owner-token",
+        "wrong-org-token",
+    ]
+    assert {
+        (call.args[0], tuple(call.kwargs["headers"].items())) for call in api_journey_probe.client.get.call_args_list
+    } == {
+        (f"http://orch.test/api/{route}", headers)
+        for route in ["orchestrator/run-1", *(f"export/run-1/{fmt}" for fmt in EXPORT_FORMATS)]
+        for headers in [
+            (),
+            (("Authorization", "Bearer wrong-user-token"),),
+            (("Authorization", "Bearer wrong-org-token"),),
+        ]
+    }
+
+
 def test_api_only_journey_checks_owned_run_and_negative_controls(monkeypatch: pytest.MonkeyPatch) -> None:
     import verify_local_stack as verifier
 
@@ -459,6 +647,7 @@ def test_api_only_journey_checks_owned_run_and_negative_controls(monkeypatch: py
         {"orgId": "owner-org"},
         {"orgId": "wrong-org"},
         {"orgId": "owner-org", "runs": [{"instanceId": "run-1", "runtimeStatus": "Completed"}]},
+        {"orgId": "wrong-org", "runs": []},
     ]
     with (
         patch("verify_local_stack.httpx.Client") as client_factory,
@@ -474,11 +663,7 @@ def test_api_only_journey_checks_owned_run_and_negative_controls(monkeypatch: py
         ) as exports,
     ):
         client = client_factory.return_value.__enter__.return_value
-        client.get.side_effect = [
-            SimpleNamespace(status_code=401),
-            SimpleNamespace(status_code=404),
-            SimpleNamespace(status_code=404),
-        ]
+        client.get.side_effect = lambda url, **kwargs: _api_denial_response(url, authenticated=bool(kwargs["headers"]))
         results = verifier.check_api_only_journey()
 
     assert all(ok for _, ok in results)
@@ -495,9 +680,9 @@ def test_api_only_journey_checks_owned_run_and_negative_controls(monkeypatch: py
     assert poll.call_args.kwargs["api_base"] == "http://orch.test"
     exports.assert_called_once_with("run-1", token="owner-token", api_base="http://orch.test")
     assert [call.kwargs["headers"] for call in client.get.call_args_list] == [
-        {},
-        {"Authorization": "Bearer wrong-user-token"},
-        {"Authorization": "Bearer wrong-org-token"},
+        *([{}] * 4),
+        *([{"Authorization": "Bearer wrong-user-token"}] * 4),
+        *([{"Authorization": "Bearer wrong-org-token"}] * 4),
     ]
 
 
@@ -519,6 +704,7 @@ def test_api_only_journey_uses_local_issuer_and_distinct_membership_controls(
         {"orgId": "owner-org"},
         {"orgId": "wrong-org"},
         {"orgId": "owner-org", "runs": [{"instanceId": "run-local", "runtimeStatus": "Completed"}]},
+        {"orgId": "wrong-org", "runs": []},
     ]
     token_response = SimpleNamespace(
         json=lambda: {"owner": "owner-token", "wrong_user": "wrong-user-token", "wrong_org": "wrong-org-token"},
@@ -538,11 +724,7 @@ def test_api_only_journey_uses_local_issuer_and_distinct_membership_controls(
         patch("verify_local_stack.check_exports", return_value=[(f"export:{fmt}", True) for fmt in EXPORT_FORMATS]),
     ):
         client = client_factory.return_value.__enter__.return_value
-        client.get.side_effect = [
-            SimpleNamespace(status_code=401),
-            SimpleNamespace(status_code=404),
-            SimpleNamespace(status_code=404),
-        ]
+        client.get.side_effect = lambda url, **kwargs: _api_denial_response(url, authenticated=bool(kwargs["headers"]))
         results = verifier.check_api_only_journey()
 
     assert all(ok for _, ok in results)
@@ -553,7 +735,12 @@ def test_api_only_journey_uses_local_issuer_and_distinct_membership_controls(
         api_base="http://orch.test",
         token="wrong-user-token",
     )
-    assert [call.args[2] for call in history.call_args_list] == ["owner-token", "wrong-org-token", "owner-token"]
+    assert [call.args[2] for call in history.call_args_list] == [
+        "owner-token",
+        "wrong-org-token",
+        "owner-token",
+        "wrong-org-token",
+    ]
 
 
 def test_api_only_journey_reports_partial_failure_without_secrets(

@@ -89,14 +89,53 @@ To keep findings actionable while staying cost-conscious before customer onboard
 - Temporary low-cost infra exceptions are tracked in `.trivyignore` with
   explicit rationale. These are not blanket suppressions and must be revisited
   before customer onboarding or expiry, whichever comes first.
+  An exception expires at UTC midnight on its expiry date, not the following day.
+  The expiry hygiene check fails on that date as well as after it.
+- The IaC workflow always retains generated SARIF and foundation exception-proof
+  JSON/logs in a downloadable `trivy-iac-evidence-<run>-<attempt>` artifact for
+  14 days, including on failure. Missing evidence fails retention rather than
+  producing a success-shaped empty artifact. Code Scanning uploads remain separate.
+
+Public endpoints remain the initial hosting choice. Private networking is
+deferred; this does not waive deployed TLS/authentication, encryption, scoped
+permissions, or release evidence. It does not require removing the isolated
+bootstrap/foundation public-IP allowlists or their stricter trusted-service bypass
+settings. Exceptions accepting genuine network exposure remain explicit,
+time-bounded decisions, not automatic scanner exclusions.
+
+The owner individually approved bootstrap and foundation by-design exceptions
+on 2026-11-29, each scoped to its own scanner-reported `main.tf`, without calendar
+expiry. Foundation uses only its evaluated plans, not the bootstrap policy:
+
+- `AVD-AZU-0010`: the Storage account deliberately denies trusted-service bypass
+  because no state-blob consumer requires it; Key Vault separately permits the
+  trusted-service access needed for Storage encryption. This stricter firewall
+  is not accepted network exposure. Re-review when state consumers, service
+  dependencies, firewall controls, or the scanner rule change. It does not apply
+  to the other root automatically, legacy network exceptions, or cloud
+  reachability/permission gates.
+- `AVD-AZU-0057`: the rule checks legacy Queue logging, but bootstrap state
+  uses Blobs with read/write/delete diagnostics and separate Key Vault audit
+  logging. Foundation has the same diagnostic coverage and no Queue service.
+  Re-review if storage services, diagnostic coverage, or the scanner
+  rule change. Missing Blob diagnostics and actual cloud log-delivery proof
+  are not waived; the global logging exception is unchanged.
 
 Current temporary exceptions, accepted by the owner on 2026-09-12 until
 2026-12-12 under #1500, cover the shared dev/prod template posture:
 
 - `AZU-0012` (Storage account network default deny policy)
 - `AZU-0013` (Key Vault network ACL strictness)
-- `AVD-AZU-0057` (Logging coverage: modern blob write/delete diagnostics exist,
-  but read and other storage-service coverage equivalence is unproven)
+- `AVD-AZU-0057` (Logging coverage: modern blob read/write/delete diagnostics
+  exist, but other storage-service coverage equivalence is unproven)
+
+On 2026-11-29, the owner retained all three global expiry dates and prioritized
+remediation instead of renewal: #1683 for Storage public-endpoint ACLs, #1684
+for Key Vault ACLs (dependent on #1683's caller/access strategy), and #1685 for
+used-service logging coverage. Direct browser Blob uploads and runtime/CMK/secret
+access must remain functional; deny-all rules are not a working fix.
+Historical scanner-sync issues #1362/#1361/#1360 are closed despite these
+remaining gaps and are not remediation evidence.
 
 The local dev image makes its baked `/opt/venv` writable because Dev Containers
 may remap `vscode` to the host UID after image build. This is intentionally
