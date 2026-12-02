@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from datetime import date
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,10 +16,11 @@ APPROVED = {
         {
             "id": identifier,
             "paths": ["main.tf"],
-            "expired_at": "2026-11-27T00:00:00Z",
             "statement": (
                 "Owner approved 2026-10-29: "
-                "https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/pull/1633#issuecomment-6493579386"
+                "https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/pull/1633#issuecomment-6493579386. "
+                "By-design exception explicitly approved by the owner on 2026-11-29. "
+                "Re-review when service dependencies, diagnostic coverage or the scanner rule change."
             ),
         }
         for identifier in ("AVD-AZU-0010", "AVD-AZU-0057")
@@ -29,14 +28,35 @@ APPROVED = {
 }
 
 
+def test_by_design_foundation_policy_accepts_only_explicit_renewed_approval() -> None:
+    assert validate_policy(encode(APPROVED)) == APPROVED
+    first, second = APPROVED["misconfigurations"]
+    candidate = {"misconfigurations": [{**first, "statement": first["statement"].split(" By-design")[0]}, second]}
+    with pytest.raises(ContractError, match="approval"):
+        validate_policy(encode(candidate))
+
+
 def test_expired_foundation_policy_blocks_even_without_scanner_findings() -> None:
-    for today in (date(2026, 11, 27), date(2026, 11, 28)):
-        with pytest.raises(ContractError, match="expired"):
-            validate_policy(encode(APPROVED), today)
+    candidate = {
+        "misconfigurations": [
+            {**entry, "expired_at": "2026-11-27T00:00:00Z"} for entry in APPROVED["misconfigurations"]
+        ]
+    }
+    with pytest.raises(ContractError, match="expiry"):
+        validate_policy(encode(candidate))
 
 
-def test_exact_approved_policy_is_valid_before_expiry() -> None:
-    assert validate_policy(encode(APPROVED), date(2026, 10, 29)) == APPROVED
+def test_exact_approved_by_design_policy_is_valid() -> None:
+    assert validate_policy(encode(APPROVED)) == APPROVED
+
+
+def test_re_reviewed_foundation_policy_is_active_and_remains_scoped() -> None:
+    from scripts.foundation_scan_policy import POLICY
+
+    raw = POLICY.read_bytes()
+    entries = validate_policy(raw)["misconfigurations"]
+    assert {entry["id"] for entry in entries} == {"AVD-AZU-0010", "AVD-AZU-0057"}
+    assert all(entry["paths"] == ["main.tf"] and "expired_at" not in entry for entry in entries)
 
 
 @pytest.mark.parametrize(
@@ -55,40 +75,38 @@ def test_policy_rejects_broader_or_invalid_metadata(field: str, value: object) -
     first, second = APPROVED["misconfigurations"]
     policy = {"misconfigurations": [{**first, field: value}, second]}
     with pytest.raises(ContractError):
-        validate_policy(encode(policy), date(2026, 10, 29))
+        validate_policy(encode(policy))
 
 
-def test_policy_rejects_missing_expiry_unknown_fields_and_duplicates() -> None:
+def test_policy_rejects_missing_approval_unknown_fields_and_duplicates() -> None:
     first, second = APPROVED["misconfigurations"]
     candidates = [
-        {"misconfigurations": [{k: v for k, v in first.items() if k != "expired_at"}, second]},
+        {"misconfigurations": [{k: v for k, v in first.items() if k != "statement"}, second]},
         {**APPROVED, "vulnerabilities": []},
         {"misconfigurations": [first, first]},
         {"misconfigurations": [{**first, "resources": ["*"]}, second]},
     ]
     for candidate in candidates:
         with pytest.raises(ContractError):
-            validate_policy(encode(candidate), date(2026, 10, 29))
+            validate_policy(encode(candidate))
 
 
-def test_checked_in_policy_and_cli_enforce_expiry(
+def test_checked_in_policy_and_cli_enforce_scope(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
     from scripts import foundation_scan_policy as policy
 
     raw = policy.POLICY.read_bytes()
-    assert validate_policy(raw, date(2026, 10, 29))["misconfigurations"]
+    assert validate_policy(raw)["misconfigurations"]
     monkeypatch.setattr(sys, "argv", ["foundation_scan_policy"])
-    monkeypatch.setattr(
-        policy, "datetime", SimpleNamespace(now=lambda _: SimpleNamespace(date=lambda: date(2026, 10, 29)))
-    )
     assert policy.main() == 0
     assert "two foundation-only" in capsys.readouterr().out
+    first, second = APPROVED["misconfigurations"]
     monkeypatch.setattr(
-        policy, "datetime", SimpleNamespace(now=lambda _: SimpleNamespace(date=lambda: date(2026, 11, 27)))
+        policy, "read_artifact", lambda _: encode({"misconfigurations": [{**first, "paths": ["*"]}, second]})
     )
     assert policy.main() == 1
-    assert "expired" in capsys.readouterr().err
+    assert "path" in capsys.readouterr().err
 
 
 def test_policy_rejects_bad_entry_shapes_and_types() -> None:
@@ -101,7 +119,7 @@ def test_policy_rejects_bad_entry_shapes_and_types() -> None:
         {"misconfigurations": [{**first, "expired_at": 20261127}, second]},
     ):
         with pytest.raises(ContractError):
-            validate_policy(encode(value), date(2026, 10, 29))
+            validate_policy(encode(value))
 
 
 def test_scanner_proof_checks_exact_exit_and_finding_set(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -137,9 +155,6 @@ def test_all_four_real_scanner_cases_are_required(monkeypatch: pytest.MonkeyPatc
     calls: list[tuple[str, set[str]]] = []
     writes: dict[str, bytes] = {}
     monkeypatch.setattr(proof, "read_artifact", lambda _: encode(APPROVED))
-    monkeypatch.setattr(
-        proof, "datetime", SimpleNamespace(now=lambda _: SimpleNamespace(date=lambda: date(2026, 10, 29)))
-    )
     monkeypatch.setattr(Path, "mkdir", lambda *args, **kwargs: None)
     monkeypatch.setattr(Path, "write_bytes", lambda path, raw: writes.setdefault(path.name, raw))
     monkeypatch.setattr(

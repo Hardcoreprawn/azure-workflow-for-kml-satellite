@@ -249,15 +249,23 @@ or new suppression is used.
 covers only `AVD-AZU-0010` (retain stricter `bypass=None`) and `AVD-AZU-0057`
 (retain Blob Read/Write/Delete diagnostics instead of adding unrelated Queue logging).
 Scope is the foundation evaluated-plan directory and scanner-reported `main.tf`.
-Both expire at **2026-11-27 00:00 UTC**. The file uses JSON-form YAML with an
-explicit UTC timestamp so both the stdlib metadata validator and Trivy interpret
-the same expiry. There is **no key-expiry exception**.
+On **2026-11-29**, the owner approved both as by-design exceptions without
+calendar expiry. Re-review AZU-0010 when consumers, service dependencies,
+firewall controls or the scanner rule change; re-review AZU-0057 when storage
+services, diagnostic coverage or the rule change. Missing Blob diagnostics
+and actual cloud reachability, permissions and log delivery are not waived.
+The file uses JSON-form YAML. There is **no key-expiry exception**.
 
-`scan-foundation` first validates exact IDs/path/approval/expiry metadata, then
+`scan-foundation` first validates exact IDs/path and both original and by-design
+approval metadata, rejecting any additional fields (including expiry), then
 runs Trivy and mandatory real-scanner proofs: approved policy passes; `/dev/null`
 baseline, expired-policy copy and wrong-path copy each produce both findings with
-exit 1. Missing/invalid/expired/broadened metadata fails even without findings.
+exit 1. Missing/invalid/broadened metadata and dated policy copies fail even
+without findings. The expired-copy proof remains a scanner negative control,
+not a calendar expiry for the approved by-design policy.
 Evidence is retained in `.validation/foundation/exception-proofs/`.
+CI always uploads generated SARIF and proof JSON/logs as
+`trivy-iac-evidence-<run>-<attempt>` for 14 days, including on failure.
 Each proof deletes its previous report before invoking Trivy and rejects missing
 or invalid fresh JSON, so a failed rerun cannot reuse earlier evidence.
 The native runs include public standalone and /8–/30 acceptance, each RFC1918
