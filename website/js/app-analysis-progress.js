@@ -229,6 +229,16 @@
       return;
     }
     if (runtime === 'Failed' || runtime === 'Canceled' || runtime === 'Terminated') {
+      const customStatus = data && data.customStatus;
+      if (
+        customStatus
+        && customStatus.failure_code === 'unsupported_kml_doctype'
+        && typeof customStatus.user_message === 'string'
+        && customStatus.user_message.trim()
+      ) {
+        _setAnalysisStatus(customStatus.user_message, 'error');
+        return;
+      }
       _setAnalysisStatus('Analysis stopped during ' + phase + '. ' + detail, 'error');
       return;
     }

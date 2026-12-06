@@ -193,6 +193,12 @@ attributed), `completed_aois`, `total_aois`, and
 `recovery_action: inspect_failure_then_resubmit`. Completed counts are only the
 results validated by the parent, not a claim that remaining children stopped.
 `runtimeStatus: Failed` is authoritative; partial outputs are not complete evidence.
+
+When ingestion rejects a KML DOCTYPE, `customStatus` includes
+`phase: ingestion`, `step: input_rejected`,
+`failure_code: unsupported_kml_doctype`, and a safe `user_message` explaining
+how to re-export the file. The message does not include uploaded XML or parser
+details.
 Raw failure details remain in diagnostics, not the added custom-status fields.
 Consumers should inspect the correlated failure and outstanding child work before
 submitting a new run. A killed parent invocation may bypass this application

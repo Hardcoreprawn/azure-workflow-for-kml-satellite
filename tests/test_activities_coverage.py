@@ -10,6 +10,7 @@ than the activities module itself.
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -138,6 +139,42 @@ class TestParseKml:
             result = parse_kml({"container": "c", "blob_name": "b.kml", "correlation_id": "cid-1"})
 
         assert result == [{"feature_name": "Block A"}]
+
+    def test_returns_and_logs_doctype_rejection_without_file_details(self, caplog):
+        from blueprints.pipeline.activities import parse_kml
+        from treesight.parsers import KmlDoctypeError
+
+        with (
+            patch("treesight.models.blob_event.BlobEvent") as mock_blob_event,
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch(
+                "treesight.pipeline.ingestion.parse_kml_from_blob",
+                side_effect=KmlDoctypeError("KML contains a DOCTYPE declaration"),
+            ),
+        ):
+            blob_evt = MagicMock()
+            blob_evt.correlation_id = "cid-1"
+            blob_evt.container_name = "uploads"
+            blob_evt.blob_name = "private-parcel.kml"
+            mock_blob_event.model_validate.return_value = blob_evt
+
+            with caplog.at_level(logging.INFO, logger="blueprints.pipeline.activities"):
+                result = parse_kml(
+                    {
+                        "container": "uploads",
+                        "blob_name": "private-parcel.kml",
+                        "correlation_id": "cid-1",
+                    }
+                )
+
+        assert result == {"status": "rejected", "failure_code": "unsupported_kml_doctype"}
+        rejection_records = [record for record in caplog.records if record.getMessage() == "KML_DOCTYPE_REJECTED"]
+        assert len(rejection_records) == 1
+        assert rejection_records[0].custom_properties == {
+            "event": "kml_input_rejected",
+            "reason": "doctype",
+        }
+        assert "private-parcel.kml" not in rejection_records[0].getMessage()
 
 
 # ---------------------------------------------------------------------------

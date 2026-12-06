@@ -1123,6 +1123,18 @@ traces
 | order by timestamp desc
 ```
 
+KML files rejected for a DOCTYPE emit one `KML_DOCTYPE_REJECTED` trace per
+rejected ingestion attempt. The event records only the rejection category, not
+the KML content, filename, user, or organisation. Use it to assess whether this
+input restriction is commonly encountered:
+
+```kusto
+traces
+| where message contains "KML_DOCTYPE_REJECTED"
+| summarize rejected=count() by bin(timestamp, 1d)
+| order by timestamp desc
+```
+
 `summarize count()` only emits a row for (signal, day) combinations that
 actually occurred — it never emits an explicit `count = 0` row. The
 safe-to-remove signal is the **absence** of any row for a given `signal`

@@ -11,7 +11,11 @@ from typing import Any
 
 import azure.durable_functions as df
 
-from treesight.constants import DEFAULT_INPUT_CONTAINER, DEFAULT_OUTPUT_CONTAINER
+from treesight.constants import (
+    DEFAULT_INPUT_CONTAINER,
+    DEFAULT_OUTPUT_CONTAINER,
+    KML_DOCTYPE_REJECTION_CODE,
+)
 from treesight.pipeline.contracts import (
     ensure_list_of_dicts,
     ensure_nonempty_str_field,
@@ -21,6 +25,10 @@ from treesight.pipeline.contracts import (
 from ._payloads import _collect_enrichment_coords, _collect_per_aoi_geometries
 
 _PhaseGen = Generator[Any, Any, dict[str, Any]]
+_KML_DOCTYPE_USER_MESSAGE = (
+    "We couldn't process this KML because it contains a DOCTYPE/DTD declaration, "
+    "which isn't supported. Re-export it without a DTD or custom XML entities, then try again."
+)
 
 
 def _phase_ingestion(
@@ -33,7 +41,23 @@ def _phase_ingestion(
     blob_name = inp.get("blob_name", "")
 
     context.set_custom_status({"phase": "ingestion", "step": "parsing_kml"})
-    features = ensure_parse_kml_output((yield context.call_activity("parse_kml", inp)))
+    parse_result = yield context.call_activity("parse_kml", inp)
+    if (
+        isinstance(parse_result, dict)
+        and parse_result.get("status") == "rejected"
+        and parse_result.get("failure_code") == KML_DOCTYPE_REJECTION_CODE
+    ):
+        context.set_custom_status(
+            {
+                "phase": "ingestion",
+                "step": "input_rejected",
+                "failure_code": KML_DOCTYPE_REJECTION_CODE,
+                "user_message": _KML_DOCTYPE_USER_MESSAGE,
+            }
+        )
+        raise ValueError(f"KML input rejected: {KML_DOCTYPE_REJECTION_CODE}")
+
+    features = ensure_parse_kml_output(parse_result)
 
     if isinstance(features, list):
         feature_list = features

@@ -285,7 +285,10 @@ paths:
                     type: string
                   customStatus:
                     type: [object, "null"]
-                    description: Progress, failure or recovered telemetry information
+                    description: |
+                      Progress, failure or recovered telemetry information.
+                      A rejected KML DOCTYPE includes failure_code
+                      unsupported_kml_doctype and a safe user_message.
                   output:
                     description: Shaped output when available; null otherwise
                     oneOf:
