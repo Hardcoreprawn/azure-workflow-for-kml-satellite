@@ -131,6 +131,42 @@ test('a lost reversion response reports an unconfirmed outcome rather than uncha
   assert.doesNotMatch(error, /saved review is unchanged/i);
 });
 
+test('a lost review save response reports the persisted outcome as unconfirmed', async () => {
+  for (const fail of [
+    async () => { throw new Error('Response lost after commit'); },
+    async () => ({ ok: false, status: 500 })
+  ]) {
+    let persistedReview;
+    const { nodes, state, panels } = harness(async (_url, options) => {
+      persistedReview = JSON.parse(options.body);
+      return fail();
+    });
+    panels.openOverrideModal('0', {});
+    nodes.get('app-override-reason-input').value = 'Reviewed against supplier evidence';
+    nodes.get('app-override-mark-compliant').checked = true;
+    panels.onOverrideReasonInput();
+    await panels.confirmOverride();
+    const error = nodes.get('app-override-error').textContent;
+    assert.equal(persistedReview.note, 'Reviewed against supplier evidence');
+    assert.match(error, /unconfirmed|could not confirm/i);
+    assert.match(error, /reload/i);
+    assert.equal(state.manifest.parcel_reviews, undefined);
+    assert.equal(nodes.get('app-override-reason-input').value, 'Reviewed against supplier evidence');
+  }
+});
+
+test('a rejected review save remains retryable when the server confirms the failure', async () => {
+  const { nodes, panels } = harness(async () => ({ ok: false, status: 400 }));
+  panels.openOverrideModal('0', {});
+  nodes.get('app-override-reason-input').value = 'Reviewer note without an override';
+  panels.onOverrideReasonInput();
+  await panels.confirmOverride();
+  const error = nodes.get('app-override-error').textContent;
+  assert.match(error, /failed to save|try again/i);
+  assert.doesNotMatch(error, /unconfirmed|reload/i);
+  assert.equal(nodes.get('app-override-confirm-btn').disabled, false);
+});
+
 test('a completed note save never closes a reopened editor for the same parcel', async () => {
   let finish;
   const { nodes, state, panels } = harness(() => new Promise(resolve => { finish = resolve; }));

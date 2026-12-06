@@ -375,6 +375,8 @@
 
     var originalText = confirmBtn ? confirmBtn.textContent : 'Save assessment';
     const editorGeneration = reviewEditorGeneration;
+    let requestStarted = false;
+    let responseStatus = null;
     reviewMutationPending = true;
     if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Saving\u2026'; }
     if (errorEl)    { errorEl.hidden = true; errorEl.textContent = ''; }
@@ -382,11 +384,13 @@
     try {
       if (_getApiReady) await _getApiReady();
       var url = '/api/analysis/' + instanceId + '/parcel/' + parcelKey + '/review';
+      requestStarted = true;
       var res = await _apiFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ override: doOverride, note: note }),
       });
+      responseStatus = res.status;
       if (!res.ok) {
         throw new Error('Failed to save assessment. Try again. (HTTP ' + res.status + ')');
       }
@@ -409,7 +413,12 @@
       console.warn('Review save error:', e);
       if (isCurrentReview(manifest, instanceId, parcelKey, currentOverrideParcelKey) &&
           editorGeneration === reviewEditorGeneration) {
-        showPanelError('app-override-error', 'Failed to save assessment. Your draft is unchanged; try again.');
+        const outcomeUnconfirmed = requestStarted && (responseStatus === null || responseStatus >= 500);
+        let message = 'Failed to save assessment. Your draft is unchanged; try again.';
+        if (outcomeUnconfirmed) {
+          message = 'Save outcome is unconfirmed. Your draft is unchanged. Reload this analysis to check the saved review before retrying.';
+        }
+        showPanelError('app-override-error', message);
       }
     } finally {
       reviewMutationPending = false;

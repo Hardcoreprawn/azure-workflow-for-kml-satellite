@@ -108,8 +108,8 @@ Parcel notes and reviewer assessments are persisted on the run record and loaded
 with its evidence manifest. The evidence UI retains the draft and shows a visible
 retryable error when saving or reverting fails and retains newer editor drafts.
 A failed request does not locally replace the displayed saved review, but a lost
-response can leave the persisted outcome unconfirmed. After a reversion error,
-reload the analysis to check the saved state before retrying.
+response or server-side failure can leave a save or reversion outcome
+unconfirmed. Reload the analysis to check the saved state before retrying.
 Delayed save responses are associated with the original run and parcel, not
 whichever parcel or reopened editor is currently selected.
 The evidence UI serializes reviewer saves and reversions so overlapping responses
