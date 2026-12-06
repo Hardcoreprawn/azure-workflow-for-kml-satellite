@@ -229,7 +229,7 @@
       return;
     }
     if (runtime === 'Failed' || runtime === 'Canceled' || runtime === 'Terminated') {
-      var customStatus = data && data.customStatus;
+      const customStatus = data && data.customStatus;
       if (
         customStatus
         && customStatus.failure_code === 'unsupported_kml_doctype'
