@@ -1,9 +1,13 @@
 ---
-name: "Release Gate Audit"
+name: release-gate-audit
 description: "Audit rollout and promotion safety in one pass with Hamilton."
+disable-model-invocation: true
 argument-hint: "Workflow, PR, issue, or deploy change"
-agent: "Hamilton"
 ---
+Before auditing, read `.github/agents/hamilton.agent.md` and follow its complete scope, constraints, approach, and output format.
+
+Use read/search operations only. Do not edit files, run commands, or invoke other agents. Report recommendations instead of applying changes.
+
 Audit the supplied deployment or promotion change for release safety.
 
 - Read `.github/instructions/release-safety.instructions.md` and `docs/OPERATIONS_RUNBOOK.md`.
