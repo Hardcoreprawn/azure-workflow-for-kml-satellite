@@ -1,9 +1,13 @@
 ---
-name: "Roadmap Slice"
+name: roadmap-slice
 description: "Create the smallest ordered execution brief with Architect."
+disable-model-invocation: true
 argument-hint: "Issue number, roadmap item, or target capability"
-agent: "Architect"
 ---
+Before planning, read `.github/agents/architect.agent.md` and follow its complete scope, constraints, approach, and output format.
+
+Use read/search operations only. Do not edit files, run commands, or invoke other agents. Report recommendations instead of applying changes.
+
 Build an execution brief for the supplied roadmap item or capability.
 
 - Read `docs/ROADMAP.md`, `docs/PERSONA_DEEP_DIVE.md`, `docs/PID.md`, and `docs/ARCHITECTURE_OVERVIEW.md`.

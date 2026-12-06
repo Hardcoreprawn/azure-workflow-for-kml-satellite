@@ -1,9 +1,13 @@
 ---
-name: "Code Review Sweep"
+name: code-review-sweep
 description: "Run a one-pass correctness and reliability review with Hamilton."
+disable-model-invocation: true
 argument-hint: "PR, issue implementation, diff summary, or changed files"
-agent: "Hamilton"
 ---
+Before reviewing, read `.github/agents/hamilton.agent.md` and follow its complete scope, constraints, approach, and output format.
+
+Use read/search operations only. Do not edit files, run commands, or invoke other agents. Report recommendations instead of applying changes.
+
 Review the supplied change as a read-only engineering critic.
 
 - Read `.github/instructions/engineering-standards.instructions.md`.

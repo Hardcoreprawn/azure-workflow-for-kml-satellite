@@ -80,7 +80,7 @@ jobs:
                 '(expected YYYY-MM-DD)'
               )
               continue
-            if expiry < today:
+            if expiry <= today:
               errors.append(
                 f'line {line_no}: {vuln} expired on {expiry.isoformat()}'
               )
@@ -111,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 
@@ -127,7 +127,7 @@ jobs:
 
       - name: Upload Semgrep SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -138,7 +138,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 
@@ -206,7 +206,7 @@ jobs:
 
       - name: Upload pip-audit SARIF
         if: always() && hashFiles('pip-audit.sarif') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: pip-audit.sarif
           category: pip-audit
@@ -233,7 +233,7 @@ jobs:
 
       - name: Upload bootstrap SARIF
         if: always() && hashFiles('trivy-bootstrap.sarif') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-bootstrap.sarif
           category: trivy-bootstrap
@@ -244,7 +244,7 @@ jobs:
           tofu_version: "1.13.2"
           tofu_wrapper: false
 
-      - name: Enforce foundation phases and expiring owner-scoped exception proofs
+      - name: Enforce foundation phases and scoped by-design exception proofs
         uses: ./.github/actions/trivy-scan
         with:
           scan: foundation
@@ -253,37 +253,50 @@ jobs:
 
       - name: Upload foundation SARIF
         if: always() && hashFiles('trivy-foundation.sarif') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-foundation.sarif
           category: trivy-foundation
       - name: Upload application namespace SARIF
         if: always() && hashFiles('trivy-bootstrap.sarif.namespace') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-bootstrap.sarif.namespace
           category: trivy-bootstrap-namespace
 
       - name: Upload application custody SARIF
         if: always() && hashFiles('trivy-bootstrap.sarif.custody') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-bootstrap.sarif.custody
           category: trivy-bootstrap-custody
 
       - name: Upload application encryption SARIF
         if: always() && hashFiles('trivy-bootstrap.sarif.encryption') != ''
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-bootstrap.sarif.encryption
           category: trivy-bootstrap-encryption
 
       - name: Upload Trivy IaC SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-iac.sarif
           category: trivy-iac
+
+      - name: Retain IaC scan and exception-proof evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-iac-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            trivy-*.sarif*
+            .validation/foundation/exception-proofs/*.json
+            .validation/foundation/exception-proofs/*.log
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: error
 
   # ── 4. Trivy — filesystem (Python deps + Dockerfile) ───────
   trivy-fs:
@@ -300,7 +313,7 @@ jobs:
 
       - name: Upload Trivy FS SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-fs.sarif
           category: trivy-fs
@@ -312,7 +325,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 

@@ -368,6 +368,21 @@ proves local JWT discovery, signature,
 audience, authorization, and artifact behavior; it does not prove deployed CIAM
 configuration, cloud identity, or production-provider behavior.
 
+After owner completion, the API-only gate re-reads the separate organization's
+history and fails if `runs` or `activeRun` contains the submitted owner run,
+regardless of the listed run status, or if its organization identity changes.
+It also probes
+`/api/orchestrator/{id}` and each supported journey export (`eudr-pdf`,
+`eudr-geojson`, `eudr-csv`) for all three negative controls: anonymous requests
+must return `401`; authenticated wrong-user and wrong-org requests must return
+the canonical non-disclosing JSON `404` (`{"error":"Run not found"}` for status
+and `{"error":"Pipeline not found or not complete"}` for exports), with no
+additional response fields. Denial checks decode the raw JSON with the shared
+strict decoder, rejecting duplicate keys rather than discarding transmitted
+owner evidence. A successful owner download or a distinct history
+`orgId` alone is not isolation evidence. These checks strengthen the local
+acceptance harness, not backend authorization or production readiness.
+
 ### Admission/worker HTTP boundary (#1526)
 
 `func` (7071, `PIPELINE_ROLE=full`) exposes only GET/OPTIONS `/api/health` and
@@ -481,11 +496,18 @@ Crypto Officer; only the encryption identity gets key-scoped encryption use.
 Deployment identities receive neither. Infrastructure/CMK encryption and
 deny-default endpoint firewalls are checked by `make scan-bootstrap` in CI,
 with the full state phase selected. The owner approved a dedicated bootstrap
-audit workspace for blob read/write/delete and Key Vault audit events. The three
-path-scoped scanner exceptions preserve the stricter storage firewall and
-substitute blob diagnostics for the scanner's queue-only check, and cover its
-inability to evaluate the computed 180-day initial key expiry; they expire
-2026-11-27 and need review before any cloud authorization. Actual log delivery,
+audit workspace for blob read/write/delete and Key Vault audit events. The
+scanner policy records three path-scoped entries: the stricter storage firewall,
+blob diagnostics instead of the scanner's queue-only check, and the scanner's
+inability to evaluate the computed 180-day initial key expiry. Only active
+exceptions suppress findings. On 2026-11-29,
+the owner renewed bootstrap AZU-0014 to 2026-12-29 (#1682) and approved
+bootstrap AZU-0010 and AZU-0057 as by design without calendar expiry. Re-review the stricter
+`bypass=None` exception if state consumers, service dependencies, firewall
+controls, or the scanner rule change. Re-review the logging mismatch if storage
+services, diagnostic coverage, or its scanner rule change; missing Blob
+diagnostics are not accepted. Temporary exceptions need review before
+cloud authorization or expiry, whichever is first. Actual log delivery,
 cost/retention, key rotation/recovery and effective isolation remain trial gates.
 
 ### Isolated persistent data core (not activated)
@@ -537,12 +559,24 @@ the retained configuration, privileged Azure deletion or cryptographic loss.
 `make scan-foundation` and the canonical CI Trivy action scan all actual evaluated
 phase plans, without global/bootstrap exceptions. The owner approved only
 `AZU-0010` (retain stricter storage bypass=None) and `AZU-0057` (retain Blob
-Read/Write/Delete diagnostics), scoped to foundation evaluated plans/main.tf,
-expiring **2026-11-27 00:00 UTC**. The dedicated policy validates approval metadata
-and expiry before scanning; mandatory unsuppressed, expired and wrong-path real
-scanner proofs each return the two findings and exit 1. No key-expiry exception,
+Read/Write/Delete diagnostics), scoped to foundation evaluated plans/main.tf.
+On **2026-11-29**, the owner approved both as by design without calendar expiry.
+Re-review the firewall mismatch if consumers, service dependencies, firewall
+controls or the rule change; re-review the logging mismatch if storage services,
+diagnostic coverage or the rule change. Missing Blob diagnostics and actual
+cloud reachability, permissions and log delivery are not waived.
+The dedicated policy validates exact IDs/path and both approval records,
+rejecting extra fields including expiry before scanning. Mandatory
+unsuppressed, expired-copy and wrong-path real
+scanner proofs each return the two findings and exit 1. The expired copy is a
+negative control, not a calendar expiry for these design decisions. No key-expiry exception,
 static scanner-only expiry, extra Queue configuration or broader approval may be
-substituted. The provider explicitly disables storage data-plane availability;
+substituted.
+Generated SARIF and foundation exception-proof JSON/logs are always retained,
+including on failure, in the downloadable `trivy-iac-evidence-<run>-<attempt>`
+CI artifact for 14 days. Missing files fail the retention step; Code Scanning
+uploads are separate. These reports are offline proof, not cloud readiness.
+The provider explicitly disables storage data-plane availability;
 native inventory validation rejects both module calls and planned child modules.
 Trivy does not provide equivalent AzAPI Cosmos coverage; mandatory native plan
 policy assertions and source mutations enforce the exact account body and container
