@@ -266,7 +266,7 @@ class TestZipBombProtection:
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])
 def test_rejects_utf16_doctype(encoding: str) -> None:
-    from treesight.parsers import validate_kml_bytes
+    from treesight.parsers import KmlDoctypeError, validate_kml_bytes
 
     kml = """<?xml version="1.0" encoding="UTF-16"?>
     <!DOCTYPE kml [<!ENTITY label "Benign plot">]>
@@ -274,7 +274,7 @@ def test_rejects_utf16_doctype(encoding: str) -> None:
       <Document><name>&label;</name></Document>
     </kml>""".encode(encoding)
 
-    with pytest.raises(ValueError, match="DOCTYPE"):
+    with pytest.raises(KmlDoctypeError, match="DOCTYPE"):
         validate_kml_bytes(kml)
 
 
@@ -289,13 +289,13 @@ def test_accepts_valid_utf16_kml(encoding: str, sample_kml_bytes: bytes) -> None
 
 
 def test_rejects_utf16_external_doctype_without_loading_it() -> None:
-    from treesight.parsers import validate_kml_bytes
+    from treesight.parsers import KmlDoctypeError, validate_kml_bytes
 
     kml = """<?xml version="1.0" encoding="UTF-16"?>
     <!DOCTYPE kml SYSTEM "https://example.invalid/unused.dtd">
     <kml xmlns="http://www.opengis.net/kml/2.2"/>""".encode("utf-16")
 
-    with pytest.raises(ValueError, match="DOCTYPE"):
+    with pytest.raises(KmlDoctypeError, match="DOCTYPE"):
         validate_kml_bytes(kml)
 
 

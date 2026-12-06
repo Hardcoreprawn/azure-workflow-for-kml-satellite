@@ -7,10 +7,17 @@ import zipfile
 from io import BytesIO
 
 from treesight.constants import (
+    KML_DOCTYPE_REJECTION_CODE,
     MAX_KMZ_COMPRESSION_RATIO,
     MAX_KMZ_DECOMPRESSED_BYTES,
     MAX_KMZ_FILE_COUNT,
 )
+
+
+class KmlDoctypeError(ValueError):
+    """Raised when KML contains an unsupported DOCTYPE declaration."""
+
+    code = KML_DOCTYPE_REJECTION_CODE
 
 
 def ensure_closed(ring: list[list[float]]) -> list[list[float]]:
@@ -99,7 +106,7 @@ def validate_kml_bytes(data: bytes) -> None:
     """
     # Fast pre-flight: reject DOCTYPE before even touching the XML parser.
     if _DOCTYPE_RE.search(data):
-        raise ValueError("KML contains a DOCTYPE declaration — DTD/entity declarations are not permitted")
+        raise KmlDoctypeError("KML contains a DOCTYPE declaration — DTD/entity declarations are not permitted")
 
     import lxml.etree as etree
 
@@ -116,7 +123,7 @@ def validate_kml_bytes(data: bytes) -> None:
 
     # XML document metadata detects declarations in non-ASCII encodings too.
     if root.getroottree().docinfo.internalDTD is not None:
-        raise ValueError("KML contains a DOCTYPE declaration — DTD/entity declarations are not permitted")
+        raise KmlDoctypeError("KML contains a DOCTYPE declaration — DTD/entity declarations are not permitted")
 
     # Verify KML namespace on root element
     ns = etree.QName(root).namespace or ""
@@ -128,6 +135,7 @@ from treesight.parsers.fiona_parser import parse_kml_fiona  # noqa: E402
 from treesight.parsers.lxml_parser import parse_kml_lxml  # noqa: E402
 
 __all__ = [
+    "KmlDoctypeError",
     "ensure_closed",
     "maybe_unzip",
     "parse_kml_fiona",

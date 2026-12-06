@@ -533,6 +533,29 @@ class TestOrchestratorPhaseFunctions:
 class TestPhaseIngestionAoiLimitGate:
     """Verify _phase_ingestion enforces aoi_limit before fan-out."""
 
+    def test_doctype_rejection_sets_user_facing_failure_status(self):
+        from blueprints.pipeline.orchestrator import _phase_ingestion
+
+        ctx = MagicMock()
+        rejected = {"status": "rejected", "failure_code": "unsupported_kml_doctype"}
+        gen = _phase_ingestion(ctx, {"blob_name": "private-parcel.kml", "tier": "free"}, "inst-1", {})
+        gen.send(None)
+
+        with pytest.raises(ValueError, match="unsupported_kml_doctype"):
+            gen.send(rejected)
+
+        ctx.set_custom_status.assert_any_call(
+            {
+                "phase": "ingestion",
+                "step": "input_rejected",
+                "failure_code": "unsupported_kml_doctype",
+                "user_message": (
+                    "We couldn't process this KML because it contains a DOCTYPE/DTD declaration, "
+                    "which isn't supported. Re-export it without a DTD or custom XML entities, then try again."
+                ),
+            }
+        )
+
     def test_over_limit_raises_before_prepare_aoi(self):
         """Over-limit input fails before scheduling prepare_aoi tasks."""
         from unittest.mock import MagicMock

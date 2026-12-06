@@ -80,6 +80,7 @@ def parse_kml(payload: _Payload) -> list[dict[str, Any]] | dict[str, Any]:
         raise TypeError(f"parse_kml expects dict payload, got {type(payload).__name__}")
 
     from treesight.models.blob_event import BlobEvent
+    from treesight.parsers import KmlDoctypeError
     from treesight.pipeline.ingestion import parse_kml_from_blob
     from treesight.storage.client import BlobStorageClient
     from treesight.storage.offload import PayloadOffloader
@@ -95,7 +96,14 @@ def parse_kml(payload: _Payload) -> list[dict[str, Any]] | dict[str, Any]:
         blob_event.container_name,
         blob_event.blob_name,
     )
-    features = parse_kml_from_blob(blob_event, storage)
+    try:
+        features = parse_kml_from_blob(blob_event, storage)
+    except KmlDoctypeError:
+        logger.warning(
+            "KML_DOCTYPE_REJECTED",
+            extra={"custom_properties": {"event": "kml_input_rejected", "reason": "doctype"}},
+        )
+        return {"status": "rejected", "failure_code": KmlDoctypeError.code}
     logger.info("parse_kml: got features=%d", len(features))
 
     from treesight.constants import MAX_FEATURES_PER_KML
