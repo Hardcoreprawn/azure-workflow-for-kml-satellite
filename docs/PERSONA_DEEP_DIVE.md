@@ -6,6 +6,14 @@
 **Status:** Research-backed analysis  
 **Purpose:** Obsessive examination of who buys this, why, whether we meet the need, how to price it, and exactly how to position against GFW and GEE.
 
+> **Current-direction pointer:** This dated persona research is context, not a
+> current launch plan or shipped-feature inventory. [The roadmap](ROADMAP.md#direction)
+> governs direction: `/eudr/` launches first, with the satellite pipeline as shared
+> infrastructure. Conservation is mothballed until EUDR reaches revenue; agriculture
+> and other verticals are deferred. Use [the journey inventory](EUDR_USER_JOURNEYS.md)
+> and [runbook](OPERATIONS_RUNBOOK.md#workflow-evidence) to distinguish implementation,
+> browser integration and release proof.
+
 ---
 
 ## Table of Contents
@@ -1072,7 +1080,7 @@ claims as directional, not verified).
 | **Enterprise security** | SSO/OAuth, multi-tenancy, RBAC | ❌ CIAM auth only, no SSO/SAML, no role-based access (J9 Gap 1) |
 | **Pricing** | Not published (demo/quote-gated) | £19–£49/month self-serve, transparent |
 
-**Honest assessment:** TraceX competes on *process automation and TRACES submission* — it assumes the hard evidentiary question ("was this plot actually deforested?") is solved elsewhere (JRC/Hansen forest-loss layers) and focuses on getting supplier data captured and a DDS filed. Canopex competes on the opposite end: materially deeper, multi-source satellite evidence and AI interpretation, with weaker supply-chain-process tooling.
+**Honest assessment:** TraceX competes on _process automation and TRACES submission_ — it assumes the hard evidentiary question ("was this plot actually deforested?") is solved elsewhere (JRC/Hansen forest-loss layers) and focuses on getting supplier data captured and a DDS filed. Canopex competes on the opposite end: materially deeper, multi-source satellite evidence and AI interpretation, with weaker supply-chain-process tooling.
 
 **What this confirms, not merely suggests:** TraceX is a real, funded, live product built around exactly the "supplier coordination" gap flagged in #1383 — independent market validation that the gap is real, without changing the verdict that Canopex shouldn't build the supplier-facing half of it ahead of a paying customer's explicit ask (see #1383 for the full reasoning). It also confirms the EU Information System is not "blocked"/non-operational as earlier docs assumed — TRACES NT is live today with a concrete enforcement deadline (large/medium operators: 30 December 2026, delayed 12 months from the original December 2025 date by a December 2025 amending regulation; small/micro operators: 30 June 2027), which raises the priority of J6 Gap 3 (formal DDS template) from "low, blocked" to "should be revisited before the Q4 2026 deadline window."
 

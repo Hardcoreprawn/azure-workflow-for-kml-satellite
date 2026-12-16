@@ -1,5 +1,12 @@
 # Project Initiation Document (PID)
 
+> **Current-direction pointer:** This dated requirements document is not a
+> shipped-feature inventory. [The roadmap](ROADMAP.md#direction) governs current
+> direction: `/eudr/` launches first; the satellite pipeline is shared infrastructure.
+> Conservation is mothballed until EUDR reaches revenue; other verticals are deferred.
+> Use the [runbook](OPERATIONS_RUNBOOK.md#workflow-evidence) for release evidence,
+> not historical requirements or stage completion.
+
 ## Canopex — Multi-Tenant SaaS Platform for KML-Based Satellite Imagery Acquisition, Analysis, and Monitoring
 
 | Field | Detail |

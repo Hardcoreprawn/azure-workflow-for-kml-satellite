@@ -89,6 +89,66 @@ HTML_PAGES = [
 ]
 
 
+class TestEudrLaunchDocs:
+    """Keep launch guidance distinct from historical plans and release proof."""
+
+    def test_active_guidance_is_eudr_first(self) -> None:
+        guidance = (ROOT / ".github/instructions/persona-product.instructions.md").read_text()
+        assert "/eudr/" in guidance
+        assert "reusable infrastructure" in guidance
+        assert "mothballed" in guidance
+        assert "5 real analyses/month" not in guidance
+        assert '"Start Free" CTA → `/app/`' not in guidance
+
+    def test_readme_describes_current_identity_accounting_and_execution(self) -> None:
+        readme = README_MD.read_text()
+        assert "CIAM" in readme and "bearer" in readme
+        assert "organisation-owned" in readme
+        assert "check_order_status" in readme and "Durable timers" in readme
+        assert "Both currently register HTTP" not in readme
+        assert "Diagnostics currently allow\nanonymous" not in readme
+        assert "AzureStorage" in readme and "Microsoft.Web" in readme
+        assert "ADR 0008" in readme
+
+    def test_release_evidence_separates_implemented_proposed_and_manual(self) -> None:
+        runbook = (ROOT / "docs/OPERATIONS_RUNBOOK.md").read_text()
+        evidence = runbook.split("### Workflow Evidence", 1)[1].split("## Smoke Tests", 1)[0]
+        assert "Implemented checks" in evidence
+        assert "Proposed release gate" in evidence
+        assert "Manual evidence" in evidence
+        assert "not invoked" in evidence and "e2e_smoke_gate.py" in evidence
+        assert "#1013" in evidence and "#708" in evidence
+        assert "Stage completion is not production readiness" in evidence
+        rollout = (ROOT / "docs/PRODUCTION_ROLLOUT_SPEC.md").read_text()
+        assert "#1013" in rollout and "#708" in rollout
+        assert "Stage 2E" in rollout
+
+    def test_journeys_inventory_conversion_and_draft_dds_without_certification(self) -> None:
+        journeys = (ROOT / "docs/EUDR_USER_JOURNEYS.md").read_text()
+        assert "parse_csv" in journeys and "convertCSVToKml" in journeys
+        assert "eudr-dds" in journeys
+        assert "browser integration" in journeys
+        assert "not legal certification" in journeys
+        assert "not TRACES submission" in journeys
+        assert "**No formal due diligence statement template.**" not in journeys
+        assert "**No CSV upload in the frontend.**" not in journeys
+
+    def test_journeys_preserve_existing_org_summary_without_claiming_completeness(self) -> None:
+        journeys = (ROOT / "docs/EUDR_USER_JOURNEYS.md").read_text()
+        assert "organisation-level run/parcel counts" in journeys
+        assert "/api/eudr/summary-export" in journeys
+        assert "bounded recent-run export" in journeys
+        assert "not a complete supplier-risk portfolio" in journeys
+        assert "**No supplier portfolio view.**" not in journeys
+
+    @pytest.mark.parametrize("filename", ["PID.md", "PERSONA_DEEP_DIVE.md"])
+    def test_historical_research_points_to_current_direction(self, filename: str) -> None:
+        introduction = (ROOT / "docs" / filename).read_text().split("## Table of Contents", 1)[0]
+        assert "ROADMAP.md" in introduction
+        assert "/eudr/" in introduction
+        assert "mothballed" in introduction
+
+
 # ---------------------------------------------------------------------------
 # 1. Container Apps scaling limits
 # ---------------------------------------------------------------------------
