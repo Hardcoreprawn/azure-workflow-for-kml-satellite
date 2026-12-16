@@ -8,7 +8,7 @@ from scripts.backlog_autopilot import (
     AgentPrCapacity,
     IssueCandidate,
     assign_issue_to_copilot,
-    can_dispatch_work,
+    capacity_bounded_assignment_count,
     compute_budget_status,
     compute_mix_report,
     fallback_priority_score,
@@ -444,12 +444,33 @@ def test_ba_docs_label_requires_complete_file_metadata(monkeypatch) -> None:
 
 def test_capacity_gate_enforces_independent_work_and_ba_docs_limits() -> None:
     for ba_docs in (0, 1):
-        assert can_dispatch_work(AgentPrCapacity(work=4, ba_docs=ba_docs), max_work_prs=5)
-        assert not can_dispatch_work(AgentPrCapacity(work=5, ba_docs=ba_docs), max_work_prs=5)
-        assert not can_dispatch_work(AgentPrCapacity(work=6, ba_docs=ba_docs), max_work_prs=5)
+        assert (
+            capacity_bounded_assignment_count(
+                AgentPrCapacity(work=4, ba_docs=ba_docs), requested_assignments=2, max_work_prs=5
+            )
+            == 1
+        )
+        assert (
+            capacity_bounded_assignment_count(
+                AgentPrCapacity(work=5, ba_docs=ba_docs), requested_assignments=2, max_work_prs=5
+            )
+            == 0
+        )
+        assert (
+            capacity_bounded_assignment_count(
+                AgentPrCapacity(work=6, ba_docs=ba_docs), requested_assignments=2, max_work_prs=5
+            )
+            == 0
+        )
 
-    assert not can_dispatch_work(AgentPrCapacity(work=0, ba_docs=2), max_work_prs=5)
-    assert not can_dispatch_work(AgentPrCapacity(work=5, ba_docs=0), max_work_prs=6)
+    assert (
+        capacity_bounded_assignment_count(AgentPrCapacity(work=0, ba_docs=2), requested_assignments=2, max_work_prs=5)
+        == 0
+    )
+    assert (
+        capacity_bounded_assignment_count(AgentPrCapacity(work=5, ba_docs=0), requested_assignments=2, max_work_prs=6)
+        == 0
+    )
 
 
 def test_open_pr_metadata_failure_is_not_an_empty_queue(monkeypatch) -> None:

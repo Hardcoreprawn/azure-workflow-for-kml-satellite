@@ -65,9 +65,17 @@ class AgentPrCapacity:
     ba_docs: int
 
 
-def can_dispatch_work(capacity: AgentPrCapacity, *, max_work_prs: int) -> bool:
+def capacity_bounded_assignment_count(
+    capacity: AgentPrCapacity,
+    *,
+    requested_assignments: int,
+    max_work_prs: int,
+) -> int:
+    if capacity.ba_docs > MAX_OPEN_BA_DOCS_PRS:
+        return 0
     work_limit = min(max_work_prs, MAX_OPEN_WORK_PRS)
-    return capacity.work < work_limit and capacity.ba_docs <= MAX_OPEN_BA_DOCS_PRS
+    remaining_slots = max(0, work_limit - capacity.work)
+    return min(max(0, requested_assignments), remaining_slots)
 
 
 def _days_in_month(today: date) -> int:
@@ -756,7 +764,12 @@ def main() -> int:
         return 0
 
     open_pr_capacity = load_open_agent_pr_capacity(token=cfg.token, owner=cfg.owner, repo=cfg.repo)
-    if not can_dispatch_work(open_pr_capacity, max_work_prs=cfg.max_open_work_prs):
+    assignment_capacity = capacity_bounded_assignment_count(
+        open_pr_capacity,
+        requested_assignments=cfg.max_new_assignments,
+        max_work_prs=cfg.max_open_work_prs,
+    )
+    if assignment_capacity == 0:
         print(
             f"queue_throttle: work_prs={open_pr_capacity.work} "
             f"max_work_prs={min(cfg.max_open_work_prs, MAX_OPEN_WORK_PRS)} "
@@ -788,7 +801,7 @@ def main() -> int:
     in_progress = load_open_pr_linked_issues(token=cfg.token, owner=cfg.owner, repo=cfg.repo)
     targets = select_issues(
         issues,
-        max_new_assignments=cfg.max_new_assignments,
+        max_new_assignments=assignment_capacity,
         issues_with_open_prs=in_progress,
         allow_idle_fallback=cfg.allow_idle_fallback,
     )
