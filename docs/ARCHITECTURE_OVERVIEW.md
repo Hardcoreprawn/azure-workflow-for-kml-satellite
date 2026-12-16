@@ -52,6 +52,19 @@ bootstrap/state-and-identity slice #1625 merged in #1626; current runtime still 
 AzureStorage. API/bundle/region verification, production SKU, budget and deployed
 wake-up evidence remain gates. No deployment freeze is lifted.
 
+Owner decision, 2026-12-16:
+[ADR 0009](adr/0009-unified-bounded-kml-ingestion.md) defines one authenticated,
+bounded KML/KMZ ingestion pipeline for small submissions and eventual large
+portfolios. The target replaces browser-direct SAS uploads with application
+admission, private staging, bounded validation, whole-file acceptance and bounded
+execution using existing Blob/Cosmos/Durable responsibilities. Larger workloads
+change worker capacity and batching, not geometry, ownership or accounting
+semantics. This is accepted direction, not implemented streaming or demonstrated
+portfolio capacity. #1726 links the delivery slices; #1683 retains viable
+deny-default Storage caller access after the host migration. #1719 supplies the
+offline ACL/activation baseline, not connectivity proof. No cloud activation,
+larger launch limits or separate large-customer processing path is approved.
+
 The owner also accepted governance-owned application namespaces/vaults and scoped
 foundation authority (#1628), followed by the bounded Blob/CMK/audit core (#1627).
 Foundation manages the application key, without vault control-plane writes;
@@ -106,6 +119,14 @@ Cosmos is not a substitute queue and should not duplicate Durable execution stat
 as a second coordinator. See the data model for authoritative records, partition
 keys, fallbacks and single-document transaction limits. Serverless request-based
 billing does not eliminate storage charges or prove total idle cost is zero.
+
+Current KML ingestion downloads the whole source, decompresses KMZ into memory,
+validates a full XML tree and tries Fiona/GDAL before an lxml fallback. The
+activity checks the feature limit after parsing. Configured byte/feature/archive
+limits are not proof of bounded-memory streaming, polygon-complexity limits or
+large-portfolio capacity. The current-runtime diagram above intentionally retains
+the SAS path until its tested replacement ships; the accepted replacement is in
+ADR 0009, not a second supported production pipeline.
 
 ## Pipeline and Verification
 
