@@ -143,9 +143,6 @@ services:
       IMAGERY_MAX_CLOUD_COVER_PCT: "20.0"
       AOI_BUFFER_M: "100.0"
       AOI_MAX_AREA_HA: "10000.0"
-      DEMO_VALET_TOKEN_SECRET: local-dev-secret-change-me  # pragma: allowlist secret
-      DEMO_VALET_TOKEN_TTL_SECONDS: "86400"
-      DEMO_VALET_TOKEN_MAX_USES: "3"
       # Dummy values so treesight.config.validate_config() doesn't fail
       # startup (§8.6 requires these set unconditionally). REQUIRE_AUTH
       # stays unset/false here, so nothing ever verifies these against a
@@ -215,9 +212,6 @@ services:
       IMAGERY_MAX_CLOUD_COVER_PCT: "20.0"
       AOI_BUFFER_M: "100.0"
       AOI_MAX_AREA_HA: "10000.0"
-      DEMO_VALET_TOKEN_SECRET: local-dev-secret-change-me  # pragma: allowlist secret
-      DEMO_VALET_TOKEN_TTL_SECONDS: "86400"
-      DEMO_VALET_TOKEN_MAX_USES: "3"
       CIAM_AUTHORITY: "${CIAM_AUTHORITY:-https://ciam.example.com}"
       CIAM_TENANT_ID: "${CIAM_TENANT_ID:-local-dev-tenant}"
       CIAM_API_AUDIENCE: "${CIAM_API_AUDIENCE:-api://local-dev-audience}"

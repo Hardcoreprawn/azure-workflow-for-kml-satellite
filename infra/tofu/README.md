@@ -15,6 +15,63 @@ legacy root, and does not own RG/vault lifecycle or application grants.
 - `infra/tofu` owns all Azure resources for migrated environments.
 - Do not run Bicep deployments against the same environment after cutover.
 
+## Defender pricing: credential-free validation
+
+The retained root's subscription-wide policy (#850, #1721) is unchanged for both
+`dev` and `prd`: AppServices, StorageAccounts and KeyVaults remain Standard
+(the latter two retain PerTransaction); the eleven unused/low-value plans remain
+Free. Discovery and FoundationalCspm retain their **exact names and Standard
+tiers** through the existing locked AzAPI 2.9.0 provider, because AzureRM 4.68.0
+rejects those names in its `resource_type` enum. No provider upgrade, additional
+paid plan, extension or coverage substitution is involved.
+
+Semantic evidence (checked 2026-12-16):
+
+- [Azure's landing-zone source](https://github.com/Azure/ALZ-Bicep/blob/a488767644eab724c8367853bee74233bf2b46f1/accelerator/scripts/destroy-landing-zone.ps1#L144-L165)
+  explicitly classifies `Discovery` and `FoundationalCspm` as Standard-only plans
+  and preserves that tier even when resetting other plans to Free. This is
+  source evidence, not an instruction to run that destructive script.
+- [ARM pricing update, API 2024-01-01](https://learn.microsoft.com/en-us/rest/api/defenderforcloud/pricings/update?view=rest-defenderforcloud-2024-01-01)
+  addresses `/subscriptions/{id}/providers/Microsoft.Security/pricings/{pricingName}`
+  and writes `properties.pricingTier`; the two AzAPI updates use those exact IDs
+  and only that property.
+- [AzureRM 4.68.0 source](https://github.com/hashicorp/terraform-provider-azurerm/blob/v4.68.0/internal/services/securitycenter/security_center_subscription_pricing_resource.go)
+  excludes both names. `CloudPosture` is **not** an alias:
+  [Microsoft's CSPM guidance](https://learn.microsoft.com/en-us/azure/defender-for-cloud/concept-cloud-security-posture-management)
+  distinguishes free Foundational CSPM from paid Defender CSPM, and
+  [Azure's built-in policy](https://github.com/Azure/azure-policy/blob/f00a11fea9d0ed9db48f9eed7d1fa04ff7a9810e/built-in-policies/policyDefinitions/Security%20Center/ASC_Azure_Defender_CSPM_DINE.json)
+  enables the latter using `CloudPosture`/Standard.
+
+`azapi_update_resource` manages only these existing subscription pricing
+properties. Its [locked-provider lifecycle](https://github.com/Azure/terraform-provider-azapi/blob/v2.9.0/docs/resources/update_resource.md)
+performs no Azure operation on removal, avoiding a foundation downgrade/delete.
+This is direct pre-live schema evolution, not a compatibility layer or state
+migration: there is no current Azure deployment. If a separately managed state
+contains either old AzureRM address, stop for owner-reviewed adoption; do not
+apply a destructive replacement or infer migration authority from this fix.
+
+Validate without Azure credentials or a remote backend:
+
+```bash
+tofu -chdir=infra/tofu init -backend=false -input=false -lockfile=readonly
+tofu -chdir=infra/tofu validate -no-color
+make test-fast TESTS="tests/test_retained_infrastructure_security.py"
+```
+
+The CI Lint job runs the same locked-provider root init/validate commands
+separately from `make test-retained-infra`, which exercises the closed activation
+guard. Policy checks ignore HCL line/block comments while preserving quoted
+values. Regressions reject added paid AzAPI plans, commented-out foundations
+and stale commented assignments as well as foundation name/tier substitutions.
+
+Native validation proves provider/configuration acceptance, not live API
+convergence, billing or coverage. The #1719 activation guard and deployment
+freeze remain closed; do not bypass them for a plan or validation. No cloud
+changes or spend are authorized. Governance/owner review and separately approved
+live evidence remain prerequisites to activation. Reverting this offline change
+restores the validation failure, not a cloud rollback; any eventual pricing
+rollback requires an explicit owner-approved tier update before removing AzAPI.
+
 ## Bootstrap (manual, one-time)
 
 There is **no checked-in bootstrap script**. Backend state storage and GitHub

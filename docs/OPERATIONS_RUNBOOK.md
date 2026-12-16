@@ -1000,8 +1000,30 @@ Operational checks:
    Without those settings, APIs fall back to Durable history + stale-run
    classification only.
 
-If startup evidence is missing, query for `logger=function_app` first to confirm
-the startup logging installer ran before config validation and replay-store setup.
+In both entrypoints, source ordering places configured logging before config
+validation and rate-limiter setup; it does not emit an unconditional startup-success
+record. Inspect Functions host/worker diagnostics for config-validation failures,
+`logger=function_app` for limiter-setup warnings in either deployed app
+(`function_app_orch` when imported directly), and
+`logger=treesight.security.rate_limit` for Table-creation warnings.
+Absence of warnings is not proof of healthy startup: use readiness checks,
+registered-function evidence and an authenticated journey.
+Both Function Apps attempt Table-backed rate-limiter setup only when a storage
+connection string or account name is configured; without either setting, the
+default limiters remain in memory. An exception escaping setup is logged by the
+entrypoint, but sequential limiter installation can leave mixed backends.
+A Table-creation warning is caught inside the Table-backed limiter and does not
+prevent its installation; it does not establish in-memory fallback.
+At request time, `logger=treesight.security.rate_limit` warnings containing
+`Azure Table error` or `all retries exhausted` and `failing open` mean affected
+requests are allowed without throttling, not switched to in-memory enforcement.
+Other Table errors can escape without either warning: if `ratelimits` is missing,
+inserting a new counter can fail the request. Check Functions worker exception
+logs and verify that `ratelimits` exists in the configured storage account.
+Function readiness does not establish the active backend or shared cross-instance
+enforcement.
+The retired demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings
+have been removed. This does not change host/Durable storage or its permissions.
 
 ## Troubleshoot Common Failures
 

@@ -82,7 +82,6 @@ run_test() {
   log "Gate: test (inside ${DEV_IMAGE})"
   local test_env=(
     -e AzureWebJobsStorage="UseDevelopmentStorage=true"  # pragma: allowlist secret
-    -e DEMO_VALET_TOKEN_SECRET="ci-test-secret"  # pragma: allowlist secret
     -e CIAM_AUTHORITY="https://canopex.ciamlogin.com"
     -e CIAM_TENANT_ID="ci-test-tenant"
     -e CIAM_API_AUDIENCE="api://ci-test-audience"

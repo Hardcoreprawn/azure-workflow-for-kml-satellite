@@ -120,6 +120,10 @@ jobs:
         with:
           tofu_version: "1.13.2"
           tofu_wrapper: false
+      - name: Validate retained root with locked providers
+        run: |
+          tofu -chdir=infra/tofu init -backend=false -input=false -lockfile=readonly
+          tofu -chdir=infra/tofu validate -no-color
       - name: Validate retained infrastructure activation guard
         run: make test-retained-infra
       - name: Validate isolated bootstrap contracts
@@ -144,7 +148,6 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     env:
       AzureWebJobsStorage: "UseDevelopmentStorage=true"
-      DEMO_VALET_TOKEN_SECRET: "ci-test-secret"  # pragma: allowlist secret
       CIAM_AUTHORITY: "https://canopex.ciamlogin.com"
       CIAM_TENANT_ID: "ci-test-tenant"
       CIAM_API_AUDIENCE: "api://ci-test-audience"

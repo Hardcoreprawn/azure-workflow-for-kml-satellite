@@ -132,8 +132,6 @@ class TestTableRateLimiter:
         monkeypatch: pytest.MonkeyPatch,
         module_name: str,
     ) -> None:
-        import treesight.security as security
-
         rate_limit = importlib.import_module("treesight.security.rate_limit")
         mock_table_service_client = MagicMock()
         real_wire_rate_limiters = rate_limit.wire_rate_limiters
@@ -148,7 +146,6 @@ class TestTableRateLimiter:
             real_wire_rate_limiters(table_service_client=mock_table_service_client)
 
         monkeypatch.setattr(rate_limit, "wire_rate_limiters", wire_rate_limiters_for_test)
-        monkeypatch.setattr(security, "TableReplayStore", MagicMock())
 
         monkeypatch.setenv("PIPELINE_ROLE", "orchestrator" if module_name == "function_app_orch" else "full")
         module = importlib.import_module(module_name)

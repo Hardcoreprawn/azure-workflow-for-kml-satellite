@@ -236,7 +236,7 @@ class TestFunctionAppStartupLogging:
             assert logger.handlers == []
             assert logger.propagate is True
 
-    def test_start_up_warning_emits_json_when_replay_store_initialisation_fails(self, monkeypatch):
+    def test_start_up_warning_emits_json_when_rate_limiter_initialisation_fails(self, monkeypatch):
         original_appinsights = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
         original_storage = os.environ.get("AzureWebJobsStorage")  # noqa: SIM112
 
@@ -248,7 +248,7 @@ class TestFunctionAppStartupLogging:
 
         config_mod = importlib.import_module("treesight.config")
         log_mod = importlib.import_module("treesight.log")
-        security_mod = importlib.import_module("treesight.security")
+        rate_limit_mod = importlib.import_module("treesight.security.rate_limit")
 
         importlib.reload(config_mod)
 
@@ -260,11 +260,10 @@ class TestFunctionAppStartupLogging:
             lambda *args, **kwargs: real_stream_handler(stream),
         )
 
-        class BoomReplayStore:
-            def __init__(self, *_args, **_kwargs):
-                raise RuntimeError("boom")
+        def fail_rate_limiter_wiring(**_kwargs: object) -> None:
+            raise RuntimeError("boom")
 
-        monkeypatch.setattr(security_mod, "TableReplayStore", BoomReplayStore)
+        monkeypatch.setattr(rate_limit_mod, "wire_rate_limiters", fail_rate_limiter_wiring)
 
         sys.modules.pop("function_app", None)
         importlib.import_module("function_app")
@@ -272,7 +271,7 @@ class TestFunctionAppStartupLogging:
         payloads = [
             json.loads(line)
             for line in stream.getvalue().splitlines()
-            if "Could not initialise Table replay store" in line
+            if "Could not initialise Table rate limiters" in line
         ]
         assert len(payloads) == 1
         assert payloads[0]["logger"] == "function_app"
