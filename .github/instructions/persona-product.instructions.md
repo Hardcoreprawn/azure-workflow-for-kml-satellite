@@ -10,21 +10,29 @@ applyTo:
 ---
 # Persona Product Guidelines
 
-## Entry Point Decision (2026-04-12)
+## Current Launch Direction
 
-The product entry point is the **Free Tier** (authenticated, 5 real analyses/month).
-Demo mode (`?mode=demo`) is deprecated (#532). There is no unauthenticated preview
-of the dashboard. The landing page describes the product; the app requires sign-in.
+Follow [the roadmap](../../docs/ROADMAP.md#direction): **EUDR is the launch app**.
+The satellite pipeline is reusable infrastructure, not a competing launch product.
+Conservation is mothballed until EUDR reaches revenue; agriculture and other
+verticals are deferred. Retain their code without promoting or expanding them.
 
-- **Landing page** → clear value proposition, real prices, "Start Free" CTA → `/app/`
-- **`/app/` unauthenticated** → sign-in gate with free-tier messaging
-- **`/app/` authenticated, first run** → sample KML picker, one-click first analysis
-- **Showcase** (pre-computed static demos for anonymous visitors) → deferred until pipeline is proven
+- **Landing page** → EUDR value proposition → `/eudr/`.
+- **EUDR app** → CIAM sign-in; organisation-owned billing and accounting.
+  The launch offer is 2 trial parcels, then £49/month base plus £3/parcel
+  metered overage with graduated volume tiers. Do not infer enforcement from copy;
+  verify the billing implementation and tests before changing pricing guidance.
+- **`/account/`** → shared account, billing and organisation settings.
+- **`/app/`** → retained conservation surface, not the acquisition destination.
+- Demo mode (`?mode=demo`) is deprecated (#532); showcase work remains deferred.
 
-- Start by naming the primary persona: conservation, ESG/EUDR, or agricultural advisor.
-- State the job-to-be-done in operational terms: evidence generation, compliance proof, or batch field decision support.
+- Start by naming the primary persona, normally the EUDR compliance operator.
+- State the job-to-be-done in operational terms: evidence review, audit preparation, or batch parcel handling.
 - Prefer simpler non-GIS workflows over technically clever expert workflows. Users should not need to think like remote-sensing specialists to succeed.
 - Make the value legible. A user-facing change should clearly improve speed, confidence, repeatability, or exportability.
+- Satellite screening and draft DDS exports support due diligence; they are not
+  legal certification or TRACES submission. Code presence, usable browser
+  integration and deployed proof are separate acceptance signals.
 
 ## Persona-Specific Biases
 
@@ -36,4 +44,5 @@ of the dashboard. The landing page describes the product; the app requires sign-
 
 - Do not add jargon-heavy UX when a plain-language explanation would work.
 - Do not ship a feature that looks powerful but still leaves the persona doing manual stitching in spreadsheets or GIS tools.
-- Do not treat free-tier upload success as enough; identify what paid-tier outcome becomes more compelling.
+- Do not treat trial upload success as complete evidence or release readiness;
+  verify review/export outcomes and the runbook's applicable release gates.

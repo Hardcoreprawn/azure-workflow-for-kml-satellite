@@ -35,18 +35,23 @@ Durable task hub -> compute Function App
 ```
 
 The API-facing app is named `orchestrator`, but compute currently executes both
-Durable orchestration functions and activities. Both currently register HTTP
-handlers. The intended target is a lightweight admission/API service with durable
-buffering and independently scaled workers, retaining health probes but not the
-full user API on compute. Azure coupling is intentional. Scale-to-zero is preferred
-where wake-up latency is acceptable; hosting choice, latency budget and Batch
-capacity require measured evidence. See the architecture overview for current/target
-differences and follow-up work.
+Durable orchestration functions and activities. Admission owns business HTTP and
+Event Grid ingress; compute exposes only health/readiness application probes.
+Acquisition uses single-shot `check_order_status` activities and Durable timers,
+not blocking `poll_order` sleeps. Accounting is organisation-owned, not a per-user
+quota pool.
+
+The checked-in Azure configuration still uses Microsoft.Web Function Apps and
+AzureStorage; the application is local-only. [ADR 0008](docs/adr/0008-supported-azure-hosting-and-deployment-ownership.md)
+records the approved future native Container Apps Functions + DTS direction,
+with sleeping heavy workers and DTS Consumption for eventual DEV only. Migration,
+cloud authorization, wake-up behavior and production readiness remain separate
+gates; this is not deployed proof or a zero-idle-cost claim.
 
 Authentication uses MSAL.js and Entra External ID (CIAM) bearer JWTs. SWA serves
-static files, not trusted authentication headers. Diagnostics currently allow
-anonymous access by instance ID; authentication and run-access authorization are
-required before leaving local development. That change is not yet enforced.
+static files, not trusted authentication headers. Diagnostics enforce bearer
+identity and originating-organisation access before Durable/telemetry reads.
+Local tests do not prove deployed CIAM configuration or Azure network isolation.
 
 ## Development
 
