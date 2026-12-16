@@ -545,11 +545,13 @@ runs `scripts/e2e_local.py` with the scheduler connection string. Run
 event delivery, a Durable timer and Functions host restart while the emulator
 stays alive. The verified local stack used Functions Core Tools 4.17.0, runtime
 4.1055.300.26527, Durable extension 3.12.3, extension bundle 4.35.0, and the
-image digests pinned in the Compose file. A refreshed 50-AOI run completed 350
-downloads in 46.51 seconds, excluding host startup. It wrote 100 claim blobs
-to `pipeline-payloads` (largest 53,338 bytes) and stored the 4,003,392-byte
-manifest in `kml-output`. The separate probe completed after receiving an
-external event and firing its timer following a Functions host restart.
+image digests pinned in the Compose file. A refreshed 50-AOI run used a
+task-local Pro-tier ticket (the un-ticketed Free-tier negative control correctly
+rejected 50 AOIs above its five-AOI cap) and completed 350 downloads in 43.36
+seconds, excluding host startup. It wrote 360 claim blobs to `pipeline-payloads`
+(largest 53,338 bytes) and stored the 4,003,170-byte manifest in `kml-output`.
+The separate probe completed after receiving an external event and firing its
+timer following a Functions host restart.
 
 Durable Task Scheduler documents a 1 MiB limit for orchestrator/activity inputs
 and outputs and a 3.9 MiB work-item completion limit. The emulator reproduced
