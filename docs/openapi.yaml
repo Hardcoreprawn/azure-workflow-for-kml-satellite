@@ -2403,10 +2403,187 @@ components:
           type: string
       required: [saved, path]
 
+    EnrichmentCoordinate:
+      type: array
+      minItems: 2
+      maxItems: 2
+      prefixItems:
+        - type: number
+          minimum: -180
+          maximum: 180
+        - type: number
+          minimum: -90
+          maximum: 90
+
+    EnrichmentRing:
+      type: array
+      minItems: 4
+      items:
+        $ref: "#/components/schemas/EnrichmentCoordinate"
+
+    EnrichmentPolygonPart:
+      type: object
+      properties:
+        outer:
+          $ref: "#/components/schemas/EnrichmentRing"
+        inners:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrichmentRing"
+      required: [outer]
+      additionalProperties: false
+
+    EnrichmentPolygonGeometry:
+      type: object
+      properties:
+        parts:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/EnrichmentPolygonPart"
+        crs:
+          type: string
+          const: EPSG:4326
+      required: [parts]
+      additionalProperties: false
+
+    EnrichmentCenter:
+      type: object
+      properties:
+        lat:
+          type: number
+          minimum: -90
+          maximum: 90
+        lon:
+          type: number
+          minimum: -180
+          maximum: 180
+      required: [lat, lon]
+      additionalProperties: true
+
+    EnrichmentRun:
+      type: object
+      properties:
+        project_name:
+          type: string
+        timestamp:
+          type: string
+        eudr_mode:
+          type: boolean
+      required: [project_name, timestamp, eudr_mode]
+      additionalProperties: true
+
+    EnrichmentSummary:
+      type: object
+      properties:
+        aoi_count:
+          type: integer
+          minimum: 0
+        multi_region:
+          type: boolean
+        frame_plan:
+          type: array
+          items:
+            type: object
+            properties:
+              start:
+                type: string
+              end:
+                type: string
+              label:
+                type: string
+            additionalProperties: true
+      required: [aoi_count, multi_region, frame_plan]
+      additionalProperties: true
+
+    EnrichmentAoi:
+      type: object
+      properties:
+        aoi_index:
+          type: integer
+          minimum: 0
+        name:
+          type: string
+        area_ha:
+          type: number
+          minimum: 0
+        geometry:
+          $ref: "#/components/schemas/EnrichmentPolygonGeometry"
+        bbox:
+          type: array
+          minItems: 5
+          maxItems: 5
+          items:
+            $ref: "#/components/schemas/EnrichmentCoordinate"
+        center:
+          $ref: "#/components/schemas/EnrichmentCenter"
+        source_geometry_type:
+          type: [string, "null"]
+        plot_area_ha:
+          type: [number, "null"]
+          minimum: 0
+        frame_plan:
+          type: array
+          items:
+            type: object
+            properties:
+              start:
+                type: string
+              end:
+                type: string
+              label:
+                type: string
+            additionalProperties: true
+        weather_daily:
+          oneOf:
+            - type: object
+              additionalProperties: true
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
+        ndvi_stats:
+          type: array
+          items:
+            oneOf:
+              - type: object
+                additionalProperties: true
+              - type: "null"
+        ndvi_raster_paths:
+          type: array
+          items:
+            type: [string, "null"]
+        change_detection:
+          type: [object, "null"]
+          additionalProperties: true
+        eudr:
+          type: [object, "null"]
+          additionalProperties: true
+        errors:
+          type: array
+          items: {}
+      required: [aoi_index, name, area_ha, geometry, bbox, center]
+      additionalProperties: true
+
     EnrichmentManifest:
       type: object
-      description: Sanitized enrichment manifest returned for a completed run.
+      description: Sanitized enrichment manifest response, with typed v2 fields when present.
       properties:
+        schema_version:
+          type: string
+          const: enrichment-manifest/v2
+        run:
+          $ref: "#/components/schemas/EnrichmentRun"
+        summary:
+          $ref: "#/components/schemas/EnrichmentSummary"
+        geometry:
+          oneOf:
+            - $ref: "#/components/schemas/EnrichmentPolygonGeometry"
+            - type: "null"
+        per_aoi_enrichment:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrichmentAoi"
         coords:
           type: array
           items:
@@ -2425,13 +2602,7 @@ components:
             items:
               type: number
         center:
-          type: object
-          properties:
-            lat:
-              type: number
-            lon:
-              type: number
-          additionalProperties: true
+          $ref: "#/components/schemas/EnrichmentCenter"
         frame_plan:
           type: array
           items:

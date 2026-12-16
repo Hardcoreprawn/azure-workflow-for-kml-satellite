@@ -202,7 +202,14 @@ def _inline_schema_refs(spec: dict, schema: dict) -> dict:
             target = target[segment.replace("~1", "/").replace("~0", "~")]
         return _inline_schema_refs(spec, target)
     return {
-        key: _inline_schema_refs(spec, value) if isinstance(value, dict) else value for key, value in schema.items()
+        key: (
+            _inline_schema_refs(spec, value)
+            if isinstance(value, dict)
+            else [_inline_schema_refs(spec, item) if isinstance(item, dict) else item for item in value]
+            if isinstance(value, list)
+            else value
+        )
+        for key, value in schema.items()
     }
 
 
@@ -545,6 +552,52 @@ def test_coordinate_plot_openapi_matches_handler_alternatives() -> None:
     assert isinstance(validate_plot(0, invalid_plot), str)
     with pytest.raises(ValidationError):
         validate_json_schema({"plots": [invalid_plot]}, request_schema)
+
+
+def test_timelapse_openapi_types_producer_built_v2_multi_parcel_response() -> None:
+    from treesight.models.geometry import PolygonGeometry
+    from treesight.pipeline.enrichment.runner import run_enrichment
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    response_schema_ref = spec["paths"]["/timelapse-data/{instance_id}"]["get"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]
+    assert response_schema_ref == {"$ref": "#/components/schemas/EnrichmentManifest"}
+    schema = _inline_schema_refs(spec, response_schema_ref)
+
+    rings = (
+        [[0, 0], [0.01, 0], [0.01, 0.01], [0, 0.01], [0, 0]],
+        [[0.02, 0], [0.03, 0], [0.03, 0.01], [0.02, 0.01], [0.02, 0]],
+    )
+    aoi_entries = [
+        {
+            "name": name,
+            "area_ha": 1.0,
+            "geometry": PolygonGeometry(parts=[{"outer": ring}]).model_dump(mode="json"),
+        }
+        for name, ring in zip(("North", "South"), rings, strict=True)
+    ]
+    producer_manifest = run_enrichment(
+        coords=[point for ring in rings for point in ring],
+        project_name="Multi parcel contract test",
+        timestamp="2026-12-16T00:00:00+00:00",
+        output_container="results",
+        storage=None,
+        per_aoi_geometries=aoi_entries,
+        date_start="2100-01-01",
+        date_end="2100-01-01",
+    )
+
+    validate_json_schema(producer_manifest, schema, format_checker=FormatChecker())
+    assert {"schema_version", "run", "summary", "per_aoi_enrichment"} <= set(schema["properties"])
+    assert len(producer_manifest["per_aoi_enrichment"]) == 2
+    parcel_schema = schema["properties"]["per_aoi_enrichment"]["items"]
+    assert {"aoi_index", "name", "area_ha", "geometry", "bbox", "center"} <= set(parcel_schema["properties"])
+
+    invalid_manifest = copy.deepcopy(producer_manifest)
+    invalid_manifest["per_aoi_enrichment"][0]["area_ha"] = "not-a-number"
+    with pytest.raises(ValidationError):
+        validate_json_schema(invalid_manifest, schema, format_checker=FormatChecker())
 
 
 @pytest.mark.parametrize("status", ["502", "503"])
