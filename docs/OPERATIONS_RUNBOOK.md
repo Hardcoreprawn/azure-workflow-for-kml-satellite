@@ -885,8 +885,10 @@ Operational checks:
 
 In both entrypoints, source ordering places configured logging before config
 validation and rate-limiter setup; it does not emit an unconditional startup-success
-record. Inspect available startup diagnostics for actual validation failures or
-rate-limiter warnings (`logger=function_app` or `logger=function_app_orch`).
+record. Inspect Functions host/worker diagnostics for config-validation failures,
+`logger=function_app` for limiter-setup warnings in either deployed app
+(`function_app_orch` when imported directly), and
+`logger=treesight.security.rate_limit` for Table-creation warnings.
 Absence of warnings is not proof of healthy startup: use readiness checks,
 registered-function evidence and an authenticated journey.
 Both Function Apps initialise the active Table-backed rate limiters; the retired
