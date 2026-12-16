@@ -1810,10 +1810,14 @@ class TestTrivySignalQuality:
         }
         assert finding not in entries, "Reintroducing an obsolete exception requires fresh evidence and owner review"
 
-    def test_trivy_ignore_tracks_low_cost_network_acl_exceptions(self):
-        ignore = TRIVY_IGNORE.read_text()
-        assert "AZU-0012" in ignore and "AZU-0013" in ignore, (
-            ".trivyignore must explicitly track current low-cost network ACL exceptions"
+    def test_trivy_network_acl_and_logging_exceptions_are_removed(self):
+        entries = {
+            line.split()[0]
+            for line in TRIVY_IGNORE.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        assert not {"AZU-0012", "AZU-0013", "AZU-0057"} & entries, (
+            "network ACL and Storage logging findings must be resolved, not suppressed"
         )
 
     def test_trivy_container_cve_suppressions_are_bounded_upstream_exceptions(self):
