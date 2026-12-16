@@ -35,6 +35,24 @@ resource "azurerm_storage_account" "main" {
     }
   }
 
+  queue_properties {
+    logging {
+      delete                = true
+      read                  = true
+      write                 = true
+      version               = "1.0"
+      retention_policy_days = 10
+    }
+  }
+
+  network_rules {
+    default_action = "Deny"
+    # Preserve the prior platform-default bypass; this is not caller reachability proof.
+    bypass                     = ["AzureServices"]
+    ip_rules                   = []
+    virtual_network_subnet_ids = []
+  }
+
   identity {
     type         = "UserAssigned"
     identity_ids = [azurerm_user_assigned_identity.storage_cmk.id]
@@ -140,8 +158,44 @@ resource "azurerm_monitor_diagnostic_setting" "storage_blob" {
     category = "StorageDelete"
   }
 
-  enabled_metric {
+  metric {
     category = "Transaction"
+  }
+}
+
+resource "azurerm_monitor_diagnostic_setting" "storage_queue" {
+  name                       = "diag-queue-${local.name_suffix}"
+  target_resource_id         = "${azurerm_storage_account.main.id}/queueServices/default"
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
+
+  enabled_log {
+    category = "StorageRead"
+  }
+
+  enabled_log {
+    category = "StorageWrite"
+  }
+
+  enabled_log {
+    category = "StorageDelete"
+  }
+}
+
+resource "azurerm_monitor_diagnostic_setting" "storage_table" {
+  name                       = "diag-table-${local.name_suffix}"
+  target_resource_id         = "${azurerm_storage_account.main.id}/tableServices/default"
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
+
+  enabled_log {
+    category = "StorageRead"
+  }
+
+  enabled_log {
+    category = "StorageWrite"
+  }
+
+  enabled_log {
+    category = "StorageDelete"
   }
 }
 
@@ -342,7 +396,25 @@ resource "azurerm_key_vault" "main" {
   soft_delete_retention_days    = 90
   rbac_authorization_enabled    = true
   public_network_access_enabled = true
-  tags                          = local.tags
+
+  network_acls {
+    default_action             = "Deny"
+    bypass                     = "None"
+    ip_rules                   = []
+    virtual_network_subnet_ids = []
+  }
+
+  tags = local.tags
+}
+
+resource "azurerm_monitor_diagnostic_setting" "key_vault" {
+  name                       = "diag-key-vault-${local.name_suffix}"
+  target_resource_id         = azurerm_key_vault.main.id
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
+
+  enabled_log {
+    category = "AuditEvent"
+  }
 }
 
 resource "azurerm_user_assigned_identity" "storage_cmk" {

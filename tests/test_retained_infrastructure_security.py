@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+INFRA = ROOT / "infra" / "tofu"
+MAIN_TF = INFRA / "main.tf"
+TRIVYIGNORE = ROOT / ".trivyignore"
+DEPLOY_WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
+RUNBOOK = ROOT / "docs" / "OPERATIONS_RUNBOOK.md"
+
+
+def _block(source: str, header: str, indent: int = 0) -> str:
+    spaces = " " * indent
+    pattern = rf"^{spaces}{re.escape(header)}\s*\{{(?P<body>.*?)^{spaces}\}}"
+    match = re.search(pattern, source, re.MULTILINE | re.DOTALL)
+    assert match is not None, f"missing {header} block"
+    return match.group("body")
+
+
+def _resource(source: str, resource_type: str, name: str) -> str:
+    return _block(source, f'resource "{resource_type}" "{name}"')
+
+
+def _storage_network_policy(source: str) -> None:
+    storage = _resource(source, "azurerm_storage_account", "main")
+    rules = _block(storage, "network_rules", indent=2)
+    assert re.search(r'^\s*default_action\s*=\s*"Deny"\s*$', rules, re.MULTILINE)
+    assert re.search(r'^\s*bypass\s*=\s*\[\s*"AzureServices"\s*\]\s*$', rules, re.MULTILINE)
+    assert re.search(r"^\s*ip_rules\s*=\s*\[\s*\]\s*$", rules, re.MULTILINE)
+    assert re.search(r"^\s*virtual_network_subnet_ids\s*=\s*\[\s*\]\s*$", rules, re.MULTILINE)
+
+    vault = _resource(source, "azurerm_key_vault", "main")
+    acls = _block(vault, "network_acls", indent=2)
+    assert re.search(r'^\s*default_action\s*=\s*"Deny"\s*$', acls, re.MULTILINE)
+    assert re.search(r'^\s*bypass\s*=\s*"None"\s*$', acls, re.MULTILINE)
+    assert re.search(r"^\s*ip_rules\s*=\s*\[\s*\]\s*$", acls, re.MULTILINE)
+    assert re.search(r"^\s*virtual_network_subnet_ids\s*=\s*\[\s*\]\s*$", acls, re.MULTILINE)
+
+
+def _used_service_logging(source: str) -> None:
+    storage = _resource(source, "azurerm_storage_account", "main")
+    queue_properties = _block(storage, "queue_properties", indent=2)
+    legacy_queue_logging = _block(queue_properties, "logging", indent=4)
+    for attribute in ("delete", "read", "write"):
+        assert re.search(rf"^\s*{attribute}\s*=\s*true\s*$", legacy_queue_logging, re.MULTILINE)
+    assert re.search(r'^\s*version\s*=\s*"1\.0"\s*$', legacy_queue_logging, re.MULTILINE)
+    assert re.search(r"^\s*retention_policy_days\s*=\s*[1-9]\d*\s*$", legacy_queue_logging, re.MULTILINE)
+
+    for service in ("blob", "queue", "table"):
+        diagnostics = _resource(source, "azurerm_monitor_diagnostic_setting", f"storage_{service}")
+        expected = {"StorageRead", "StorageWrite", "StorageDelete"}
+        categories = set(re.findall(r'enabled_log\s*\{\s*category\s*=\s*"([^"]+)"', diagnostics))
+        assert categories == expected, f"{service} diagnostics must retain read/write/delete coverage"
+        assert "azurerm_log_analytics_workspace.main.id" in diagnostics
+
+    blob_diagnostics = _resource(source, "azurerm_monitor_diagnostic_setting", "storage_blob")
+    assert re.search(r'metric\s*\{\s*category\s*=\s*"Transaction"\s*\}', blob_diagnostics)
+
+    vault_diagnostics = _resource(source, "azurerm_monitor_diagnostic_setting", "key_vault")
+    assert re.search(r'enabled_log\s*\{\s*category\s*=\s*"AuditEvent"\s*\}', vault_diagnostics)
+    assert "azurerm_log_analytics_workspace.main.id" in vault_diagnostics
+
+
+def _cloud_activation_guard(workflow: dict[str, object]) -> dict[str, object]:
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    preflight = jobs["preflight"]
+    assert isinstance(preflight, dict)
+    steps = preflight["steps"]
+    assert isinstance(steps, list)
+    gate_index = next(index for index, step in enumerate(steps) if step.get("name") == "Evaluate deploy gate")
+    guard_index = next(
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == "Block cloud deployment pending caller connectivity proof"
+    )
+    guard = steps[guard_index]
+    assert gate_index < guard_index
+    assert guard.get("if") == "${{ steps.gate.outputs.proceed == 'true' }}"
+    run = guard.get("run")
+    assert isinstance(run, str)
+    assert "Cloud deployment is blocked" in run
+    assert "approved caller connectivity and live proof" in run
+    assert run.rstrip().endswith("exit 1")
+    assert "connectivity_verified" not in run.lower()
+    return guard
+
+
+def test_storage_network_rules_deny_by_default_without_caller_allowlists() -> None:
+    _storage_network_policy(MAIN_TF.read_text())
+
+
+def test_storage_network_policy_rejects_an_allow_default_negative_control() -> None:
+    source = MAIN_TF.read_text()
+    storage = _resource(source, "azurerm_storage_account", "main")
+    insecure_storage = re.sub(r'default_action\s*=\s*"Deny"', 'default_action = "Allow"', storage, count=1)
+    insecure = source.replace(storage, insecure_storage, 1)
+    with pytest.raises(AssertionError, match=r"default_action|missing network_rules block"):
+        _storage_network_policy(insecure)
+
+
+def test_key_vault_network_policy_rejects_an_allow_default_negative_control() -> None:
+    source = MAIN_TF.read_text()
+    vault = _resource(source, "azurerm_key_vault", "main")
+    insecure_vault = re.sub(r'default_action\s*=\s*"Deny"', 'default_action = "Allow"', vault, count=1)
+    insecure = source.replace(vault, insecure_vault, 1)
+    with pytest.raises(AssertionError, match="default_action"):
+        _storage_network_policy(insecure)
+
+
+def test_used_storage_services_and_key_vault_have_audit_logging() -> None:
+    _used_service_logging(MAIN_TF.read_text())
+
+
+def test_used_service_logging_rejects_a_missing_queue_log_negative_control() -> None:
+    source = MAIN_TF.read_text()
+    insecure = source.replace('resource "azurerm_monitor_diagnostic_setting" "storage_queue" {', "", 1)
+    with pytest.raises(AssertionError, match=r"storage_queue|missing queue_properties block"):
+        _used_service_logging(insecure)
+
+
+def test_used_service_logging_rejects_missing_legacy_queue_logging_negative_control() -> None:
+    source = MAIN_TF.read_text()
+    storage = _resource(source, "azurerm_storage_account", "main")
+    queue_properties = _block(storage, "queue_properties", indent=2)
+    queue_without_logging = re.sub(
+        r"^ {4}logging\s*\{.*?^ {4}\}", "", queue_properties, count=1, flags=re.MULTILINE | re.DOTALL
+    )
+    insecure_storage = storage.replace(queue_properties, queue_without_logging, 1)
+    insecure = source.replace(storage, insecure_storage, 1)
+    with pytest.raises(AssertionError, match="missing logging block"):
+        _used_service_logging(insecure)
+
+
+def test_expired_root_network_and_logging_exceptions_are_removed() -> None:
+    ignorefile = TRIVYIGNORE.read_text()
+    for finding in ("AZU-0012", "AZU-0013", "AZU-0057", "AVD-AZU-0057"):
+        assert not re.search(rf"^\s*{finding}\b", ignorefile, re.MULTILINE)
+
+
+def test_cloud_deploys_fail_closed_until_connectivity_is_proven() -> None:
+    workflow = yaml.safe_load(DEPLOY_WORKFLOW.read_text())
+    guard = _cloud_activation_guard(workflow)
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", guard["run"]],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "Cloud deployment is blocked" in result.stderr + result.stdout
+
+
+def test_all_deployment_jobs_require_the_successful_preflight_chain() -> None:
+    workflow = yaml.safe_load(DEPLOY_WORKFLOW.read_text())
+    jobs = workflow["jobs"]
+
+    build = jobs["build-image"]
+    assert build.get("needs") == "preflight"
+    assert "needs.preflight.outputs.proceed == 'true'" in build.get("if", "")
+
+    infra = jobs["deploy-infra"]
+    assert infra.get("needs") == "build-image"
+    assert "if" not in infra
+
+    website = jobs["deploy-website"]
+    assert website.get("needs") == "deploy-infra"
+    assert "if" not in website
+
+
+def test_deploy_pause_guidance_does_not_claim_cloud_deployments_can_resume() -> None:
+    workflow = yaml.safe_load(DEPLOY_WORKFLOW.read_text())
+    preflight = workflow["jobs"]["preflight"]
+    gate = next(step for step in preflight["steps"] if step.get("name") == "Evaluate deploy gate")
+    assert "only passes this pause check" in gate["run"]
+    assert "connectivity-proof guard still blocks cloud deployment" in gate["run"]
+
+    runbook = RUNBOOK.read_text()
+    assert "passes only this pause check" in runbook
+    assert "connectivity-proof guard still fails before build" in runbook
+
+
+def test_cloud_activation_guard_rejects_a_successful_negative_control() -> None:
+    workflow = yaml.safe_load(DEPLOY_WORKFLOW.read_text())
+    guard = _cloud_activation_guard(workflow)
+    guard["run"] = "echo cloud deployment allowed\nexit 0"
+    with pytest.raises((AssertionError, StopIteration)):
+        _cloud_activation_guard(workflow)
