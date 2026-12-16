@@ -51,11 +51,12 @@ The former combined-cap variable is no longer read.
   first. A coding-agent draft whose Watchdog says `READY_TO_PROMOTE` is
   actionable — `gh pr ready <n>` then review/merge; close dead or superseded
   drafts.
-- Before an implementation issue moves to Ready or implementation begins,
-  request an independent review of its issue brief. Review is an independent
-  recommendation, not a substitute for required owner approval; docs/typo-only
-  work may use lightweight checks. The mechanical readiness gate is tracked
-  separately in #1731; this guidance itself is not automated.
+- Before an implementation issue moves to Ready or implementation begins, an
+  independent, bounded readiness review of its issue brief must be completed
+  and any blocking findings resolved. This is an independent recommendation,
+  not a substitute for required owner approval; docs/typo-only work may use
+  lightweight checks. The mechanical readiness gate is tracked separately in
+  #1731; this guidance itself is not automated.
 
 **Definition of Done (agent PRs).** A PR is *finished* only when it links a
 closing issue (`Closes #NNN`), adds tests for any new behaviour, is green on
