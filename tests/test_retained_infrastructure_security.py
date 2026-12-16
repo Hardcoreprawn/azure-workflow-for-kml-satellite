@@ -30,7 +30,17 @@ def _resource(source: str, resource_type: str, name: str) -> str:
     return _block(source, f'resource "{resource_type}" "{name}"')
 
 
+def _active_defender_hcl(source: str) -> str:
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|/\*.*?\*/|#[^\n]*|//[^\n]*',
+        lambda match: match.group(0) if match.group(0).startswith('"') else "",
+        source,
+        flags=re.DOTALL,
+    )
+
+
 def _defender_foundations(source: str) -> None:
+    source = _active_defender_hcl(source)
     resources = re.findall(r'^resource "(azapi_(?:update_)?resource)" "([^"]+)"', source, re.MULTILINE)
     assert sorted(resources) == [
         ("azapi_update_resource", "discovery"),
@@ -107,6 +117,16 @@ def test_defender_foundations_reject_comment_only_correct_assignments(assignment
         _defender_foundations(source.replace(assignment, f"  # {assignment.strip()}\n{replacement}", 1))
 
 
+@pytest.mark.parametrize("name", ["discovery", "foundational_cspm"])
+def test_defender_foundations_reject_a_block_commented_resource(name: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    body = _resource(source, "azapi_update_resource", name)
+    block = f'resource "azapi_update_resource" "{name}" {{{body}}}'
+    assert block in source
+    with pytest.raises(AssertionError):
+        _defender_foundations(source.replace(block, f"/*\n{block}\n*/", 1))
+
+
 def test_ci_validates_the_locked_retained_root_separately_from_the_activation_guard() -> None:
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     steps = workflow["jobs"]["lint"]["steps"]
@@ -120,16 +140,16 @@ def test_ci_validates_the_locked_retained_root_separately_from_the_activation_gu
     assert guard["run"] == "make test-retained-infra"
 
 
-def test_defender_workload_pricing_preserves_paid_coverage_and_free_unused_plans() -> None:
-    source = (INFRA / "defender.tf").read_text()
+def _defender_workloads(source: str) -> None:
+    source = _active_defender_hcl(source)
     actual = {}
     for match in re.finditer(
         r'^resource "azurerm_security_center_subscription_pricing" "([^"]+)"', source, re.MULTILINE
     ):
         pricing = _resource(source, "azurerm_security_center_subscription_pricing", match.group(1))
-        plan = re.search(r'resource_type\s*=\s*"([^"]+)"', pricing)
-        tier = re.search(r'tier\s*=\s*"([^"]+)"', pricing)
-        subplan = re.search(r'subplan\s*=\s*"([^"]+)"', pricing)
+        plan = re.search(r'^\s*resource_type\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE)
+        tier = re.search(r'^\s*tier\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE)
+        subplan = re.search(r'^\s*subplan\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE)
         assert plan is not None and tier is not None
         assert plan.group(1) not in actual
         actual[plan.group(1)] = (tier.group(1), subplan.group(1) if subplan else None)
@@ -155,6 +175,35 @@ def test_defender_workload_pricing_preserves_paid_coverage_and_free_unused_plans
         KeyVaults=("Standard", "PerTransaction"),
     )
     assert actual == expected
+
+
+def test_defender_workload_pricing_preserves_paid_coverage_and_free_unused_plans() -> None:
+    _defender_workloads((INFRA / "defender.tf").read_text())
+
+
+@pytest.mark.parametrize(
+    ("name", "attribute", "before", "after"),
+    [
+        ("virtual_machines", "tier", "Free", "Standard"),
+        ("virtual_machines", "resource_type", "VirtualMachines", "CloudPosture"),
+        ("storage_accounts", "subplan", "PerTransaction", "DefenderForStorageV2"),
+    ],
+)
+def test_defender_workloads_reject_comment_only_correct_assignments(
+    name: str, attribute: str, before: str, after: str
+) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    body = _resource(source, "azurerm_security_center_subscription_pricing", name)
+    incorrect = re.sub(
+        rf'^  {attribute}\s*=\s*"{before}"',
+        f'  # {attribute} = "{before}"\n  {attribute} = "{after}"',
+        body,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert incorrect != body
+    with pytest.raises(AssertionError):
+        _defender_workloads(source.replace(body, incorrect, 1))
 
 
 def _storage_network_policy(source: str) -> None:

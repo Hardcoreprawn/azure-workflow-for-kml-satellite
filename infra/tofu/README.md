@@ -60,8 +60,9 @@ make test-fast TESTS="tests/test_retained_infrastructure_security.py"
 
 The CI Lint job runs the same locked-provider root init/validate commands
 separately from `make test-retained-infra`, which exercises the closed activation
-guard. Policy regressions reject added paid AzAPI plans and commented-out
-correct assignments as well as foundation name/tier substitutions.
+guard. Policy checks ignore HCL line/block comments while preserving quoted
+values. Regressions reject added paid AzAPI plans, commented-out foundations
+and stale commented assignments as well as foundation name/tier substitutions.
 
 Native validation proves provider/configuration acceptance, not live API
 convergence, billing or coverage. The #1719 activation guard and deployment
