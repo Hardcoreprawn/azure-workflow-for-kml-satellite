@@ -762,6 +762,7 @@ overrides. See [the evaluator](../treesight/security/rollout.py) and
 
 ### Workflow Evidence
 
+**Implemented checks (checked-in wiring, not a successful deployment):**
 [deploy.yml](../.github/workflows/deploy.yml) checks host health/readiness and
 calls `/api/internal-smoke` on the allowed API-facing hostname. The latter is a
 static response check, not a pipeline transaction. The nonproduction
@@ -769,11 +770,26 @@ static response check, not a pipeline transaction. The nonproduction
 the keyed Durable management endpoint for `Completed`, printing output counts.
 It does not validate artifact existence or a signed-in user journey.
 
+**Proposed release gate (not wired into deploy):**
 [e2e_smoke_gate.py](../scripts/e2e_smoke_gate.py) is a separate tool, not invoked
 by the inspected deploy workflow. Its capabilities must not be credited to CI
 merely because the script exists. The complete authenticated production journey
 and artifact gate remains tracked by
 [#708](https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/708).
+
+**Manual evidence (required before owner acceptance):** Record the target
+environment, reviewed commit/image identities, actual authenticated admission,
+completion and authorized artifact retrieval, plus failures and rollback limits,
+in the [#1013 release ledger](https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/1013).
+Do not substitute local signed-identity tests, synthetic artifacts or a script's
+existence for deployed CIAM/business-transaction evidence. This documentation
+does not execute those checks, lift `DEPLOY_PAUSED` or authorize a deployment.
+
+**Stage completion is not production readiness.** The roadmap's completed Stage
+2E records delivery status, not satisfaction of the outstanding #1013/#708
+release gates. The application remains local-only; the current Microsoft.Web /
+AzureStorage configuration is distinct from the approved future native Functions
+with DTS target in [ADR 0008](adr/0008-supported-azure-hosting-and-deployment-ownership.md).
 
 For a failure, preserve the workflow evidence, identify the run, correlate stage
 exceptions, and verify referenced blobs and storage access. A health response or

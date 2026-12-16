@@ -10,6 +10,26 @@ doing assessments on behalf of importers.
 
 Last updated: 2026-08-14 (J6/gap-matrix reprioritized; TraceX competitive comparison cross-referenced — see PERSONA_DEEP_DIVE.md §8.8)
 
+## Current Implementation Inventory
+
+This reconciliation describes checked-in code, not a deployed browser acceptance
+pass. [The roadmap](ROADMAP.md#direction) governs EUDR-first direction and the live
+board governs ordering; the dated priorities below do not change either.
+Regulatory dates and interpretations in the original research are historical
+context; revalidate current published law and guidance before relying on them.
+
+| Capability | Implemented surface | Remaining evidence or gap |
+| --- | --- | --- |
+| CSV conversion | [`parse_csv`](../treesight/parsers/coordinate_parser.py) converts header-based decimal-coordinate CSV into buffered Features. `/eudr/` also has a Paste Coordinates panel: [`parseCSVCoordinates`](../website/js/canopex-geo.js) → [`convertCSVToKml`](../website/js/app-analysis-preflight.js) → authenticated JSON `/api/convert-coordinates` → KML preflight. | Browser integration is present, not proven here against a signed-in running stack. Pasted `name, lat, lon` rows are not general Excel/CSV file ingestion, arbitrary column mapping, DMS/UTM support or automatic submission. Review skipped-row warnings and buffered point geometry before queueing. |
+| Draft DDS | [`eudr-dds`](../blueprints/export/__init__.py) dispatches to the [Annex-II-structured JSON builder](../treesight/exports/eudr.py). It includes commodity-derived HS-code candidates, source-geolocation handling and failed-plot markers. | This is an API export, not a verified browser DDS completion flow. Operator identity/EORI, product details, quantity, country, legality evidence and signature need review/completion; empty fields and suggested codes are not validated legal declarations. This is not TRACES submission. |
+| Human evidence review | Notes, reviewer assessments, reasoned overrides/reversions and append-only review revisions are implemented; see the [API reference](API_INTERFACE_REFERENCE.md#public-http-endpoints). The browser preserves drafts on save failures and associates responses with the original parcel. | Review quality, imagery comparison, completeness and audit suitability still need acceptance evidence. An on-demand screening result is explicitly unsaved and does not replace saved evidence or human review. |
+| Organisation summary | `/eudr/` presents organisation-level run/parcel counts and an Export all runs (CSV) control calling [`/api/eudr/summary-export`](../blueprints/eudr.py). | This is a bounded recent-run export (up to 20 run records, with unavailable outputs/manifests skipped), not a complete supplier-risk portfolio or aggregate outcome report. Browser acceptance and completeness need verification. |
+
+Satellite screening is not legal certification. Draft export availability,
+usable browser integration and production proof are different claims. The
+[#1013/#708 release gates](OPERATIONS_RUNBOOK.md#workflow-evidence) remain separate;
+this inventory does not certify a live service, TRACES acceptance or retention.
+
 ---
 
 ## The Regulation in Brief
@@ -74,9 +94,9 @@ it?
 | ------ | ------ |
 | **Job** | "I need to get coordinates or polygon boundaries from every supplier in my chain — often smallholders in Brazil, Indonesia, Côte d'Ivoire who don't use GIS tools." |
 | **Current state** | Compliance teams send Excel templates to suppliers asking for coordinates. Suppliers provide GPS points, hand-drawn maps, or nothing. Data arrives in inconsistent formats: decimal degrees, DMS, UTM, CSV, KML, shapefiles. |
-| **Canopex today** | ✅ KML/KMZ upload. ✅ Coordinate-to-polygon converter (JSON API: lat/lon points → buffered KML). ✅ Preflight validator shows parcel count, area, warnings. |
-| **Gap 1** | 🔴 **No CSV upload in the frontend.** The `/api/convert-coordinates` endpoint exists but is API-only. A compliance officer who receives an Excel/CSV with columns `supplier, lat, lon, area_ha` cannot paste or upload that directly in the UI. They'd have to convert to KML externally first. |
-| **Gap 2** | 🟡 **No coordinate format flexibility.** Suppliers may provide DMS (e.g. `4°35'12"S, 39°17'45"E`) or UTM. The converter only accepts decimal degrees. |
+| **Canopex today** | ✅ KML/KMZ upload, decimal-coordinate CSV parsing and browser coordinate paste/conversion described in the current inventory above. ✅ Preflight parcel count, area and warnings. |
+| **Gap 1** | 🔴 **General supplier-file ingestion remains incomplete.** Existing paste conversion is not arbitrary CSV/Excel file upload, column mapping or a verified end-to-end browser acceptance pass. Do not rebuild the existing converter. |
+| **Gap 2** | 🟡 **Coordinate format limits.** The implemented parsers expect decimal degrees; DMS and UTM input need conversion/validation outside this flow. |
 | **Gap 3** | 🟡 **No template for suppliers.** We could provide a downloadable Excel/CSV template ("give this to your supplier, they fill in their plots, you upload it here") that standardizes the data collection step. |
 | **Gap 4** | 🟡 **No shapefile support.** Larger suppliers or intermediaries may provide shapefiles or GeoJSON instead of KML. We only accept KML/KMZ. |
 | **Priority** | Gap 1 is HIGH — it's the most common real-world data format for EUDR. Gap 2-4 are MEDIUM. |
@@ -87,8 +107,8 @@ it?
 | ------ | -------- |
 | **Job** | "I have 500 suppliers. I need to prioritize: which ones are in high-risk regions? Which commodities are highest risk? Where should I spend my assessment budget first?" |
 | **Current state** | Manual — officer checks supplier locations against EU country-risk benchmarking list. High-risk countries (Brazil, Indonesia, DRC) get assessed first. |
-| **Canopex today** | ❌ No supplier/portfolio management. No risk triage. Each assessment is independent — there's no way to see "I have 500 suppliers, 200 are assessed, 300 are pending, 15 flagged deforestation risk." |
-| **Gap 1** | 🔴 **No supplier portfolio view.** No dashboard showing all suppliers/parcels with their assessment status. This is the most obvious missing workflow for anyone with more than 10 parcels. |
+| **Canopex today** | ✅ Organisation run/parcel counts and a bounded cross-run per-parcel CSV export exist. They do not constitute detailed supplier-level risk triage. |
+| **Gap 1** | 🔴 **Detailed supplier portfolio remains incomplete.** The summary is not a full supplier inventory with parcel-level status, risk sorting and assessment completeness across the supply chain. |
 | **Gap 2** | 🟡 **No country-risk integration.** The EU publishes a country-risk benchmarking list (standard/high risk). Parcels in high-risk countries require enhanced due diligence. We could auto-flag parcels in high-risk countries. |
 | **Gap 3** | 🟡 **No commodity tracking.** The EUDR requires linking parcels to specific commodities. Our system doesn't track which commodity a parcel produces. |
 | **Priority** | Gap 1 is HIGH — it's the single biggest missing workflow. Gaps 2-3 are MEDIUM. |
@@ -112,10 +132,10 @@ it?
 | **Job** | "I need to review the satellite evidence and decide: is this plot deforestation-free? If yes, I can include it in my due diligence statement. If no, I must exclude the supplier or investigate further." |
 | **Current state** | Manual review of satellite imagery, NDVI charts, land-cover maps. Often done by a consultant who writes a report. |
 | **Canopex today** | ✅ Per-parcel algorithmic determination (deforestation_free: true/false, confidence: high/medium/low). ✅ Evidence summary with flags explaining why a parcel failed. ✅ NDVI time series visualization. ✅ AI narrative analysis. ✅ Weather correlation (distinguishing drought from deforestation). ✅ Multi-source corroboration (WorldCover, IO LULC, ALOS radar, Landsat, FIRMS fire). |
-| **Gap 1** | 🔴 **No "investigate further" workflow for flagged parcels.** When a parcel is flagged as potentially deforested, the officer needs to: (a) zoom in on the specific area of concern, (b) compare before/after imagery, (c) add notes/annotations, (d) make a human determination (override the algorithm if they have local knowledge), (e) record their reasoning for audit purposes. None of this exists. |
+| **Gap 1** | 🔴 **Investigation quality still needs acceptance.** Notes, assessments, reasoned overrides and review history exist. Verify the complete flagged-parcel review journey, imagery context and export completeness rather than treating those features as absent. |
 | **Gap 2** | 🟡 **No before/after comparison view.** The evidence surface shows NDVI over time and imagery tiles, but there's no side-by-side or slider view of "here's the parcel in 2019, here's the parcel in 2024" for visual inspection. |
-| **Gap 3** | 🟡 **No annotation/notes per parcel.** The officer can't attach comments like "Seasonal clearing — farmer confirmed replanting schedule — acceptable." These notes are critical for audit defense. |
-| **Gap 4** | 🟡 **No human override of algorithmic determination.** If the algorithm flags a parcel but the officer has additional context (e.g., it's replanting after planned harvest, not deforestation), there's no way to mark it as "compliant with explanation" and have that override recorded in the audit trail. |
+| **Gap 3** | 🟡 **Notes are implemented, not an audit guarantee.** Confirm saved/reloaded notes and their inclusion in the selected export; preserve draft text and retry visibility when saves fail. |
+| **Gap 4** | 🟡 **Overrides are implemented, not legal certification.** Confirm reasoned creation, reversion and review-history retrieval; a reviewer assessment does not erase the underlying algorithmic evidence. |
 | **Priority** | Gap 1 is HIGH — this is the critical decision point. Gaps 2-4 are MEDIUM and support Gap 1. |
 
 ### J6 — Export Audit-Grade Evidence
@@ -126,8 +146,8 @@ it?
 | **Current state** | Screenshots from GFW, manual GIS exports, consultant PDF reports. |
 | **Canopex today** | ✅ EUDR-specific exports: `eudr-pdf` (audit-grade PDF with per-parcel determination), `eudr-geojson` (machine-readable), `eudr-csv` (tabular). ✅ General exports: `pdf`, `geojson`, `csv`, `csv-bulk`. ✅ Per-parcel assessment sections in the PDF. ✅ Scene provenance (scene IDs for reproducibility). |
 | **Gap 1** | 🟡 **No imagery in the PDF.** The audit PDF contains text, NDVI stats, and determination results but not the actual satellite imagery tiles. An auditor seeing "NDVI declined 35% in Q2 2023" wants to see the before/after image. (Issue #647 exists for this.) |
-| **Gap 2** | 🟡 **No aggregated compliance summary report.** If I've assessed 200 parcels across 5 runs, there's no single report that says "180 compliant, 15 flagged, 5 failed." Each run produces its own report. |
-| **Gap 3** | 🟡 **No formal due diligence statement template.** The EUDR requires a specific "due diligence statement" (DDS) format submitted via EU TRACES NT, structured to Annex II fields: product info (HS/CN code, commodity name, scientific name for timber, quantity), country of production, geolocation, supplier details, deforestation confirmation, legality proof, risk assessment. This is distinct from the audit PDF — it's a formal declaration document. **Update (2026-08-14, see PERSONA_DEEP_DIVE.md §8.8):** TRACES NT is confirmed live today, not blocked — large/medium operators must submit by 30 December 2026 (delayed 12 months from Dec 2025 by an amending regulation), SMEs by 30 June 2027. We also don't currently track HS/CN commodity codes at all (`commodity` is free-text). Direct API submission to TRACES NT is a separate, higher-risk item requiring EU economic-operator registration and legal review of submitting a legally-binding declaration on a customer's behalf — an Annex-II-structured *export* (not submission) is the achievable near-term slice. |
+| **Gap 2** | 🟡 **Aggregate outcome report remains incomplete.** Cross-run per-parcel CSV exists, but it does not calculate a complete portfolio outcome report such as "180 unflagged, 15 flagged, 5 failed." Validate the export's recent-run bounds and skipped outputs before relying on its completeness. |
+| **Gap 3** | 🟡 **Draft DDS completeness and review.** `eudr-dds` already exports Annex-II-structured JSON with a draft disclaimer. Verify actual operator/product fields, code applicability, quantity, country, plot geometry, failed plots, legality evidence and signature before any manual filing. The browser completion/review flow and TRACES acceptance are not proven by this endpoint; direct submission remains deliberately separate (#1385). |
 | **Priority** | Gap 1 is MEDIUM (already tracked as #647). Gap 2 is MEDIUM. Gap 3 is now MEDIUM (was LOW) given the confirmed Dec 2026 deadline — revisit before Q4 2026. |
 
 ### J7 — Manage Ongoing Compliance
@@ -194,20 +214,20 @@ Trigger: "EUDR deadline is approaching. My boss says we need a tool."
    → Clicks "Start Free" → /eudr/
 
 2. ORIENT
-   → Signs in (Azure AD B2C / social)
+   → Signs in (Entra External ID / CIAM bearer authentication)
    → Sees first-run experience with checklist
    → Reads methodology page (linked from first-run)
    → Has 2 free trial parcels
 
 3. TEST WITH KNOWN DATA
    → Has a KML from Google Earth with 3 test plots
-     (or coordinates in a spreadsheet — GAP: can't upload CSV)
+     (or pastes decimal name, lat, lon rows and converts to KML)
    → Uploads KML → watches pipeline progress
    → Pipeline: parse → acquire → fulfil → enrich → determination
    → ~5 min for 3 parcels
 
 4. EVALUATE EVIDENCE
-   → Sees per-parcel determination: ✓ Compliant / ⚠ Flagged
+   → Reviews per-parcel screening, flags and unavailable evidence
    → Reviews NDVI time series, change detection, land cover layers
    → Clicks "AI Analysis" → reads plain-English interpretation
    → Downloads EUDR PDF → shows to legal team / boss
@@ -220,8 +240,8 @@ Trigger: "EUDR deadline is approaching. My boss says we need a tool."
    EXIT CRITERIA: Trial → paid conversion
 
    ⚠ RISK POINTS:
-   - Step 3: if they have a CSV, not a KML, they're stuck
-   - Step 4: if a parcel is flagged, no workflow to investigate
+   - Step 3: general supplier files still need mapping/validation
+   - Step 4: verify saved notes/reviews and investigation quality
    - Step 5: no cost preview before committing
 ```
 
@@ -232,7 +252,8 @@ Trigger: "We have 200 supplier plots to assess quarterly."
 
 1. PREPARE DATA
    → Collects coordinates from suppliers (CSV, Excel)
-   → GAP: Must convert to KML externally
+   → Paste supported decimal-coordinate rows, convert, review KML preflight
+   → GAP: arbitrary file/column mapping and larger-batch acceptance
    → Uploads KML with all 200 parcels
 
 2. RUN ASSESSMENT
@@ -241,21 +262,22 @@ Trigger: "We have 200 supplier plots to assess quarterly."
    → ~30-60 min for 200 parcels
 
 3. TRIAGE RESULTS
-   → GAP: No portfolio dashboard — can't sort/filter parcels by
-     determination status
+   → Existing organisation counts and cross-run per-parcel CSV
+   → GAP: detailed supplier-risk sorting and complete portfolio outcomes
    → Must scroll through the evidence panel for each parcel
    → 180 compliant, 15 flagged, 5 failed (hypothetical)
 
 4. INVESTIGATE FLAGGED PARCELS
-   → GAP: No investigation workflow
+   → Review screening flags, evidence and saved reviewer assessments
    → GAP: No before/after comparison view
-   → GAP: No annotation for "seasonal clearing, acceptable"
-   → GAP: No human override with recorded reasoning
+   → Add parcel notes and a reasoned reviewer override where justified
+   → Verify save/reload, reversion history and export inclusion
    → Must manually review each flagged parcel in the evidence panel
 
 5. EXPORT & FILE
    → Downloads EUDR PDF for compliant parcels
-   → GAP: No aggregated report across all 200 parcels
+   → Cross-run CSV is available, bounded to recent run records
+   → GAP: complete aggregate outcome report across all 200 parcels
    → GAP: No "compliance summary" for board/legal
    → Must manually compile results
 
@@ -276,7 +298,7 @@ Trigger: "Client X needs EUDR compliance evidence for 50 plots by Friday."
 
 1. RECEIVE CLIENT DATA
    → Client sends Excel with supplier coordinates
-   → GAP: Must convert to KML
+   → Paste supported coordinate rows and convert to KML; validate geometry
    → May need to create separate orgs per client for data isolation
    → GAP: No multi-org management for consultancy use case
 
@@ -285,7 +307,7 @@ Trigger: "Client X needs EUDR compliance evidence for 50 plots by Friday."
 
 3. REVIEW & ANNOTATE
    → Must add professional interpretation beyond the AI narrative
-   → GAP: No annotation/notes per parcel
+   → Add parcel notes/reviewer assessment; verify persistence and export
    → GAP: No consultancy-branded report template
    → Must manually edit the PDF or write a cover report
 
@@ -309,25 +331,29 @@ Trigger: "Client X needs EUDR compliance evidence for 50 plots by Friday."
 
 ## Gap Priority Matrix
 
+The grouping and stage columns below are retained research context, not a current
+queue or delivery-status declaration. Use the current implementation inventory
+above before opening work; the live board alone orders the backlog.
+
 ### 🔴 High Priority — Blocks Core EUDR Workflow
 
 | Gap | Journey | Description | Effort | Stage |
 | --- | ------- | ----------- | ------ | ----- |
-| **CSV/coordinate paste in UI** | J2, A, B, C | Frontend for `/api/convert-coordinates` — paste or upload CSV with lat/lon/name columns, convert to KML and auto-submit | Medium | 3.x |
-| **Supplier portfolio dashboard** | J3, J7, B | Overview of all parcels: status, last assessed, commodity, risk. Sort/filter/search. Aggregated compliance stats. | High | 3.x |
+| **CSV/coordinate paste in UI** | J2, A, B, C | Paste/conversion exists; remaining work is general file ingestion, mapping and end-to-end acceptance, not rebuilding the UI or auto-submitting without preflight. | Medium | 3.x |
+| **Supplier portfolio dashboard** | J3, J7, B | Organisation counts exist; detailed supplier-risk inventory, sorting and completeness remain gaps. | High | 3.x |
 | **Flagged-parcel investigation workflow** | J5, A, B | When determination = flagged: zoom to area of concern, before/after imagery, add notes, override with reason. | High | 3.x |
 
 ### 🟡 Medium Priority — Improves Quality of Life
 
 | Gap | Journey | Description | Effort | Stage |
 | --- | ------- | ----------- | ------ | ----- |
-| **Due diligence statement (DDS) export** (#1384) | J6 | Annex-II-structured export (HS/CN code, country of production, geolocation, supplier details, deforestation confirmation, legality/risk placeholders) — a customer-manually-submittable DDS, not direct TRACES NT API submission. Moved up from Low given the confirmed 30 Dec 2026 deadline (see PERSONA_DEEP_DIVE.md §8.8). | Medium | 3.x |
-| **HS/CN commodity code tracking** (#1384) | J6 | `commodity` is currently free-text on the manifest only — no validation against EUDR Annex I CN codes, no per-plot tagging. Prerequisite for the DDS export above. | Low | 3.x |
+| **Due diligence statement (DDS) export** (#1384) | J6 | Draft JSON export exists; review-quality, field-completeness and browser-flow acceptance remain separate from export generation and TRACES submission. | Medium | 3.x |
+| **HS/CN commodity code tracking** (#1384) | J6 | Commodity normalization supplies code candidates in the draft; applicability/completeness and per-plot requirements still need operator review. | Low | 3.x |
 | Before/after comparison view | J5 | Side-by-side or slider view of pre/post-2020 imagery | Medium | 3.x |
-| Annotation/notes per parcel | J5, J8, J9 | Text notes attached to parcels for audit defense | Medium | 3.x |
-| Human override of determination | J5 | Mark flagged parcel as "compliant with explanation" | Low | 3.x |
+| Annotation/notes per parcel | J5, J8, J9 | Implemented; verify persistence, failure recovery and selected export completeness. | Medium | 3.x |
+| Human override of determination | J5 | Implemented reasoned review/reversion; verify history without treating an override as legal certification. | Low | 3.x |
 | PDF with imagery (#647) | J6 | Embed satellite imagery tiles in the audit PDF | Medium | 3.x |
-| Aggregated compliance report | J6, J7 | Single report across multiple runs/parcels | Medium | 3.x |
+| Aggregated compliance report | J6, J7 | Bounded cross-run per-parcel CSV exists; complete aggregate outcome reporting remains a gap. | Medium | 3.x |
 | Cost estimator in preflight | J10 | Show estimated cost before queueing | Low | 2D |
 | Usage dashboard | J10 | Monthly usage, spend, approaching tier breaks | Medium | 3.x |
 | Scheduled EUDR re-monitoring | J7 | Auto re-assess parcels on a cadence (monthly/quarterly) | Medium | 3.x |
@@ -358,13 +384,15 @@ Trigger: "Client X needs EUDR compliance evidence for 50 plots by Friday."
 
 ## Recommended Next Steps
 
+These dated recommendations are not assignments or an instruction to rebuild
+implemented features. Reconcile each with the inventory and linked issue before
+planning; no stage, priority or ordering change is made here.
+
 ### Immediate (pre-revenue, Stage 2D/3.x)
 
-1. **CSV/coordinate paste UI** — Wire the existing
-   `/api/convert-coordinates` endpoint into the EUDR frontend. Add a
-   "Paste Coordinates" tab alongside the file upload. Accept CSV with
-   `name, lat, lon` columns. This unblocks the most common data format
-   compliance officers receive from suppliers.
+1. **CSV/coordinate paste UI** — Already wired through the Paste Coordinates
+   tab and `/api/convert-coordinates`. Verify the signed-in conversion →
+   preflight → submission journey; distinguish this from general file ingestion.
 
 2. **Cost estimator in preflight** — The preflight panel already shows
    parcel count. Add a line: "Estimated cost: X parcels × £3 = £Y
@@ -388,12 +416,12 @@ Trigger: "Client X needs EUDR compliance evidence for 50 plots by Friday."
    parcel, showing nearest-to-2020 image vs latest image. Essential for
    flagged parcels where the officer needs to visually verify.
 
-6. **Annotation & override** — Text notes per parcel, plus ability to
-   override algorithmic determination with a recorded reason. Both
-   written to the audit trail.
+6. **Annotation & override** — Existing notes and reasoned reviewer revisions
+   need end-to-end persistence/export acceptance, not duplicate implementation.
 
-7. **Aggregated compliance report** — Single PDF/CSV covering all
-   assessed parcels with summary statistics. Board-ready.
+7. **Aggregated compliance report** — Build on the existing bounded per-parcel
+   summary CSV; complete outcome totals and portfolio completeness are separate
+   from exporting available recent-run rows.
 
    ### Medium-Term (Stage 4.x — scaling)
 
@@ -412,20 +440,20 @@ Trigger: "Client X needs EUDR compliance evidence for 50 plots by Friday."
 
 | Gap | Existing Issue | Notes |
 | --- | ------------- | ----- |
-| CSV upload in frontend | — | New issue needed |
-| Portfolio dashboard | — | New issue needed |
+| CSV upload in frontend | — | Paste/conversion exists; scope any remaining file-ingestion gap before creating an issue. |
+| Portfolio dashboard | — | Counts exist; scope detailed supplier-risk gaps before opening work. |
 | Flagged-parcel investigation | — | New issue needed |
 | Before/after comparison | — | New issue needed |
-| Annotation/notes | — | New issue needed |
-| Human override | — | New issue needed |
+| Annotation/notes | — | Implemented; remaining acceptance is described above. |
+| Human override | — | Implemented; remaining acceptance is described above. |
 | PDF with imagery | #647 | Already tracked |
-| Aggregated compliance report | — | New issue needed |
+| Aggregated compliance report | — | Bounded per-parcel CSV exists; scope complete outcome reporting separately. |
 | Cost estimator | — | New issue needed |
 | Batch operations | #588 | Stage 4.1 |
 | Scheduled re-monitoring | #310 | Stage 3.1 (implemented, needs EUDR wiring) |
 | Shareable links | 3.8 in roadmap | No issue yet |
 | Country-risk flagging | — | New issue needed |
-| Commodity tracking / DDS export | #1384 | New — HS/CN coding + Annex-II export |
+| Commodity tracking / DDS export | #1384 | Draft export/code candidates implemented; completeness, review and submission remain distinct. |
 | Direct TRACES NT submission | #1385 | New — watch item, deferred pending legal review |
 | ERP integration | #1386 | New — watch item, no customer signal yet |
 | Supplier coordination (task-tracking vs ingestion) | #1383 | New — watch item, see PERSONA_DEEP_DIVE.md §8.8 |
