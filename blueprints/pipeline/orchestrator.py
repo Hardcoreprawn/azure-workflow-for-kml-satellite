@@ -177,8 +177,17 @@ def _store_summary_details(
     context: df.DurableOrchestrationContext,
     summary: dict[str, Any],
     instance_id: str,
+    output_container: str,
+    project_context: dict[str, str],
 ) -> _PhaseGen:
-    bounded, chunks = compact_pipeline_summary(summary)
+    summary_prefix = (
+        f"metadata/{project_context['project_name']}/{project_context['timestamp']}/summary_details/{instance_id}"
+    )
+    bounded, chunks = compact_pipeline_summary(
+        summary,
+        output_container=output_container,
+        summary_prefix=summary_prefix,
+    )
     refs: list[dict[str, Any]] = []
     for offset in range(0, len(chunks), PIPELINE_SUMMARY_DETAIL_FANOUT):
         batch = chunks[offset : offset + PIPELINE_SUMMARY_DETAIL_FANOUT]
@@ -225,7 +234,7 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
             fulfilment=ful_s,
         )
         _apply_enrichment_to_summary(summary, enrichment)
-        summary = yield from _store_summary_details(context, summary, instance_id)
+        summary = yield from _store_summary_details(context, summary, instance_id, output_container, ctx)
         context.set_custom_status({"phase": "completed", "step": "done"})
         if user_id and tier != "demo" and inp.get("org_id"):
             yield from _safe_finalize_run(context, inp["org_id"], instance_id, "completed")

@@ -240,7 +240,7 @@ optional fields live in the implementation and
 | `parse_kml` | BlobEvent fields | Feature dictionaries or per-feature refs `{feature_refs, count}` |
 | `prepare_aoi` | Inline `feature` or `feature_ref`, `instance_id`, `aoi_index`, optional `buffer_m` | AOI claim ref plus compact routing/telemetry fields |
 | `load_aoi_claim` | `aoi_ref` or `ref` | AOI dictionary |
-| `store_pipeline_summary_detail` | `instance_id`, allowed summary `field`, nonnegative `chunk_index`, nonempty bounded `items` | `{field, ref, count}` for a Blob-backed summary-detail chunk |
+| `store_pipeline_summary_detail` | `instance_id`, artifact-path `field`, nonnegative `chunk_index`, nonempty bounded path strings, output container and run metadata prefix | `{field, container, ref, count}` for a run-owned path-inventory chunk |
 | `write_metadata` | AOI/claim, source, processing ID, timestamp, output container | Metadata and archive paths |
 | `acquire_imagery` | AOI/claim, provider and filters | Acquisition outcome |
 | `acquire_composite` | AOI/claim, filters, temporal count | Acquisition outcomes |

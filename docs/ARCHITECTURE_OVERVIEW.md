@@ -150,9 +150,12 @@ parts, holes and islands survive claim-check and Durable JSON boundaries.
 Large feature and AOI geometry remains in Blob claim-checks through ingestion,
 AOI preparation and enrichment; Durable messages carry references and compact
 routing metadata rather than full geometry.
-Large final per-AOI result collections also remain in bounded Blob claims; the
-Durable completion output carries references while status/history shaping
-reconstructs the established artifact-path lists.
+Pipeline phase rows are validated to compute the final status but are not
+copied into the Durable completion output. Only the established metadata, raw
+imagery and clipped imagery path lists are returned. Large lists are stored as
+bounded path-only JSON under the run's `kml-output/metadata/` artifact prefix;
+status/history shaping resolves those references before returning the existing
+artifact contract.
 See the [polygon contract](ENRICHMENT_AOI_MODEL.md#polygon-model).
 
 NDVI uses pixel-centre inclusion in the raster CRS, intersected with spectral

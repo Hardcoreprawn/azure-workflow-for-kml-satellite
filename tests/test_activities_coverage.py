@@ -188,25 +188,32 @@ class TestParseKml:
 
 
 class TestStorePipelineSummaryDetail:
-    def test_stores_typed_detail_claim_and_returns_reference(self, monkeypatch):
+    def test_stores_only_paths_under_the_run_metadata_lifecycle(self, monkeypatch):
         from blueprints.pipeline.activities import store_pipeline_summary_detail
 
         storage = MagicMock()
-        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", lambda: storage)
+        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", MagicMock(return_value=storage))
 
         result = store_pipeline_summary_detail(
             {
                 "instance_id": "run-1",
                 "field": "download_results",
                 "chunk_index": 0,
-                "items": [{"blob_path": "imagery/raw/aoi-0/scene-0.tif"}],
+                "items": ["imagery/raw/aoi-0/scene-0.tif"],
+                "output_container": "kml-output",
+                "summary_prefix": "metadata/farm/20261216T000000Z/summary_details/run-1",
             }
         )
 
-        storage.upload_bytes.assert_called_once()
+        storage.upload_json.assert_called_once_with(
+            "kml-output",
+            "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
+            {"field": "download_results", "items": ["imagery/raw/aoi-0/scene-0.tif"]},
+        )
         assert result == {
             "field": "download_results",
-            "ref": "claims/run-1/summary_download_results_0.json",
+            "container": "kml-output",
+            "ref": "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
             "count": 1,
         }
 
@@ -222,7 +229,7 @@ class TestStorePipelineSummaryDetail:
     def test_rejects_invalid_claim_payload(self, payload):
         from blueprints.pipeline.activities import store_pipeline_summary_detail
 
-        with pytest.raises(ValueError, match="summary detail"):
+        with pytest.raises(ValueError, match="store_pipeline_summary_detail"):
             store_pipeline_summary_detail(payload)
 
 

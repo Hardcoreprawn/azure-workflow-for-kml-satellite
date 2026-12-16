@@ -22,10 +22,8 @@ DTS_MESSAGE_LIMIT_BYTES = 1_048_576  # 1 MiB Durable Task Scheduler input/output
 PIPELINE_SUMMARY_DETAIL_FANOUT = 8
 PIPELINE_SUMMARY_DETAIL_FIELDS = (
     "metadata_results",
-    "imagery_outcomes",
     "download_results",
     "post_process_results",
-    "per_aoi_summaries",
 )
 LOCAL_AUDIT_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 LOCAL_AUDIT_WORKER_CORRELATION_SECONDS = 0.1

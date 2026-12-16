@@ -128,6 +128,21 @@ class TestBuildPipelineSummary:
         assert result["status"] == "completed"
         assert result["feature_count"] == 2
         assert result["imagery_ready"] == 2
+        assert result["artifacts"] == {
+            "metadataPaths": ["meta-0.json", "meta-1.json"],
+            "rawImageryPaths": ["raw/0.tif", "raw/1.tif"],
+            "clippedImageryPaths": ["clip/0.tif", "clip/1.tif"],
+        }
+        assert (
+            not {
+                "metadata_results",
+                "imagery_outcomes",
+                "download_results",
+                "post_process_results",
+                "per_aoi_summaries",
+            }
+            & result.keys()
+        )
 
     def test_partial_summary(self):
         result = build_pipeline_summary(
@@ -242,21 +257,50 @@ class TestBuildPipelineSummary:
                 "post_process_results": post_process_results,
             },
         )
-        original_size = len(json.dumps(summary, separators=(",", ":"), default=str).encode())
-        assert original_size >= DTS_MESSAGE_LIMIT_BYTES
+        internal_details_size = len(
+            json.dumps(
+                {
+                    "metadata_results": metadata_results,
+                    "imagery_outcomes": imagery_outcomes,
+                    "download_results": download_results,
+                    "post_process_results": post_process_results,
+                    "per_aoi_summaries": [{"feature_name": f"aoi-{i}"} for i in range(aoi_count)],
+                },
+                separators=(",", ":"),
+                default=str,
+            ).encode()
+        )
+        assert internal_details_size >= DTS_MESSAGE_LIMIT_BYTES
 
-        bounded, chunks = compact_pipeline_summary(summary)
+        bounded, chunks = compact_pipeline_summary(
+            summary,
+            output_container="kml-output",
+            summary_prefix="metadata/maximum/20261216T000000Z/summary_details/run-500",
+        )
 
         assert bounded["status"] == "completed"
-        assert "download_results" not in bounded
-        assert "post_process_results" not in bounded
-        assert "artifacts" not in bounded
+        assert set(bounded["artifacts"]) == {"metadataPaths", "rawImageryPaths", "clippedImageryPaths"}
+        assert not any(bounded["artifacts"].values())
+        assert (
+            not {
+                "metadata_results",
+                "imagery_outcomes",
+                "download_results",
+                "post_process_results",
+                "per_aoi_summaries",
+            }
+            & bounded.keys()
+        )
         assert chunks
 
         refs = [
             {
                 "field": chunk["field"],
-                "ref": f"claims/run-500/summary_{chunk['field']}_{chunk['chunk_index']}.json",
+                "container": "kml-output",
+                "ref": (
+                    "metadata/maximum/20261216T000000Z/summary_details/run-500/"
+                    f"{chunk['field']}_{chunk['chunk_index']}.json"
+                ),
                 "count": len(chunk["items"]),
             }
             for chunk in chunks
@@ -264,28 +308,23 @@ class TestBuildPipelineSummary:
         bounded_with_refs = {**bounded, "details_refs": refs}
         assert len(json.dumps(bounded_with_refs, separators=(",", ":"), default=str).encode()) < DTS_MESSAGE_LIMIT_BYTES
 
-        restored = {
-            field: []
-            for field in (
-                "metadata_results",
-                "imagery_outcomes",
-                "download_results",
-                "post_process_results",
-                "per_aoi_summaries",
-            )
-        }
+        restored = {"metadata_results": [], "download_results": [], "post_process_results": []}
         for chunk in chunks:
-            activity_input = {"instance_id": "run-500", **chunk}
+            activity_input = {
+                "instance_id": "run-500",
+                "output_container": "kml-output",
+                "summary_prefix": "metadata/maximum/20261216T000000Z/summary_details/run-500",
+                **chunk,
+            }
             assert len(json.dumps(activity_input, separators=(",", ":"), default=str).encode()) < (
                 PAYLOAD_OFFLOAD_THRESHOLD_BYTES
             )
+            assert all(isinstance(item, str) for item in chunk["items"])
             restored[chunk["field"]].extend(chunk["items"])
         for field, expected in (
-            ("metadata_results", summary["metadata_results"]),
-            ("imagery_outcomes", summary["imagery_outcomes"]),
-            ("download_results", summary["download_results"]),
-            ("post_process_results", summary["post_process_results"]),
-            ("per_aoi_summaries", summary["per_aoi_summaries"]),
+            ("metadata_results", summary["artifacts"]["metadataPaths"]),
+            ("download_results", summary["artifacts"]["rawImageryPaths"]),
+            ("post_process_results", summary["artifacts"]["clippedImageryPaths"]),
         ):
             assert restored[field] == expected
 
@@ -296,17 +335,23 @@ class TestBuildPipelineSummary:
         summary = {
             "instance_id": "run-500",
             "status": "partial_imagery",
-            "metadata_results": [{"metadata_path": "x" * PAYLOAD_OFFLOAD_THRESHOLD_BYTES}],
-            "artifacts": {},
+            "artifacts": {
+                "metadataPaths": ["x" * PAYLOAD_OFFLOAD_THRESHOLD_BYTES],
+                "rawImageryPaths": [],
+                "clippedImageryPaths": [],
+            },
         }
 
-        with pytest.raises(ValueError, match="detail item exceeds"):
+        with pytest.raises(ValueError, match="artifact path exceeds"):
             compact_pipeline_summary(summary)
 
     def test_small_summary_stays_inline(self):
         from treesight.pipeline.orchestrator import compact_pipeline_summary
 
-        summary = {"status": "completed", "download_results": [{"blob_path": "raw.tif"}], "artifacts": {}}
+        summary = {
+            "status": "completed",
+            "artifacts": {"metadataPaths": [], "rawImageryPaths": ["raw.tif"], "clippedImageryPaths": []},
+        }
 
         bounded, chunks = compact_pipeline_summary(summary)
 
@@ -315,34 +360,49 @@ class TestBuildPipelineSummary:
 
     def test_status_reshape_restores_artifact_paths_from_summary_claims(self, monkeypatch):
         from blueprints.pipeline._status import _reshape_output
-        from treesight.storage.offload import PayloadOffloader
 
         claims = {
-            "claims/run/summary_metadata_results_0.json": {
+            "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json": {
                 "field": "metadata_results",
-                "items": [{"metadata_path": "metadata/aoi-0.json"}],
+                "items": ["metadata/aoi-0.json"],
             },
-            "claims/run/summary_download_results_0.json": {
+            "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json": {
                 "field": "download_results",
-                "items": [{"blob_path": "imagery/raw/aoi-0/scene-0.tif"}],
+                "items": ["imagery/raw/aoi-0/scene-0.tif"],
             },
-            "claims/run/summary_post_process_results_0.json": {
+            "metadata/farm/20261216T000000Z/summary_details/run-1/post_process_results_0.json": {
                 "field": "post_process_results",
-                "items": [{"clipped_blob_path": "imagery/framed/aoi-0/scene-0.tif"}],
+                "items": ["imagery/framed/aoi-0/scene-0.tif"],
             },
         }
-        monkeypatch.setattr(PayloadOffloader, "load_claim", lambda _self, ref: claims[ref])
-        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", lambda: object())
+
+        def load_inventory(_container, ref):
+            return claims[ref]
+
+        storage = MagicMock()
+        storage.download_json.side_effect = load_inventory
+        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", MagicMock(return_value=storage))
 
         output = _reshape_output(
             {
+                "instance_id": "run-1",
                 "status": "completed",
+                "details_container": "kml-output",
                 "details_refs": [
-                    {"field": field, "ref": ref, "count": 1}
+                    {"field": field, "container": "kml-output", "ref": ref, "count": 1}
                     for field, ref in (
-                        ("metadata_results", "claims/run/summary_metadata_results_0.json"),
-                        ("download_results", "claims/run/summary_download_results_0.json"),
-                        ("post_process_results", "claims/run/summary_post_process_results_0.json"),
+                        (
+                            "metadata_results",
+                            "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json",
+                        ),
+                        (
+                            "download_results",
+                            "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
+                        ),
+                        (
+                            "post_process_results",
+                            "metadata/farm/20261216T000000Z/summary_details/run-1/post_process_results_0.json",
+                        ),
                     )
                 ],
             }
@@ -575,103 +635,6 @@ class TestMaxFeaturesConstant:
         from treesight.constants import MAX_FEATURES_PER_KML
 
         assert MAX_FEATURES_PER_KML == 500
-
-
-class TestGroupPerAoi:
-    def test_groups_by_feature_name(self):
-        from treesight.pipeline.orchestrator import _group_per_aoi
-
-        acquisition = {
-            "imagery_outcomes": [
-                {"aoi_feature_name": "farm_a", "state": "ready"},
-                {"aoi_feature_name": "farm_a", "state": "ready"},
-                {"aoi_feature_name": "farm_b", "state": "failed"},
-            ]
-        }
-        fulfilment = {
-            "download_results": [
-                {"aoi_feature_name": "farm_a", "state": "completed"},
-                {"aoi_feature_name": "farm_b", "state": "failed"},
-            ],
-            "post_process_results": [
-                {"aoi_feature_name": "farm_a", "clipped_blob_path": "x.tif"},
-            ],
-        }
-
-        result = _group_per_aoi(acquisition, fulfilment)
-        assert len(result) == 2
-        a = next(r for r in result if r.feature_name == "farm_a")
-        b = next(r for r in result if r.feature_name == "farm_b")
-        assert a.imagery_ready == 2
-        assert a.downloads_succeeded == 1
-        assert a.post_process_completed == 1
-        assert b.imagery_failed == 1
-        assert b.downloads_failed == 1
-
-    def test_empty_inputs(self):
-        from treesight.pipeline.orchestrator import _group_per_aoi
-
-        result = _group_per_aoi({}, {})
-        assert result == []
-
-
-class TestAoiSummaryModel:
-    def test_defaults(self):
-        from treesight.models.outcomes import AoiSummary
-
-        s = AoiSummary(feature_name="test")
-        assert s.feature_name == "test"
-        assert s.imagery_ready == 0
-
-    def test_roundtrip(self):
-        from treesight.models.outcomes import AoiSummary
-
-        s = AoiSummary(feature_name="field", imagery_ready=3, downloads_succeeded=2)
-        d = s.model_dump()
-        assert d["feature_name"] == "field"
-        assert d["imagery_ready"] == 3
-
-
-class TestPipelineSummaryPerAoi:
-    def test_includes_per_aoi(self):
-        from treesight.pipeline.orchestrator import build_pipeline_summary
-
-        result = build_pipeline_summary(
-            instance_id="inst-1",
-            blob_name="test.kml",
-            blob_url="https://example.com/test.kml",
-            ingestion={"feature_count": 2, "aoi_count": 2},
-            acquisition={
-                "ready_count": 2,
-                "failed_count": 0,
-                "imagery_outcomes": [
-                    {"aoi_feature_name": "a", "state": "ready"},
-                    {"aoi_feature_name": "b", "state": "ready"},
-                ],
-            },
-            fulfilment={
-                "downloads_completed": 2,
-                "downloads_succeeded": 2,
-                "downloads_failed": 0,
-                "download_results": [
-                    {"aoi_feature_name": "a", "state": "completed"},
-                    {"aoi_feature_name": "b", "state": "completed"},
-                ],
-                "pp_completed": 2,
-                "pp_clipped": 2,
-                "pp_reprojected": 2,
-                "pp_failed": 0,
-                "post_process_results": [
-                    {"aoi_feature_name": "a", "clipped_blob_path": "x.tif"},
-                    {"aoi_feature_name": "b", "clipped_blob_path": "y.tif"},
-                ],
-            },
-        )
-
-        assert "per_aoi_summaries" in result
-        assert len(result["per_aoi_summaries"]) == 2
-        names = {s["feature_name"] for s in result["per_aoi_summaries"]}
-        assert names == {"a", "b"}
 
 
 # ---------------------------------------------------------------------------

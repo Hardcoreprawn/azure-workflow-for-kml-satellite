@@ -139,18 +139,6 @@ class FulfillmentResult(BaseModel):
     pp_failed: int = 0
 
 
-class AoiSummary(BaseModel):
-    """Per-AOI breakdown aggregated from pipeline phase results."""
-
-    feature_name: str = ""
-    imagery_ready: int = 0
-    imagery_failed: int = 0
-    downloads_succeeded: int = 0
-    downloads_failed: int = 0
-    post_process_completed: int = 0
-    post_process_failed: int = 0
-
-
 class PipelineSummaryCounts(BaseModel):
     """Headline counts and status for completed orchestration output.
 
@@ -184,7 +172,6 @@ class PipelineSummary(PipelineSummaryCounts):
     imagery_outcomes: list[ImageryOutcome] = Field(default_factory=list)
     download_results: list[DownloadResult] = Field(default_factory=list)
     post_process_results: list[PostProcessResult] = Field(default_factory=list)
-    per_aoi_summaries: list[AoiSummary] = Field(default_factory=list)
 
     def compute_status(self, *, batch_succeeded: int = 0) -> None:
         """Compute ``status`` and ``message`` from phase results."""

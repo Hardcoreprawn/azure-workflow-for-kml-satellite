@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 from typing import Any
 
 from treesight.config import MAX_JOB_DURATION_MINUTES
@@ -52,11 +53,14 @@ _HISTORY_PHASE_HINTS = {
     "enrich_finalize": ("enrichment", "finalizing"),
 }
 _SUMMARY_ARTIFACT_FIELDS = {
-    "metadata_results": ("metadataPaths", "metadata_path"),
-    "download_results": ("rawImageryPaths", "blob_path"),
-    "post_process_results": ("clippedImageryPaths", "clipped_blob_path"),
+    "metadata_results": "metadataPaths",
+    "download_results": "rawImageryPaths",
+    "post_process_results": "clippedImageryPaths",
 }
-_SUMMARY_DETAIL_FIELDS = (*_SUMMARY_ARTIFACT_FIELDS, "imagery_outcomes", "per_aoi_summaries")
+
+
+class SummaryArtifactInventoryUnavailableError(RuntimeError):
+    """Raised when a completed run's artifact-path inventory cannot be loaded."""
 
 
 def _coerce_custom_status(custom_status: Any) -> dict[str, Any] | None:
@@ -344,35 +348,43 @@ def _durable_status_payload(status: Any, *, telemetry_hint: dict[str, Any] | Non
 def _append_claimed_artifacts(
     artifacts: dict[str, Any],
     detail_ref: Any,
-    offloader: Any,
+    storage: Any,
+    instance_id: str,
 ) -> None:
     if not isinstance(detail_ref, dict):
         raise ValueError("Pipeline summary detail reference must be an object")
     field = detail_ref.get("field")
-    if field not in _SUMMARY_DETAIL_FIELDS:
+    if field not in _SUMMARY_ARTIFACT_FIELDS:
         raise ValueError("Pipeline summary detail reference has an unknown field")
     ref = detail_ref.get("ref")
+    container = detail_ref.get("container")
     count = detail_ref.get("count")
-    if not isinstance(ref, str) or not ref or type(count) is not int or count < 0:
+    parts = PurePosixPath(ref).parts if isinstance(ref, str) else ()
+    if (
+        not isinstance(ref, str)
+        or not ref
+        or not isinstance(container, str)
+        or not container
+        or type(count) is not int
+        or count < 0
+        or len(parts) < 6
+        or parts[0] != "metadata"
+        or parts[-3] != "summary_details"
+        or parts[-2] != instance_id
+        or not parts[-1].startswith(f"{field}_")
+        or not parts[-1].endswith(".json")
+    ):
         raise ValueError("Pipeline summary detail reference is invalid")
-    if field not in _SUMMARY_ARTIFACT_FIELDS:
-        return
 
-    claim = offloader.load_claim(ref)
+    claim = storage.download_json(container, ref)
     if not isinstance(claim, dict) or claim.get("field") != field or not isinstance(claim.get("items"), list):
-        raise ValueError("Pipeline summary detail claim does not match its reference")
+        raise ValueError("Pipeline summary artifact inventory does not match its reference")
     items = claim["items"]
     if len(items) != count:
-        raise ValueError("Pipeline summary detail claim count does not match its reference")
-    artifacts_key, item_key = _SUMMARY_ARTIFACT_FIELDS[field]
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError("Pipeline summary detail claim contains an invalid item")
-        path = item.get(item_key)
-        if path is not None and not isinstance(path, str):
-            raise ValueError("Pipeline summary detail claim contains an invalid artifact path")
-        if path:
-            artifacts[artifacts_key].append(path)
+        raise ValueError("Pipeline summary artifact inventory count does not match its reference")
+    if not all(isinstance(path, str) and path for path in items):
+        raise ValueError("Pipeline summary artifact inventory contains an invalid path")
+    artifacts[_SUMMARY_ARTIFACT_FIELDS[field]].extend(items)
 
 
 def _summary_artifacts(output: dict[str, Any]) -> dict[str, Any]:
@@ -385,15 +397,26 @@ def _summary_artifacts(output: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(existing, dict):
         raise ValueError("Pipeline summary artifacts must be an object")
     artifacts = dict(existing)
-    for artifacts_key, _ in _SUMMARY_ARTIFACT_FIELDS.values():
+    for artifacts_key in _SUMMARY_ARTIFACT_FIELDS.values():
         artifacts[artifacts_key] = list(artifacts.get(artifacts_key) or [])
 
-    from treesight.storage.client import BlobStorageClient
-    from treesight.storage.offload import PayloadOffloader
+    instance_id = output.get("instance_id")
+    if not isinstance(instance_id, str) or not _VALID_INSTANCE_ID_RE.fullmatch(instance_id):
+        raise SummaryArtifactInventoryUnavailableError("Pipeline summary artifact inventory has no valid run ID")
 
-    offloader = PayloadOffloader(BlobStorageClient())
-    for detail_ref in refs:
-        _append_claimed_artifacts(artifacts, detail_ref, offloader)
+    from treesight.storage.client import BlobStorageClient
+
+    storage = BlobStorageClient()
+    try:
+        for detail_ref in refs:
+            _append_claimed_artifacts(artifacts, detail_ref, storage, instance_id)
+    except Exception as exc:
+        logger.warning(
+            "Run artifact inventory unavailable for instance=%s",
+            instance_id,
+            exc_info=True,
+        )
+        raise SummaryArtifactInventoryUnavailableError("Run artifact inventory is unavailable") from exc
     return artifacts
 
 

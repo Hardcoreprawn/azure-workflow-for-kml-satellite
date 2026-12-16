@@ -582,21 +582,26 @@ imagery claims were 1,785,665, 1,785,919, 1,808,359, and 1,843,739 bytes,
 respectively; Durable messages carried references rather than those payloads.
 These are local emulator results, not cloud persistence evidence.
 
-The final pipeline summary also keeps detailed metadata, imagery, download,
-post-process and per-AOI result arrays behind Blob claims when inline results
-exceed the 48 KiB history threshold. The orchestrator writes individually
-bounded claim chunks and returns only their references, with a serialized final
-output required to stay below the documented 1 MiB DTS limit. Status/history
-shaping resolves artifact paths from those claims so the diagnostics contract
-does not lose its artifact lists. These transient summary claims use the
-existing `pipeline-payloads/claims/` lifecycle; that expiry is not evidence or
-business-artifact retention.
+The final pipeline summary validates full phase results to compute status, then
+returns only aggregate fields and the established metadata, raw-imagery and
+clipped-imagery path lists. It does not serialize imagery outcome rows or
+per-AOI summary rows. If the output exceeds the 48 KiB activity-history
+threshold, only those path strings are written in bounded JSON chunks under
+`kml-output/metadata/<project>/<timestamp>/summary_details/<instance_id>/`.
+The Durable output carries validated `{container, ref, field, count}` references
+and remains below the 1 MiB DTS limit. Status and history resolve the path
+inventory before returning the existing artifact contract; missing or
+unavailable inventory is logged and returns HTTP 503 rather than partial
+success.
 
-The checked-in storage lifecycle rule applies the existing seven-day expiry to
-both `pipeline-payloads/payloads/` and `pipeline-payloads/claims/`. This transient
-claim cleanup is separate from retained metadata, source KML archives and
-imagery artifacts in `kml-output`; the emulator does not execute or prove the
-cloud lifecycle rule. Do not enable native Durable Functions payload offloading:
+The checked-in seven-day deletion rule applies only to
+`pipeline-payloads/payloads/` and `pipeline-payloads/claims/`. Summary path
+inventories are co-located with the run's retained metadata artifacts in
+`kml-output/metadata/`, which has no deletion rule; the separate raw-imagery
+rule only moves `kml-output/imagery/raw/` to cool storage after 180 days.
+Inventory therefore follows the existing run-artifact lifetime rather than
+the temporary-claim expiry. The emulator does not execute or prove cloud
+lifecycle behavior. Do not enable native Durable Functions payload offloading:
 Microsoft currently documents that feature for .NET isolated Durable Functions,
 not Python Durable Functions. Keep Durable history payloads small and retain
 business evidence in application Blob Storage, not in orchestration history.

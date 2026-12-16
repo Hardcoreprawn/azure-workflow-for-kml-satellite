@@ -322,6 +322,8 @@ def test_pipeline_claims_share_the_seven_day_offloaded_payload_lifecycle() -> No
         "pipeline-payloads/payloads/",
         "pipeline-payloads/claims/",
     }
+    inventory_path = "kml-output/metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json"
+    assert not any(inventory_path.startswith(prefix) for prefix in re.findall(r'"([^"]+)"', prefixes.group(1)))
 
     actions = _block(rule, "actions", indent=4)
     base_blob = _block(actions, "base_blob", indent=6)

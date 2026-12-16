@@ -19,6 +19,7 @@ from treesight.pipeline import run_access as _run_access
 from treesight.storage import cosmos as _cosmos_mod
 
 from ._status import (
+    SummaryArtifactInventoryUnavailableError,
     _durable_status_payload,
     _fetch_instance_telemetry_hint,
     _needs_telemetry_recovery,
@@ -280,7 +281,10 @@ async def _build_analysis_history_response(
         return error_response(503, "Analysis history is temporarily unavailable. Please retry.", req=req)
 
     records = [record for record in records if record.get("org_id") == org_id]
-    runs = await asyncio.gather(*(_build_analysis_history_entry(record, client) for record in records))
+    try:
+        runs = await asyncio.gather(*(_build_analysis_history_entry(record, client) for record in records))
+    except SummaryArtifactInventoryUnavailableError:
+        return error_response(503, "Analysis history is temporarily unavailable. Please retry.", req=req)
     active_run = next((run for run in runs if _history_run_is_active(run)), None)
 
     payload = {
@@ -315,6 +319,8 @@ async def _build_analysis_history_entry(
                 if _needs_telemetry_recovery(status):
                     telemetry_hint = await asyncio.to_thread(_fetch_instance_telemetry_hint, instance_id)
                 status_payload = _durable_status_payload(status, telemetry_hint=telemetry_hint)
+        except SummaryArtifactInventoryUnavailableError:
+            raise
         except Exception:
             logger.warning("Unable to fetch durable/telemetry status for instance=%s", instance_id, exc_info=True)
 

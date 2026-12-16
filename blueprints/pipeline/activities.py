@@ -11,6 +11,7 @@ generics on binding arguments.
 
 import json
 import logging
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from treesight.constants import (
@@ -267,6 +268,9 @@ def store_pipeline_summary_detail(payload: _Payload) -> dict[str, Any]:
     field = payload.get("field")
     chunk_index = payload.get("chunk_index")
     items = payload.get("items")
+    output_container = payload.get("output_container")
+    summary_prefix = payload.get("summary_prefix")
+    prefix_parts = PurePosixPath(summary_prefix).parts if isinstance(summary_prefix, str) else ()
     if (
         not isinstance(instance_id, str)
         or not instance_id
@@ -275,21 +279,27 @@ def store_pipeline_summary_detail(payload: _Payload) -> dict[str, Any]:
         or chunk_index < 0
         or not isinstance(items, list)
         or not items
-        or not all(isinstance(item, dict) for item in items)
+        or not all(isinstance(item, str) and item for item in items)
+        or not isinstance(output_container, str)
+        or not output_container
+        or len(prefix_parts) < 5
+        or prefix_parts[0] != "metadata"
+        or prefix_parts[-2:] != ("summary_details", instance_id)
+        or ".." in prefix_parts
     ):
-        raise ValueError("store_pipeline_summary_detail requires a valid summary detail claim")
+        raise ValueError("store_pipeline_summary_detail requires a valid artifact-path chunk")
     if len(json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8")) >= PAYLOAD_OFFLOAD_THRESHOLD_BYTES:
         raise ValueError("store_pipeline_summary_detail payload exceeds the Durable history limit")
 
     from treesight.storage.client import BlobStorageClient
-    from treesight.storage.offload import PayloadOffloader
 
-    ref = PayloadOffloader(BlobStorageClient()).store_claim(
-        instance_id,
-        f"summary_{field}_{chunk_index}",
+    ref = f"{summary_prefix}/{field}_{chunk_index}.json"
+    BlobStorageClient().upload_json(
+        output_container,
+        ref,
         {"field": field, "items": items},
     )
-    return {"field": field, "ref": ref, "count": len(items)}
+    return {"field": field, "container": output_container, "ref": ref, "count": len(items)}
 
 
 # ---------------------------------------------------------------------------
