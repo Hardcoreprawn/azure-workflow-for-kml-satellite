@@ -937,9 +937,12 @@ record. Inspect Functions host/worker diagnostics for config-validation failures
 `logger=treesight.security.rate_limit` for Table-creation warnings.
 Absence of warnings is not proof of healthy startup: use readiness checks,
 registered-function evidence and an authenticated journey.
-Both Function Apps initialise the active Table-backed rate limiters; the retired
-demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings have been
-removed. This does not change host/Durable storage or its permissions.
+Both Function Apps attempt Table-backed rate-limiter setup only when a storage
+connection string or account name is configured. Without those settings, or if
+setup raises, startup can continue with in-memory limiters. Function readiness
+does not establish the active backend or shared cross-instance enforcement.
+The retired demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings
+have been removed. This does not change host/Durable storage or its permissions.
 
 ## Troubleshoot Common Failures
 
