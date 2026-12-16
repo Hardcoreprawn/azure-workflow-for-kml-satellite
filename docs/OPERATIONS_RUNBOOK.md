@@ -954,9 +954,16 @@ record. Inspect Functions host/worker diagnostics for config-validation failures
 Absence of warnings is not proof of healthy startup: use readiness checks,
 registered-function evidence and an authenticated journey.
 Both Function Apps attempt Table-backed rate-limiter setup only when a storage
-connection string or account name is configured. Without those settings, or if
-setup raises, startup can continue with in-memory limiters. Function readiness
-does not establish the active backend or shared cross-instance enforcement.
+connection string or account name is configured; without either setting, the
+default limiters remain in memory. An exception escaping setup is logged by the
+entrypoint, but sequential limiter installation can leave mixed backends.
+A Table-creation warning is caught inside the Table-backed limiter and does not
+prevent its installation; it does not establish in-memory fallback.
+At request time, `logger=treesight.security.rate_limit` warnings containing
+`Azure Table error` or `all retries exhausted` and `failing open` mean affected
+requests are allowed without throttling, not switched to in-memory enforcement.
+Function readiness does not establish the active backend or shared cross-instance
+enforcement.
 The retired demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings
 have been removed. This does not change host/Durable storage or its permissions.
 
