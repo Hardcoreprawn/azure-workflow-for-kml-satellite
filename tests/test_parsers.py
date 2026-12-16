@@ -14,6 +14,18 @@ from treesight.parsers import maybe_unzip
 from treesight.parsers.lxml_parser import parse_kml_lxml
 
 
+def _is_valid_serialized_polygon(coords: list[tuple[float, float]]) -> bool:
+    """Check hull validity after the property's KML coordinate text round-trip."""
+    from shapely.geometry import Polygon
+
+    coordinate_text = " ".join(f"{lon},{lat},0" for lon, lat in coords)
+    serialized_coords = [
+        (float(parts[0]), float(parts[1])) for token in coordinate_text.split() for parts in (token.split(","),)
+    ]
+    polygon = Polygon(serialized_coords)
+    return polygon.is_valid and not polygon.is_empty and polygon.area > 0
+
+
 class TestLxmlParser:
     def test_ring_closure_does_not_mutate_input(self):
         from treesight.parsers import ensure_closed
@@ -531,7 +543,7 @@ class TestLxmlParserProperty:
     @pytest.mark.parametrize("max_examples", [200])
     def test_well_formed_kml_returns_valid_features(self, max_examples):
         """Generate minimal but structurally valid KML and verify feature invariants."""
-        from hypothesis import assume, given, settings
+        from hypothesis import assume, example, given, settings
         from hypothesis import strategies as st
         from shapely.geometry import MultiPoint, Polygon
 
@@ -551,6 +563,15 @@ class TestLxmlParserProperty:
             max_size=80,
         )
 
+        @example(
+            name="tiny coordinates",
+            coords=[
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (1.4090655822395929e-223, 0.0),
+                (-1.0, 2.0986547999456177e-308),
+            ],
+        )
         @given(name=name_st, coords=polygon_st)
         @settings(max_examples=max_examples)
         def _inner(name: str, coords: list[tuple[float, float]]) -> None:
@@ -559,6 +580,7 @@ class TestLxmlParserProperty:
             polygon = MultiPoint(coords).convex_hull
             assume(isinstance(polygon, Polygon) and polygon.area > 0)
             coords = list(polygon.exterior.coords)
+            assume(_is_valid_serialized_polygon(coords))
 
             coord_str = " ".join(f"{lon},{lat},0" for lon, lat in coords)
             kml = (
@@ -588,3 +610,17 @@ class TestLxmlParserProperty:
                 assert f.feature_index >= 0
 
         _inner()
+
+    def test_tiny_convex_hull_is_rejected_by_serialized_validity_check(self):
+        from shapely.geometry import MultiPoint
+
+        points = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.4090655822395929e-223, 0.0),
+            (-1.0, 2.0986547999456177e-308),
+        ]
+        hull = MultiPoint(points).convex_hull
+
+        assert hull.area > 0
+        assert not _is_valid_serialized_polygon(list(hull.exterior.coords))
