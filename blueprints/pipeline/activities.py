@@ -42,6 +42,13 @@ def _load_aoi(payload: dict[str, Any], storage: Any = None) -> Any:
     return AOI.model_validate(payload["aoi"])
 
 
+def _require_aoi_key(payload: dict[str, Any]) -> str:
+    key = payload.get("aoi_key")
+    if not isinstance(key, str) or not key:
+        raise ValueError("Acquisition activity requires an AOI key")
+    return key
+
+
 def _finalize_and_release_admission(
     org_id: str,
     instance_id: str,
@@ -115,30 +122,50 @@ def parse_kml(payload: _Payload) -> list[dict[str, Any]] | dict[str, Any]:
 
     offloader = PayloadOffloader(storage)
     if offloader.should_offload(feature_dicts):
-        return offloader.offload(blob_event.correlation_id, feature_dicts)
+        feature_claims = offloader.store_claims_batch(
+            blob_event.correlation_id,
+            feature_dicts,
+            key_field="feature_name",
+        )
+        return {
+            "feature_refs": [claim["ref"] for claim in feature_claims],
+            "count": len(feature_claims),
+        }
 
     return feature_dicts
 
 
 @bp.activity_trigger(input_name="payload")
-def load_offloaded_features(payload: _Payload) -> list[dict[str, Any]]:
-    """Load features from offloaded blob storage (§7.5)."""
+def prepare_aoi(payload: _Payload) -> dict[str, Any]:
+    """Prepare an AOI and return a claim-check reference, not its geometry."""
+    from treesight.geo import prepare_aoi as _prepare
+    from treesight.models.feature import Feature
     from treesight.storage.client import BlobStorageClient
     from treesight.storage.offload import PayloadOffloader
 
     storage = BlobStorageClient()
     offloader = PayloadOffloader(storage)
-    return offloader.load_all(payload["ref"])
+    if payload.get("feature_ref"):
+        feature_data = offloader.load_claim(payload["feature_ref"])
+    else:
+        feature_data = payload.get("feature")
+    if not isinstance(feature_data, dict):
+        raise TypeError("prepare_aoi requires a feature dict or feature_ref")
+    instance_id = payload.get("instance_id")
+    aoi_index = payload.get("aoi_index")
+    if not isinstance(instance_id, str) or not instance_id or type(aoi_index) is not int or aoi_index < 0:
+        raise ValueError("prepare_aoi requires an instance ID and non-negative AOI index")
 
-
-@bp.activity_trigger(input_name="payload")
-def prepare_aoi(payload: _Payload) -> dict[str, Any]:
-    from treesight.geo import prepare_aoi as _prepare
-    from treesight.models.feature import Feature
-
-    feature = Feature.model_validate(payload["feature"])
+    feature = Feature.model_validate(feature_data)
     aoi = _prepare(feature, buffer_m=payload.get("buffer_m"))
-    return aoi.model_dump()
+    aoi_data = aoi.model_dump()
+    ref = offloader.store_claim(instance_id, f"aoi_{aoi_index}", aoi_data)
+    return {
+        "ref": ref,
+        "key": f"aoi_{aoi_index}",
+        "area_ha": aoi_data.get("area_ha", 0.0),
+        "centroid": aoi_data.get("centroid", [0.0, 0.0]),
+    }
 
 
 @bp.activity_trigger(input_name="payload")
@@ -176,20 +203,6 @@ def write_metadata(payload: _Payload) -> dict[str, Any]:
 
 
 @bp.activity_trigger(input_name="payload")
-def store_aoi_claims(payload: _Payload) -> list[dict[str, str]]:
-    """Claim-check: store AOIs in blob storage, return lightweight refs."""
-    from treesight.storage.client import BlobStorageClient
-    from treesight.storage.offload import PayloadOffloader
-
-    offloader = PayloadOffloader(BlobStorageClient())
-    return offloader.store_claims_batch(
-        instance_id=payload["instance_id"],
-        items=payload["aois"],
-        key_field="feature_name",
-    )
-
-
-@bp.activity_trigger(input_name="payload")
 def load_aoi_claim(payload: _Payload) -> dict[str, Any]:
     """Claim-check: retrieve a single AOI by blob ref."""
     from treesight.storage.client import BlobStorageClient
@@ -210,6 +223,7 @@ def acquire_imagery(payload: _Payload) -> dict[str, Any]:
     from treesight.pipeline.acquisition import acquire_imagery as _acquire
     from treesight.providers.registry import get_provider
 
+    aoi_key = _require_aoi_key(payload)
     aoi = _load_aoi(payload)
     provider = get_provider(
         payload.get("provider_name", DEFAULT_PROVIDER),
@@ -220,7 +234,8 @@ def acquire_imagery(payload: _Payload) -> dict[str, Any]:
         if payload.get("imagery_filters")
         else ImageryFilters()
     )
-    return _acquire(aoi, provider, filters)
+    result = _acquire(aoi, provider, filters)
+    return {**result, "aoi_key": aoi_key}
 
 
 @bp.activity_trigger(input_name="payload")
@@ -229,6 +244,7 @@ def acquire_composite(payload: _Payload) -> list[dict[str, Any]]:
     from treesight.pipeline.acquisition import acquire_composite as _composite
     from treesight.providers.registry import get_provider
 
+    aoi_key = _require_aoi_key(payload)
     aoi = _load_aoi(payload)
     provider = get_provider(
         payload.get("provider_name", DEFAULT_PROVIDER),
@@ -239,12 +255,13 @@ def acquire_composite(payload: _Payload) -> list[dict[str, Any]]:
         if payload.get("imagery_filters")
         else ImageryFilters()
     )
-    return _composite(
+    results = _composite(
         aoi,
         provider,
         filters,
         temporal_count=int(payload.get("temporal_count", 6)),
     )
+    return [{**result, "aoi_key": aoi_key} for result in results]
 
 
 @bp.activity_trigger(input_name="payload")
@@ -252,14 +269,18 @@ def check_order_status(payload: _Payload) -> dict[str, Any]:
     from treesight.pipeline.acquisition import check_order_status as _check
     from treesight.providers.registry import get_provider
 
+    aoi_key = _require_aoi_key(payload)
     provider = get_provider(
         payload.get("provider_name", DEFAULT_PROVIDER),
         payload.get("provider_config"),
     )
     result = _check(payload["order_id"], provider)
-    result["scene_id"] = payload.get("scene_id", "")
-    result["aoi_feature_name"] = payload.get("aoi_feature_name", "")
-    return result
+    return {
+        **result,
+        "scene_id": payload.get("scene_id", ""),
+        "aoi_feature_name": payload.get("aoi_feature_name", ""),
+        "aoi_key": aoi_key,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +306,7 @@ def download_imagery(payload: _Payload) -> dict[str, Any]:
         aoi = _load_aoi(payload, storage)
         aoi_bbox = aoi.buffered_bbox
 
-    return _download(
+    result = _download(
         outcome=payload["outcome"],
         provider=provider,
         project_name=payload["project_name"],
@@ -297,6 +318,7 @@ def download_imagery(payload: _Payload) -> dict[str, Any]:
         role=payload.get("role", ""),
         collection=payload.get("collection", ""),
     )
+    return {**result, "aoi_key": payload["aoi_key"]}
 
 
 @bp.activity_trigger(input_name="payload")
@@ -377,10 +399,13 @@ def enrich_data_sources(payload: _Payload) -> dict[str, Any]:
 
     from treesight.models.geometry import PolygonGeometry
     from treesight.pipeline.enrichment import enrich_data_sources as _enrich_ds
+    from treesight.storage.client import BlobStorageClient
 
+    storage = BlobStorageClient()
+    coords, geometries = _load_enrichment_aoi_context(payload, storage)
     return _enrich_ds(
-        payload["coords"],
-        geometry=PolygonGeometry.model_validate(payload["geometry"]) if payload.get("geometry") is not None else None,
+        coords,
+        geometry=PolygonGeometry.model_validate(geometries[0]["geometry"]) if len(geometries) == 1 else None,
         eudr_mode=payload.get("eudr_mode", False),
         date_start=payload.get("date_start"),
         date_end=payload.get("date_end"),
@@ -397,9 +422,10 @@ def enrich_imagery(payload: _Payload) -> dict[str, Any]:
     from treesight.storage.client import BlobStorageClient
 
     storage = BlobStorageClient()
+    coords, geometries = _load_enrichment_aoi_context(payload, storage)
     return _enrich_img(
-        payload["coords"],
-        geometry=PolygonGeometry.model_validate(payload["geometry"]) if payload.get("geometry") is not None else None,
+        coords,
+        geometry=PolygonGeometry.model_validate(geometries[0]["geometry"]) if len(geometries) == 1 else None,
         eudr_mode=payload.get("eudr_mode", False),
         date_start=payload.get("date_start"),
         date_end=payload.get("date_end"),
@@ -425,8 +451,11 @@ def enrich_single_aoi(payload: _Payload) -> dict[str, Any]:
         raise ValueError("per-AOI enrichment requires an instance ID and non-negative AOI index")
 
     storage = BlobStorageClient()
+    _, geometries = _load_enrichment_aoi_context({"aoi_refs": [{"ref": payload.get("aoi_ref")}]}, storage)
+    if len(geometries) != 1:
+        raise ValueError("per-AOI enrichment requires exactly one AOI claim")
     result = _enrich_aoi(
-        payload["aoi_entry"],
+        geometries[0],
         date_start=payload.get("date_start"),
         date_end=payload.get("date_end"),
         cadence=payload.get("cadence", "maximum"),
@@ -474,6 +503,29 @@ def _load_enrichment_claims(payload: _Payload, storage: Any) -> list[dict[str, A
     return results
 
 
+def _load_enrichment_aoi_context(payload: _Payload, storage: Any) -> tuple[list[list[float]], list[dict[str, Any]]]:
+    """Resolve AOI claims inside activities so geometry never crosses Durable history."""
+    refs = payload.get("aoi_refs")
+    if not isinstance(refs, list) or not refs:
+        raise ValueError("enrichment requires at least one AOI claim")
+
+    from treesight.storage.offload import PayloadOffloader
+
+    offloader = PayloadOffloader(storage)
+    aois: list[dict[str, Any]] = []
+    for index, ref in enumerate(refs):
+        if not isinstance(ref, dict) or not isinstance(ref.get("ref"), str) or not ref["ref"]:
+            raise ValueError(f"AOI claim reference {index} is invalid")
+        aoi = offloader.load_claim(ref["ref"])
+        if not isinstance(aoi, dict):
+            raise ValueError(f"AOI claim {index} did not contain an object")
+        aois.append(aoi)
+
+    from blueprints.pipeline._payloads import _collect_enrichment_coords, _collect_per_aoi_geometries
+
+    return _collect_enrichment_coords(aois), _collect_per_aoi_geometries(aois)
+
+
 @bp.activity_trigger(input_name="payload")
 def enrich_finalize(payload: _Payload) -> dict[str, Any]:
     """Enrichment sub-step 4: merge parallel results + store manifest."""
@@ -482,12 +534,14 @@ def enrich_finalize(payload: _Payload) -> dict[str, Any]:
     from treesight.storage.client import BlobStorageClient
 
     storage = BlobStorageClient()
-    per_aoi_results = _load_enrichment_claims(payload, storage)
+    _, per_aoi_geometries = _load_enrichment_aoi_context(payload, storage)
+    claims_payload = {**payload, "per_aoi_geometries": per_aoi_geometries}
+    per_aoi_results = _load_enrichment_claims(claims_payload, storage)
     result = _finalize(
         payload["data_sources"],
         payload["imagery"],
         per_aoi_results,
-        per_aoi_geometries=payload.get("per_aoi_geometries"),
+        per_aoi_geometries=per_aoi_geometries,
         eudr_mode=payload.get("eudr_mode", False),
         date_start=payload.get("date_start"),
         project_name=payload["project_name"],
@@ -636,7 +690,7 @@ def write_pipeline_stats(payload: _Payload) -> dict[str, Any]:
             user_id=payload.get("user_id", ""),
             tier=payload.get("tier", ""),
             aoi_count=payload.get("aoi_count", 0),
-            aoi_area_by_name=payload.get("aoi_area_by_name", {}),
+            aoi_area_by_key=payload.get("aoi_area_by_key", {}),
             aoi_centroids=payload.get("aoi_centroids", []),
             image_count=payload.get("image_count", 0),
             batch_used=bool(payload.get("batch_used", False)),

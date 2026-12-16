@@ -540,10 +540,12 @@ task-scoped network for validation. The canonical local/CI golden-journey
 target is `make test-pipeline-local`: it starts both emulators, attaches the
 Functions host to the task-scoped network when running in a container (or uses
 the dynamically published loopback ports on a host), initializes Azurite, and
-runs `scripts/e2e_local.py` with the scheduler connection string. Run
-`scripts/dts_emulator_probe.py` with the same environment to verify external
-event delivery, a Durable timer and Functions host restart while the emulator
-stays alive. The verified local stack used Functions Core Tools 4.17.0, runtime
+runs `scripts/e2e_local.py` and `scripts/dts_emulator_probe.py` with the same
+emulator endpoints. The probe requires the fixture to report a pending timer
+before restarting the Functions host, then verifies external-event delivery
+and timer completion after restart. The standard `make dev-all` stack also
+starts DTS and passes the scheduler connection to both Functions hosts. The
+verified local stack used Functions Core Tools 4.17.0, runtime
 4.1055.300.26527, Durable extension 3.12.3, extension bundle 4.35.0, and the
 image digests pinned in the Compose file. A refreshed 50-AOI run used a
 task-local Pro-tier ticket (the un-ticketed Free-tier negative control correctly
@@ -556,8 +558,8 @@ timer following a Functions host restart.
 Durable Task Scheduler documents a 1 MiB limit for orchestrator/activity inputs
 and outputs and a 3.9 MiB work-item completion limit. The emulator reproduced
 the 1 MiB response rejection and an unsupported chunked-completion error before
-the pipeline's large per-AOI enrichment results were moved to the existing Blob
-claim-check pattern. Do not enable native Durable Functions payload offloading:
+large feature, AOI and per-AOI enrichment payloads were moved behind Blob claim
+references across pipeline phases. Do not enable native Durable Functions payload offloading:
 Microsoft currently documents that feature for .NET isolated Durable Functions,
 not Python Durable Functions. Keep Durable history payloads small and retain
 business evidence in application Blob Storage, not in orchestration history.

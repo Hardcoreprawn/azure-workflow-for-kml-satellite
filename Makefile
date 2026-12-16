@@ -172,7 +172,8 @@ test-pipeline-local: ## Unattended local/CI pipeline e2e gate with managed Azuri
 	fi; \
 	echo "Using Azurite endpoint $$host and DTS endpoint $$scheduler_endpoint in Compose project $$project"; \
 	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" uv run python scripts/init_storage.py; \
-	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" DURABLE_TASK_SCHEDULER_CONNECTION_STRING="Endpoint=$$scheduler_endpoint;TaskHub=DurableFunctionsHub;Authentication=None" uv run python scripts/e2e_local.py
+	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" DURABLE_TASK_SCHEDULER_CONNECTION_STRING="Endpoint=$$scheduler_endpoint;TaskHub=DurableFunctionsHub;Authentication=None" uv run python scripts/e2e_local.py; \
+	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" DURABLE_TASK_SCHEDULER_CONNECTION_STRING="Endpoint=$$scheduler_endpoint;TaskHub=DurableFunctionsHub;Authentication=None" uv run python scripts/dts_emulator_probe.py
 
 real-acquisition-check: ## Run real-world EUDR fixtures against the REAL Planetary Computer provider for manual review (#1379) — not a CI gate
 	@command -v func >/dev/null 2>&1 || { echo "ERROR: func not found. Run: bash scripts/setup_func_tools.sh"; exit 1; }

@@ -24,7 +24,7 @@ def test_worker_exit_is_terminal_without_child_replay(thrown: bool) -> None:
     context = MagicMock()
     context.call_sub_orchestrator.return_value = child
     references = [{"ref": "claims/parcel", "key": "parcel"}]
-    generator = _progressive_pipeline(context, {}, {}, {"aoi_refs": references, "aoi_area_by_name": {}}, "worker-loss")
+    generator = _progressive_pipeline(context, {}, {}, {"aoi_refs": references, "aoi_area_by_key": {}}, "worker-loss")
     next(generator)
     with pytest.raises((ValueError, RuntimeError)) as caught:
         if thrown:
@@ -52,7 +52,7 @@ def test_worker_failure_after_progress_does_not_reuse_successful_child(thrown: b
     children = [MagicMock(result=cause), MagicMock(result={**_make_aoi_result("1"), "aoi_ref": references[1]})]
     context = MagicMock()
     context.call_sub_orchestrator.side_effect = children
-    generator = _progressive_pipeline(context, {}, {}, {"aoi_refs": references, "aoi_area_by_name": {}}, "run")
+    generator = _progressive_pipeline(context, {}, {}, {"aoi_refs": references, "aoi_area_by_key": {}}, "run")
     next(generator)
     generator.send(children[1])
     with pytest.raises((RuntimeError, ValueError)) as caught:

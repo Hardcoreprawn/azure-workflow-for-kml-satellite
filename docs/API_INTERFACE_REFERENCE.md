@@ -234,10 +234,8 @@ optional fields live in the implementation and
 
 | Activity | Input Contract | Output Contract |
 | --- | --- | --- |
-| `parse_kml` | BlobEvent fields | Feature dictionaries or offloaded `{ref, count}` |
-| `load_offloaded_features` | `ref` | Feature dictionaries |
-| `prepare_aoi` | `feature`, optional `buffer_m` | AOI dictionary |
-| `store_aoi_claims` | `instance_id`, `aois` | Claim references `{claim_id, ref, key}` |
+| `parse_kml` | BlobEvent fields | Feature dictionaries or per-feature refs `{feature_refs, count}` |
+| `prepare_aoi` | Inline `feature` or `feature_ref`, `instance_id`, `aoi_index`, optional `buffer_m` | AOI claim ref plus compact routing/telemetry fields |
 | `load_aoi_claim` | `aoi_ref` or `ref` | AOI dictionary |
 | `write_metadata` | AOI/claim, source, processing ID, timestamp, output container | Metadata and archive paths |
 | `acquire_imagery` | AOI/claim, provider and filters | Acquisition outcome |

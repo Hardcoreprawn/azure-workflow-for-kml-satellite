@@ -20,6 +20,12 @@ async def start_probe(req: func.HttpRequest, client: df.DurableOrchestrationClie
 
 @app.orchestration_trigger(context_name="context")
 def event_timer_probe(context: df.DurableOrchestrationContext):
-    event_data = yield context.wait_for_external_event("continue")
-    yield context.create_timer(context.current_utc_datetime + timedelta(seconds=2))
-    return {"event": event_data, "timerFired": True}
+    timer_task = context.create_timer(context.current_utc_datetime + timedelta(seconds=15))
+    event_task = context.wait_for_external_event("continue")
+    context.set_custom_status({"timerScheduled": True, "timerFired": False})
+    yield context.task_any([event_task, timer_task])
+    if timer_task.is_completed:
+        raise TimeoutError("Probe timer fired before the external event")
+    event_data = event_task.result
+    yield timer_task
+    return {"event": event_data, "timerScheduled": True, "timerFired": True}

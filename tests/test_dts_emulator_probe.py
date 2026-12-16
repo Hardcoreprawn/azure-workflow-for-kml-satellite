@@ -50,7 +50,7 @@ def test_probe_restarts_host_then_completes_event_and_timer(monkeypatch: pytest.
     monkeypatch.setenv("DURABLE_TASK_SCHEDULER_CONNECTION_STRING", "Endpoint=http://localhost:8080")
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY"):
         monkeypatch.setenv(name, "http://proxy.invalid")
-    monkeypatch.setattr(probe.socket, "socket", lambda: _Socket())
+    monkeypatch.setattr(probe.socket, "socket", _Socket)
 
     first_host = object()
     second_host = object()
@@ -74,12 +74,13 @@ def test_probe_restarts_host_then_completes_event_and_timer(monkeypatch: pytest.
 
     status_responses = iter(
         (
-            _Response({"runtimeStatus": "Running"}),
+            _Response({"runtimeStatus": "Running", "customStatus": {"timerScheduled": True}}),
             _Response(
                 {
                     "runtimeStatus": "Completed",
                     "output": {
                         "event": {"recoveredAfterRestart": True},
+                        "timerScheduled": True,
                         "timerFired": True,
                     },
                 }
@@ -93,7 +94,12 @@ def test_probe_restarts_host_then_completes_event_and_timer(monkeypatch: pytest.
 
     assert result["instanceId"] == "run-1"
     assert result["hostRestartedWhileWaiting"] is True
-    assert result["output"] == {"event": {"recoveredAfterRestart": True}, "timerFired": True}
+    assert result["timerScheduledBeforeRestart"] is True
+    assert result["output"] == {
+        "event": {"recoveredAfterRestart": True},
+        "timerScheduled": True,
+        "timerFired": True,
+    }
     assert posted[1][0] == "http://localhost/events/continue"
     assert posted[1][1]["json"] == {"recoveredAfterRestart": True}
     assert stopped == [first_host, second_host]
@@ -127,11 +133,18 @@ def test_probe_refuses_an_occupied_port(monkeypatch: pytest.MonkeyPatch) -> None
         probe.run_probe()
 
 
-def test_start_host_sets_isolated_script_root_and_closes_log(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_start_host_uses_shared_environment_and_isolated_script_root(monkeypatch: pytest.MonkeyPatch) -> None:
     log_path = probe.REPO_ROOT / ".dts-emulator-probe-start-host.log"
     assert not log_path.exists()
     monkeypatch.setattr(probe, "LOG_PATH", log_path)
     monkeypatch.setenv("PYTHONPATH", "/existing/python/path")
+    monkeypatch.setenv("DURABLE_TASK_SCHEDULER_CONNECTION_STRING", "Endpoint=http://localhost:8080")
+    monkeypatch.setenv(
+        "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type",
+        "AzureStorage",
+    )
+    environment_builder = Mock(wraps=probe.build_func_host_env)
+    monkeypatch.setattr(probe, "build_func_host_env", environment_builder, raising=False)
     popen = Mock(return_value=object())
     monkeypatch.setattr(probe.subprocess, "Popen", popen)
     try:
@@ -139,9 +152,13 @@ def test_start_host_sets_isolated_script_root_and_closes_log(monkeypatch: pytest
     finally:
         log_path.unlink(missing_ok=True)
 
+    environment_builder.assert_called_once()
+    assert environment_builder.call_args.kwargs == {"test_mode": True, "role": "compute"}
     args, kwargs = popen.call_args
     assert args[0] == ["func", "start", "--python", "--port", str(probe.PORT)]
     assert kwargs["cwd"] == probe.PROBE_ROOT
+    assert kwargs["env"]["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"] == "Endpoint=http://localhost:8080"
+    assert "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type" not in kwargs["env"]
     assert kwargs["env"]["AzureWebJobsScriptRoot"] == str(probe.PROBE_ROOT)
     assert kwargs["env"]["PYTHONPATH"].startswith(f"{probe.PROBE_ROOT}:")
 
@@ -200,3 +217,17 @@ def test_fetch_status_handles_completion_failure_and_timeout(monkeypatch: pytest
     )
     with pytest.raises(TimeoutError, match="did not complete"):
         probe._fetch_status("http://localhost/status")
+
+
+def test_probe_requires_timer_pending_before_host_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(probe, "TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(probe.time, "monotonic", Mock(side_effect=(0, 0, 2)))
+    monkeypatch.setattr(probe.time, "sleep", Mock())
+    monkeypatch.setattr(
+        probe.httpx,
+        "get",
+        lambda *_args, **_kwargs: _Response({"runtimeStatus": "Running", "customStatus": None}),
+    )
+
+    with pytest.raises(TimeoutError, match="timer was not scheduled"):
+        probe._wait_for_timer_scheduled("http://localhost/status", timeout=1.0)

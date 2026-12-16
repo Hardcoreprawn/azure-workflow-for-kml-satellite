@@ -124,6 +124,9 @@ of polygon parts, each containing one `outer` ring and zero or more `inners`.
 One polygon-bearing KML Placemark remains one Feature/AOI even when it has
 multiple parts. Holes subtract from geodesic area and contribute boundary length;
 parts, holes and islands survive claim-check and Durable JSON boundaries.
+Large feature and AOI geometry remains in Blob claim-checks through ingestion,
+AOI preparation and enrichment; Durable messages carry references and compact
+routing metadata rather than full geometry.
 See the [polygon contract](ENRICHMENT_AOI_MODEL.md#polygon-model).
 
 NDVI uses pixel-centre inclusion in the raster CRS, intersected with spectral

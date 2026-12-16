@@ -40,7 +40,7 @@ def build_stats_document(
     user_id: str,
     tier: str,
     aoi_count: int,
-    aoi_area_by_name: dict[str, float],
+    aoi_area_by_key: dict[str, float],
     aoi_centroids: list[list[float]],
     image_count: int,
     batch_used: bool,
@@ -61,7 +61,7 @@ def build_stats_document(
         Subscription tier (e.g. ``"free"``, ``"pro"``).
     aoi_count:
         Number of AOIs in the submission.
-    aoi_area_by_name:
+    aoi_area_by_key:
         Mapping of AOI name → area in hectares (from ingestion phase).
     aoi_centroids:
         List of ``[lon, lat]`` centroid pairs for spread calculation.
@@ -82,8 +82,8 @@ def build_stats_document(
     completed_at = completed_at or now
 
     total_area_km2: float | None = None
-    if aoi_area_by_name:
-        total_ha = sum(aoi_area_by_name.values())
+    if aoi_area_by_key:
+        total_ha = sum(aoi_area_by_key.values())
         total_area_km2 = round(total_ha / 100.0, 4)
 
     spread = _max_spread_km(aoi_centroids)

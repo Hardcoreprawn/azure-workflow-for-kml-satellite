@@ -116,13 +116,6 @@
         "type": "activityTrigger"
       }
     ],
-    "load_offloaded_features": [
-      {
-        "direction": "IN",
-        "name": "payload",
-        "type": "activityTrigger"
-      }
-    ],
     "monitoring_scheduler": [
       {
         "direction": "IN",
@@ -179,13 +172,6 @@
       }
     ],
     "run_enrichment": [
-      {
-        "direction": "IN",
-        "name": "payload",
-        "type": "activityTrigger"
-      }
-    ],
-    "store_aoi_claims": [
       {
         "direction": "IN",
         "name": "payload",

@@ -37,6 +37,23 @@ def test_local_host_env_keeps_task_scheduler_and_host_storage_separate() -> None
     assert "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type" not in env
 
 
+def test_standard_dev_stack_uses_dts_for_both_functions_hosts() -> None:
+    import yaml
+
+    compose = yaml.safe_load(Path("docker-compose.yml").read_text())
+    services = compose["services"]
+    scheduler_connection = (
+        "Endpoint=http://durable-task-scheduler:8080;"
+        "TaskHub=DurableFunctionsHub;Authentication=None"
+    )
+
+    assert services["durable-task-scheduler"]["image"].startswith("mcr.microsoft.com/dts/dts-emulator@sha256:")
+    for host_name in ("func", "orch"):
+        host = services[host_name]
+        assert host["environment"]["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"] == scheduler_connection
+        assert "durable-task-scheduler" in host["depends_on"]
+
+
 def test_infrastructure_does_not_override_host_json_durable_provider() -> None:
     infrastructure = Path("infra/tofu/main.tf").read_text()
 

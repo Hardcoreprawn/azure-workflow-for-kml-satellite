@@ -85,7 +85,7 @@ def _phase_acquisition(
     context: df.DurableOrchestrationContext,
     inp: dict[str, Any],
     aoi_refs: list[dict[str, str]],
-    aoi_area_by_name: dict[str, float],
+    aoi_area_by_key: dict[str, float],
 ) -> _PhaseGen:
     """Search for imagery and poll until orders are ready."""
     context.set_custom_status({"phase": "acquisition", "step": "searching", "aois": len(aoi_refs)})
@@ -141,7 +141,7 @@ def _phase_acquisition(
         aoi_ref_lookup[r["key"]] = r["ref"]
 
     # Split ready imagery: oversized AOIs → Azure Batch, normal → serverless
-    serverless_ready, batch_ready = _split_batch_routing(ready, aoi_area_by_name)
+    serverless_ready, batch_ready = _split_batch_routing(ready, aoi_area_by_key)
 
     return {
         "acquisition": {

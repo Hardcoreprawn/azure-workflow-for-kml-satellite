@@ -10,30 +10,26 @@ import time
 from pathlib import Path
 
 import httpx
-from _azurite import AZURITE_CONN_STR
+from scripts.e2e_local import build_func_host_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROBE_ROOT = REPO_ROOT / "tests" / "fixtures" / "dts_probe"
 PORT = 7073
 BASE_URL = f"http://127.0.0.1:{PORT}"
 LOG_PATH = REPO_ROOT / ".dts-emulator-probe.log"
-SECRETS_PATH = REPO_ROOT / ".dts-emulator-probe-secrets"
+SECRETS_PATH = REPO_ROOT / ".e2e-secrets-compute"
 TIMEOUT_SECONDS = 90.0
+TIMER_WAIT_SECONDS = 15
 
 
 def _start_host() -> subprocess.Popen:
-    env = dict(os.environ)
+    env = build_func_host_env(dict(os.environ), test_mode=True, role="compute")
     env.update(
         {
-            "AzureWebJobsStorage": AZURITE_CONN_STR,
             "AzureWebJobsScriptRoot": str(PROBE_ROOT),
             "AzureFunctionsWebHost__hostid": "canopex-dts-probe-1713",
-            "FUNCTIONS_SECRETS_PATH": str(SECRETS_PATH),
             "PYTHON_SCRIPT_FILE_NAME": "function_app.py",
             "PWD": str(PROBE_ROOT),
-            "FUNCTIONS_WORKER_RUNTIME": "python",
-            "AzureWebJobsFeatureFlags": "EnableWorkerIndexing",
-            "AzureWebJobsSecretStorageType": "files",
         }
     )
     env["PYTHONPATH"] = os.pathsep.join(part for part in (str(PROBE_ROOT), env.get("PYTHONPATH", "")) if part)
@@ -71,7 +67,9 @@ def _wait_for_host(proc: subprocess.Popen, timeout: float = TIMEOUT_SECONDS) -> 
             if response.status_code == 200:
                 return
         except httpx.TransportError:
-            pass
+            response = None
+        if response is not None and response.status_code == 200:
+            return
         time.sleep(0.25)
     raise TimeoutError(f"Probe Functions host did not become ready; see {LOG_PATH}")
 
@@ -88,6 +86,22 @@ def _fetch_status(status_url: str) -> dict:
                 raise RuntimeError(f"Probe orchestration ended as {payload['runtimeStatus']}: {payload}")
         time.sleep(0.25)
     raise TimeoutError("Probe orchestration did not complete after external event and timer")
+
+
+def _wait_for_timer_scheduled(status_url: str, timeout: float = TIMEOUT_SECONDS) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = httpx.get(status_url, timeout=5)
+        if response.status_code == 200:
+            payload = response.json()
+            status = payload.get("runtimeStatus")
+            if status in {"Failed", "Canceled", "Terminated", "Completed"}:
+                raise RuntimeError(f"Probe orchestration ended before scheduling its timer: {payload}")
+            custom_status = payload.get("customStatus")
+            if isinstance(custom_status, dict) and custom_status.get("timerScheduled") is True:
+                return payload
+        time.sleep(0.25)
+    raise TimeoutError("Probe orchestration timer was not scheduled before host restart")
 
 
 def run_probe() -> dict:
@@ -114,14 +128,7 @@ def run_probe() -> dict:
         event_url = management["sendEventPostUri"].replace("{eventName}", "continue")
         instance_id = management["id"]
 
-        deadline = time.monotonic() + TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            status = httpx.get(status_url, timeout=5).json()
-            if status.get("runtimeStatus") == "Running":
-                break
-            time.sleep(0.25)
-        else:
-            raise TimeoutError("Probe orchestration did not start waiting for its external event")
+        _wait_for_timer_scheduled(status_url)
 
         _stop_host(host)
         host = _start_host()
@@ -131,7 +138,7 @@ def run_probe() -> dict:
         response.raise_for_status()
 
         result = _fetch_status(status_url)
-        expected = {"event": event, "timerFired": True}
+        expected = {"event": event, "timerScheduled": True, "timerFired": True}
         if result.get("output") != expected:
             raise AssertionError(f"Unexpected probe output: {result.get('output')!r}")
         succeeded = True
@@ -140,7 +147,8 @@ def run_probe() -> dict:
             "status": result["runtimeStatus"],
             "output": result["output"],
             "hostRestartedWhileWaiting": True,
-            "timerWaitSeconds": 2,
+            "timerScheduledBeforeRestart": True,
+            "timerWaitSeconds": TIMER_WAIT_SECONDS,
         }
     finally:
         if host is not None:

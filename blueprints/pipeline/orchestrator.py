@@ -72,7 +72,7 @@ def _progressive_pipeline(
     AOI independently.  Returns a list of per-AOI result dicts.
     """
     aoi_refs: list[dict[str, str]] = ing["aoi_refs"]
-    aoi_area_by_name: dict[str, float] = ing["aoi_area_by_name"]
+    aoi_area_by_key: dict[str, float] = ing["aoi_area_by_key"]
     total = len(aoi_refs)
 
     context.set_custom_status(
@@ -89,7 +89,7 @@ def _progressive_pipeline(
             "aoi_pipeline",
             input_={
                 "aoi_ref": ref,
-                "aoi_area_ha": aoi_area_by_name.get(ref["key"], 0.0),
+                "aoi_area_ha": aoi_area_by_key.get(ref["key"], 0.0),
                 "pipeline_input": inp,
                 "project_context": ctx,
             },
@@ -144,7 +144,7 @@ def _dispatch_acq_ful(
     if len(ing["aoi_refs"]) > 1:
         prog = yield from _progressive_pipeline(context, inp, ctx, ing, instance_id)
         return _aggregate_aoi_results(prog["aoi_results"], expected_refs=ing["aoi_refs"])
-    acq = yield from _phase_acquisition(context, inp, ing["aoi_refs"], ing["aoi_area_by_name"])
+    acq = yield from _phase_acquisition(context, inp, ing["aoi_refs"], ing["aoi_area_by_key"])
     ful = yield from _phase_fulfilment(context, inp, ctx, acq)
     return acq["acquisition"], ful["fulfilment"]
 
@@ -184,8 +184,7 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
             context,
             inp,
             ctx,
-            ing["all_coords"],
-            ing["per_aoi_geometries"],
+            ing["aoi_refs"],
             output_container,
         )
         summary = build_pipeline_summary(

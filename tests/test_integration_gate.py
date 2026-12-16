@@ -101,6 +101,7 @@ def test_pipeline_e2e_uses_managed_dts_scheduler() -> None:
     assert " port durable-task-scheduler " in target
     assert "DURABLE_TASK_SCHEDULER_CONNECTION_STRING" in target
     assert "TaskHub=DurableFunctionsHub" in target
+    assert "scripts/dts_emulator_probe.py" in target
 
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     assert "--file docker-compose.dts-e2e.yml" in workflow

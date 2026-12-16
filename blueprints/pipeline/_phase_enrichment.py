@@ -28,8 +28,7 @@ def _phase_enrichment(
     context: df.DurableOrchestrationContext,
     inp: dict[str, Any],
     ctx: dict[str, str],
-    all_coords: list[list[float]],
-    per_aoi_geometries: list[dict[str, Any]],
+    aoi_refs: list[dict[str, Any]],
     output_container: str,
 ) -> _PhaseGen:
     """Fetch weather, NDVI, mosaics, and build enrichment manifest.
@@ -40,7 +39,7 @@ def _phase_enrichment(
     2. ``enrich_single_aoi`` × N — per-AOI fan-out (parallel)
     3. ``enrich_finalize`` — merge + manifest (sequential)
     """
-    if not all_coords:
+    if not aoi_refs:
         return {}
 
     enrichment_retry = df.RetryOptions(
@@ -49,8 +48,7 @@ def _phase_enrichment(
     )
 
     enrichment_common = {
-        "coords": all_coords,
-        "geometry": per_aoi_geometries[0].get("geometry") if len(per_aoi_geometries) == 1 else None,
+        "aoi_refs": aoi_refs,
         "eudr_mode": inp.get("eudr_mode", False),
         "date_start": inp.get("date_start"),
         "date_end": inp.get("date_end"),
@@ -74,20 +72,20 @@ def _phase_enrichment(
 
     # ── Step 2: per-AOI enrichment (parallel fan-out, one per AOI) ──
     per_aoi_results: list[dict[str, Any]] = []
-    if per_aoi_geometries and len(per_aoi_geometries) > 1:
-        context.set_custom_status({"phase": "enrichment", "step": "per_aoi", "aois": len(per_aoi_geometries)})
+    if len(aoi_refs) > 1:
+        context.set_custom_status({"phase": "enrichment", "step": "per_aoi", "aois": len(aoi_refs)})
         aoi_tasks = [
             context.call_activity_with_retry(
                 "enrich_single_aoi",
                 enrichment_retry,
                 {
-                    "aoi_entry": entry,
+                    "aoi_ref": entry["ref"],
                     "aoi_index": idx,
                     "instance_id": context.instance_id,
-                    **{k: v for k, v in enrichment_common.items() if k != "coords"},
+                    **{k: v for k, v in enrichment_common.items() if k != "aoi_refs"},
                 },
             )
-            for idx, entry in enumerate(per_aoi_geometries)
+            for idx, entry in enumerate(aoi_refs)
         ]
         per_aoi_results = cast(
             "list[dict[str, Any]]",
@@ -106,7 +104,7 @@ def _phase_enrichment(
                     "data_sources": data_sources,
                     "imagery": imagery,
                     "per_aoi_results": per_aoi_results,
-                    "per_aoi_geometries": per_aoi_geometries,
+                    "aoi_refs": aoi_refs,
                     "eudr_mode": inp.get("eudr_mode", False),
                     "date_start": inp.get("date_start"),
                     "project_name": ctx["project_name"],
@@ -161,7 +159,7 @@ def _safe_write_pipeline_stats(
         "user_id": inp.get("user_id", ""),
         "tier": inp.get("tier", ""),
         "aoi_count": ing["ingestion"].get("aoi_count", 0),
-        "aoi_area_by_name": ing.get("aoi_area_by_name", {}),
+        "aoi_area_by_key": ing.get("aoi_area_by_key", {}),
         "aoi_centroids": ing.get("aoi_centroids", []),
         "image_count": acq_s.get("ready_count", 0),
         "batch_used": bool(ful_s.get("batch_submitted", 0)),
