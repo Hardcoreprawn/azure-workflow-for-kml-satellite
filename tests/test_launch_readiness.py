@@ -1040,6 +1040,15 @@ class TestDeployWorkflowSettings:
         assert "outcome: failure" in body, "deploy-marker-infra-failure job must record outcome: failure"
 
 
+def test_ci_runs_javascript_tests() -> None:
+    workflow = yaml.safe_load(CI_YML.read_text())
+    steps = workflow["jobs"]["test"]["steps"]
+    python_tests = next(index for index, step in enumerate(steps) if step.get("run") == "make test")
+    javascript_tests = next(index for index, step in enumerate(steps) if step.get("run") == "make test-js")
+
+    assert python_tests < javascript_tests
+
+
 @pytest.mark.parametrize(
     ("available", "failure"),
     [(True, ""), (False, ""), (False, "update"), (False, "install")],
