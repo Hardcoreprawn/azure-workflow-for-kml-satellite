@@ -7,12 +7,17 @@ the constructor — no module-level patching required.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import azure.functions as func
 import pytest
+import yaml
+from jsonschema import validate as validate_json_schema
 
 from treesight.submission.upload_token_handler import UploadTokenHandler
+
+OPENAPI = Path(__file__).resolve().parent.parent / "docs" / "openapi.yaml"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -141,6 +146,18 @@ def test_mint_payload_includes_sas_url():
 
     assert err is None
     assert payload["sasUrl"] == "https://storage.example.com/blob?sas=abc"
+
+
+def test_mint_payload_matches_openapi_response_schema():
+    spec = yaml.safe_load(OPENAPI.read_text())
+    response_schema = spec["paths"]["/upload/token"]["post"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]
+    schema = spec["components"]["schemas"][response_schema["$ref"].rsplit("/", 1)[-1]]
+    payload, err = _make_handler().mint()
+
+    assert err is None
+    validate_json_schema(payload, schema)
 
 
 # ---------------------------------------------------------------------------
