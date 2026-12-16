@@ -1,10 +1,11 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "cases": [
     {
       "caseId": "scale-200-kml",
       "inputPath": "../monster_200.kml",
       "container": "kml-input",
+      "profile": "many-ordinary-parcel",
       "expectedStatus": "Succeeded"
     }
   ]
