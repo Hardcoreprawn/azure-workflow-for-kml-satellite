@@ -31,13 +31,19 @@ def _resource(source: str, resource_type: str, name: str) -> str:
 
 
 def _defender_foundations(source: str) -> None:
+    resources = re.findall(r'^resource "(azapi_(?:update_)?resource)" "([^"]+)"', source, re.MULTILINE)
+    assert sorted(resources) == [
+        ("azapi_update_resource", "discovery"),
+        ("azapi_update_resource", "foundational_cspm"),
+    ]
     for name, plan in (("discovery", "Discovery"), ("foundational_cspm", "FoundationalCspm")):
         pricing = _resource(source, "azapi_update_resource", name)
-        assert re.search(r'type\s*=\s*"Microsoft.Security/pricings@2024-01-01"', pricing)
-        assert re.search(
-            rf'resource_id\s*=\s*"/subscriptions/\$\{{var.subscription_id\}}/providers/Microsoft.Security/pricings/{plan}"',
-            pricing,
-        )
+        assert re.findall(r'^\s*type\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE) == [
+            "Microsoft.Security/pricings@2024-01-01"
+        ]
+        assert re.findall(r'^\s*resource_id\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE) == [
+            f"/subscriptions/${{var.subscription_id}}/providers/Microsoft.Security/pricings/{plan}"
+        ]
         body = _block(pricing, "body =", indent=2)
         properties = _block(body, "properties =", indent=4)
         assert re.fullmatch(r'\s*pricingTier\s*=\s*"Standard"\s*', properties)
@@ -60,6 +66,58 @@ def test_defender_foundations_reject_cost_or_coverage_changes(before: str, after
     assert before in source
     with pytest.raises(AssertionError):
         _defender_foundations(source.replace(before, after))
+
+
+@pytest.mark.parametrize("resource_type", ["azapi_resource", "azapi_update_resource"])
+def test_defender_foundations_reject_an_additional_paid_azapi_plan(resource_type: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    extra_plan = f'''
+resource "{resource_type}" "paid_posture" {{
+  type        = "Microsoft.Security/pricings@2024-01-01"
+  resource_id = "/subscriptions/${{var.subscription_id}}/providers/Microsoft.Security/pricings/CloudPosture"
+  body = {{
+    properties = {{
+      pricingTier = "Standard"
+    }}
+  }}
+}}
+'''
+    with pytest.raises(AssertionError):
+        _defender_foundations(source + extra_plan)
+
+
+@pytest.mark.parametrize(
+    ("assignment", "replacement"),
+    [
+        (
+            '  type        = "Microsoft.Security/pricings@2024-01-01"',
+            '  type        = "Microsoft.Security/pricings@2023-01-01"',
+        ),
+        (
+            '  resource_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Security/pricings/Discovery"',
+            '  resource_id = "/subscriptions/${var.subscription_id}'
+            '/providers/Microsoft.Security/pricings/CloudPosture"',
+        ),
+    ],
+)
+def test_defender_foundations_reject_comment_only_correct_assignments(assignment: str, replacement: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    assert assignment in source
+    with pytest.raises(AssertionError):
+        _defender_foundations(source.replace(assignment, f"  # {assignment.strip()}\n{replacement}", 1))
+
+
+def test_ci_validates_the_locked_retained_root_separately_from_the_activation_guard() -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = workflow["jobs"]["lint"]["steps"]
+    root = next(step for step in steps if step.get("name") == "Validate retained root with locked providers")
+    assert root["run"].splitlines() == [
+        "tofu -chdir=infra/tofu init -backend=false -input=false -lockfile=readonly",
+        "tofu -chdir=infra/tofu validate -no-color",
+    ]
+    assert "if" not in root
+    guard = next(step for step in steps if step.get("name") == "Validate retained infrastructure activation guard")
+    assert guard["run"] == "make test-retained-infra"
 
 
 def test_defender_workload_pricing_preserves_paid_coverage_and_free_unused_plans() -> None:

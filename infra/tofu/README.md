@@ -58,6 +58,11 @@ tofu -chdir=infra/tofu validate -no-color
 make test-fast TESTS="tests/test_retained_infrastructure_security.py"
 ```
 
+The CI Lint job runs the same locked-provider root init/validate commands
+separately from `make test-retained-infra`, which exercises the closed activation
+guard. Policy regressions reject added paid AzAPI plans and commented-out
+correct assignments as well as foundation name/tier substitutions.
+
 Native validation proves provider/configuration acceptance, not live API
 convergence, billing or coverage. The #1719 activation guard and deployment
 freeze remain closed; do not bypass them for a plan or validation. No cloud
