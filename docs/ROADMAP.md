@@ -27,18 +27,35 @@ Use the board for day-to-day prioritisation. Issues are labelled:
 
 ## Working agreements
 
-**WIP limit — Copilot agent PRs: max 3 open.** No more than 3 open Copilot
-agent PRs (drafts + ready) at any time. Finish work before starting more:
-promote to ready and merge, or close, before the autopilot assigns new issues.
+**WIP limits — five work PRs plus one shared BA docs-only PR.** Count all
+open agent-origin PRs (drafts + ready): up to five implementation/work PRs
+plus at most one BA docs-only PR. The `agent-origin` label records owner-led
+agent provenance; existing Copilot-author and `[WIP]` detection remains.
+Dependabot and genuinely human-only PRs are excluded. The reserved BA PR lane
+is opt-in via `ba-docs-only` and requires every changed file to be Markdown
+under `docs/` or an explicitly supported diagram under `docs/diagrams/`.
+Mixed diffs count as work; missing or inconsistent file metadata and API
+errors fail closed. The backlog autopilot enforces the PR limits, with
+`AUTOPILOT_MAX_OPEN_WORK_PRS` defaulting to `5` and a hard work cap of `5` in
+[scripts/backlog_autopilot.py](../scripts/backlog_autopilot.py) and
+[.github/workflows/backlog-autopilot.yml](../.github/workflows/backlog-autopilot.yml).
+The former combined-cap variable is no longer read.
 
-- Enforced by the backlog autopilot queue cap
-  (`AUTOPILOT_MAX_OPEN_AUTOPILOT_PRS=3`, fallback default `3` in
-  [scripts/backlog_autopilot.py](../scripts/backlog_autopilot.py) and
-  [.github/workflows/backlog-autopilot.yml](../.github/workflows/backlog-autopilot.yml)).
-- Scope is agent PRs only — Dependabot and human PRs are not counted.
-- When the cap is hit, drain first: a coding-agent draft whose Watchdog says
-  `READY_TO_PROMOTE` is actionable — `gh pr ready <n>` then review/merge; close
-  dead or superseded drafts. Do not raise the cap to unblock; clear the queue.
+- Keep at most one shared BA investigation/planning work item active at a time.
+  This includes architecture, product planning, investigation and triage; it
+  is an orchestration policy, not something the PR counter can count or enforce.
+- A documentation-only PR uses the one shared BA PR lane, regardless of which
+  BA activity it supports; categories do not create extra slots.
+- The extra capacity is a ceiling, not a dispatch target: do not proactively
+  fill slots or change assignment priority. When a lane is full, drain it
+  first. A coding-agent draft whose Watchdog says `READY_TO_PROMOTE` is
+  actionable — `gh pr ready <n>` then review/merge; close dead or superseded
+  drafts.
+- Before an implementation issue moves to Ready or implementation begins,
+  request an independent review of its issue brief. Review is an independent
+  recommendation, not a substitute for required owner approval; docs/typo-only
+  work may use lightweight checks. The mechanical readiness gate is tracked
+  separately in #1731; this guidance itself is not automated.
 
 **Definition of Done (agent PRs).** A PR is *finished* only when it links a
 closing issue (`Closes #NNN`), adds tests for any new behaviour, is green on

@@ -17,6 +17,11 @@ from typing import Any
 from urllib import error, parse, request
 
 COPILOT_ACTOR_ID = "BOT_kgDOC9w8XQ"
+AGENT_ORIGIN_LABEL = "agent-origin"
+BA_DOCS_ONLY_LABEL = "ba-docs-only"
+MAX_OPEN_WORK_PRS = 5
+MAX_OPEN_BA_DOCS_PRS = 1
+DOCS_DIAGRAM_EXTENSIONS = frozenset({".drawio", ".mmd", ".puml", ".png", ".svg"})
 
 
 def _copilot_actor_id() -> str:
@@ -50,8 +55,27 @@ class Config:
     month_spend_used_usd: float
     reserve_ratio: float
     max_new_assignments: int
-    max_open_autopilot_prs: int
+    max_open_work_prs: int
     allow_idle_fallback: bool
+
+
+@dataclass(frozen=True)
+class AgentPrCapacity:
+    work: int
+    ba_docs: int
+
+
+def capacity_bounded_assignment_count(
+    capacity: AgentPrCapacity,
+    *,
+    requested_assignments: int,
+    max_work_prs: int,
+) -> int:
+    if capacity.ba_docs > MAX_OPEN_BA_DOCS_PRS:
+        return 0
+    work_limit = min(max_work_prs, MAX_OPEN_WORK_PRS)
+    remaining_slots = max(0, work_limit - capacity.work)
+    return min(max(0, requested_assignments), remaining_slots)
 
 
 def _days_in_month(today: date) -> int:
@@ -450,7 +474,11 @@ def _fetch_paginated(token: str, path: str) -> list[dict[str, Any]]:
         separator = "&" if "?" in path else "?"
         page_path = f"{path}{separator}per_page=100&page={page}"
         batch = _github_api(token=token, method="GET", path=page_path)
-        if not isinstance(batch, list) or not batch:
+        if not isinstance(batch, list):
+            raise RuntimeError(f"GitHub API returned a non-list response for {page_path}")
+        if any(not isinstance(item, dict) for item in batch):
+            raise RuntimeError(f"GitHub API returned malformed list items for {page_path}")
+        if not batch:
             break
         results.extend(batch)
         if len(batch) < 100:
@@ -513,16 +541,103 @@ def load_open_issues(*, token: str, owner: str, repo: str) -> list[IssueCandidat
     return out
 
 
-def count_open_copilot_prs(*, token: str, owner: str, repo: str) -> int:
+def _pr_label_names(pr: dict[str, Any], *, number: int) -> set[str]:
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
+        raise RuntimeError(f"Open PR #{number} is missing labels metadata")
+    names: set[str] = set()
+    for label in labels:
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise RuntimeError(f"Open PR #{number} has malformed labels metadata")
+        names.add(label["name"])
+    return names
+
+
+def _is_agent_origin_pr(pr: dict[str, Any], *, number: int) -> tuple[bool, set[str]]:
+    user = pr.get("user")
+    title = pr.get("title")
+    if not isinstance(user, dict) or not isinstance(user.get("login"), str):
+        raise RuntimeError(f"Open PR #{number} is missing author metadata")
+    if not isinstance(title, str):
+        raise RuntimeError(f"Open PR #{number} is missing title metadata")
+    login = user["login"]
+    labels = _pr_label_names(pr, number=number)
+    if login in {"dependabot", "dependabot[bot]"}:
+        return False, labels
+    return login == "Copilot" or title.startswith("[WIP]") or AGENT_ORIGIN_LABEL in labels, labels
+
+
+def _is_ba_doc_path(path: str) -> bool:
+    if path.startswith("/") or "\\" in path or any(part in {"", ".."} for part in path.split("/")):
+        return False
+    if path.startswith("docs/") and path.endswith(".md"):
+        return True
+    if path.startswith("docs/diagrams/"):
+        suffix = os.path.splitext(path)[1].lower()
+        return suffix in DOCS_DIAGRAM_EXTENSIONS
+    return False
+
+
+def _changed_files_are_ba_docs(*, token: str, owner: str, repo: str, number: int) -> bool:
+    pr_details = _github_api(token=token, method="GET", path=f"/repos/{owner}/{repo}/pulls/{number}")
+    if not isinstance(pr_details, dict):
+        raise RuntimeError(f"Open PR #{number} is missing pull request details")
+    changed_files = pr_details.get("changed_files")
+    if not isinstance(changed_files, int) or isinstance(changed_files, bool) or changed_files < 0:
+        raise RuntimeError(f"Open PR #{number} is missing changed-file count metadata")
+    files = _fetch_paginated(token, f"/repos/{owner}/{repo}/pulls/{number}/files")
+    if not isinstance(files, list):
+        raise RuntimeError(f"Open PR #{number} is missing changed-file metadata")
+    if len(files) != changed_files:
+        raise RuntimeError(
+            f"Open PR #{number} changed-file metadata mismatch: expected {changed_files}, received {len(files)}"
+        )
+    if not files:
+        return False
+    filenames: list[str] = []
+    for file in files:
+        filename = file.get("filename")
+        if not isinstance(filename, str) or not filename:
+            raise RuntimeError(f"Open PR #{number} has missing filename metadata")
+        status = file.get("status")
+        if not isinstance(status, str) or not status:
+            raise RuntimeError(f"Open PR #{number} has missing file status metadata")
+        previous_filename = file.get("previous_filename")
+        if status == "renamed" and (not isinstance(previous_filename, str) or not previous_filename):
+            raise RuntimeError(f"Open PR #{number} has missing previous filename metadata")
+        if previous_filename is not None:
+            if not isinstance(previous_filename, str) or not previous_filename:
+                raise RuntimeError(f"Open PR #{number} has malformed previous filename metadata")
+            filenames.append(previous_filename)
+        filenames.append(filename)
+    return all(_is_ba_doc_path(filename) for filename in filenames)
+
+
+def load_open_agent_pr_capacity(*, token: str, owner: str, repo: str) -> AgentPrCapacity:
     pulls = _fetch_paginated(token, f"/repos/{owner}/{repo}/pulls?state=open")
-    count = 0
+    if not isinstance(pulls, list):
+        raise RuntimeError("GitHub API expected a list of open PRs")
+    work_count = 0
+    ba_docs_count = 0
     for pr in pulls:
-        user = pr.get("user")
-        login = user.get("login", "") if isinstance(user, dict) else ""
-        title = str(pr.get("title", ""))
-        if login == "Copilot" or title.startswith("[WIP]"):
-            count += 1
-    return count
+        if not isinstance(pr, dict):
+            raise RuntimeError("GitHub API returned malformed open PR metadata")
+        number = pr.get("number")
+        if not isinstance(number, int) or number <= 0:
+            raise RuntimeError("Open PR is missing valid number metadata")
+        is_agent_origin, labels = _is_agent_origin_pr(pr, number=number)
+        if not is_agent_origin:
+            continue
+        if BA_DOCS_ONLY_LABEL in labels and _changed_files_are_ba_docs(
+            token=token,
+            owner=owner,
+            repo=repo,
+            number=number,
+        ):
+            ba_docs_count += 1
+        else:
+            work_count += 1
+    return AgentPrCapacity(work=work_count, ba_docs=ba_docs_count)
 
 
 def load_open_pr_linked_issues(*, token: str, owner: str, repo: str) -> set[int]:
@@ -619,10 +734,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--month-spend-used-usd", type=float, required=True)
     parser.add_argument("--reserve-ratio", type=float, default=0.25)
     parser.add_argument("--max-new-assignments", type=int, default=2)
-    # WIP limit: cap concurrent open Copilot agent PRs (drafts + ready) so
-    # agent work gets finished before more is started. See docs/ROADMAP.md
-    # "Working agreements".
-    parser.add_argument("--max-open-autopilot-prs", type=int, default=3)
+    # Work-lane cap includes drafts and ready PRs. One BA docs-only PR is
+    # separately allowed when explicitly labelled and file-verified.
+    parser.add_argument("--max-open-work-prs", type=int, default=MAX_OPEN_WORK_PRS)
     # Idle fallback: when no Must/Should work is dispatchable, relax to the
     # next most valuable tier (Could) so the fleet does not sit idle with
     # budget available. Pass --no-idle-fallback to keep the strict behaviour.
@@ -647,7 +761,7 @@ def main() -> int:
         month_spend_used_usd=float(args.month_spend_used_usd),
         reserve_ratio=float(args.reserve_ratio),
         max_new_assignments=int(args.max_new_assignments),
-        max_open_autopilot_prs=int(args.max_open_autopilot_prs),
+        max_open_work_prs=int(args.max_open_work_prs),
         allow_idle_fallback=not bool(args.no_idle_fallback),
     )
 
@@ -661,11 +775,18 @@ def main() -> int:
         print(f"budget_throttle: spent={budget.spent:.2f} allowed_today={budget.allowed_today:.2f}; no new assignments")
         return 0
 
-    open_autopilot_prs = count_open_copilot_prs(token=cfg.token, owner=cfg.owner, repo=cfg.repo)
-    if open_autopilot_prs >= cfg.max_open_autopilot_prs:
+    open_pr_capacity = load_open_agent_pr_capacity(token=cfg.token, owner=cfg.owner, repo=cfg.repo)
+    assignment_capacity = capacity_bounded_assignment_count(
+        open_pr_capacity,
+        requested_assignments=cfg.max_new_assignments,
+        max_work_prs=cfg.max_open_work_prs,
+    )
+    if assignment_capacity == 0:
         print(
-            f"queue_throttle: open_autopilot_prs={open_autopilot_prs} "
-            f">= max_open_autopilot_prs={cfg.max_open_autopilot_prs}; no new assignments"
+            f"queue_throttle: work_prs={open_pr_capacity.work} "
+            f"max_work_prs={min(cfg.max_open_work_prs, MAX_OPEN_WORK_PRS)} "
+            f"ba_docs_prs={open_pr_capacity.ba_docs} "
+            f"max_ba_docs_prs={MAX_OPEN_BA_DOCS_PRS}; no new assignments"
         )
         return 0
 
@@ -692,7 +813,7 @@ def main() -> int:
     in_progress = load_open_pr_linked_issues(token=cfg.token, owner=cfg.owner, repo=cfg.repo)
     targets = select_issues(
         issues,
-        max_new_assignments=cfg.max_new_assignments,
+        max_new_assignments=assignment_capacity,
         issues_with_open_prs=in_progress,
         allow_idle_fallback=cfg.allow_idle_fallback,
     )
