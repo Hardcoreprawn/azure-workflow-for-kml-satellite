@@ -10,9 +10,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 INFRA = ROOT / "infra" / "tofu"
 MAIN_TF = INFRA / "main.tf"
+GUARD_MODULE = INFRA / "modules" / "cloud_activation_guard"
 TRIVYIGNORE = ROOT / ".trivyignore"
 DEPLOY_WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
 RUNBOOK = ROOT / "docs" / "OPERATIONS_RUNBOOK.md"
+MAKEFILE = ROOT / "Makefile"
+NATIVE_GUARD_TEST = GUARD_MODULE / "tests" / "cloud_activation_guard.tftest.hcl"
 
 
 def _block(source: str, header: str, indent: int = 0) -> str:
@@ -65,6 +68,44 @@ def _used_service_logging(source: str) -> None:
     vault_diagnostics = _resource(source, "azurerm_monitor_diagnostic_setting", "key_vault")
     assert re.search(r'enabled_log\s*\{\s*category\s*=\s*"AuditEvent"\s*\}', vault_diagnostics)
     assert "azurerm_log_analytics_workspace.main.id" in vault_diagnostics
+
+
+def test_root_cloud_activation_guard_is_unconditionally_closed() -> None:
+    root_source = MAIN_TF.read_text()
+    module = _block(root_source, 'module "cloud_activation_guard"')
+    assert re.fullmatch(r'\s*source\s*=\s*"\./modules/cloud_activation_guard"\s*', module)
+
+    source = (GUARD_MODULE / "main.tf").read_text()
+    assert not re.search(r"^\s*variable\s+", source, re.MULTILINE)
+    guard = _resource(source, "terraform_data", "cloud_activation_guard")
+    lifecycle = _block(guard, "lifecycle", indent=2)
+    precondition = _block(lifecycle, "precondition", indent=4)
+    assert re.search(
+        r"^\s*condition\s*=\s*local\.cloud_activation_approved\s*$",
+        precondition,
+        re.MULTILINE,
+    )
+    locals_source = source
+    assert re.search(
+        r"^\s*cloud_activation_approved\s*=\s*false\s*$",
+        locals_source,
+        re.MULTILINE,
+    )
+    assert "approved viable caller connectivity and recorded live proof" in precondition
+    native_test = NATIVE_GUARD_TEST.read_text()
+    assert re.search(r"^\s*command\s*=\s*plan\s*$", native_test, re.MULTILINE)
+    assert "terraform_data.cloud_activation_guard" in native_test
+    makefile = MAKEFILE.read_text()
+    assert "test-retained-infra:" in makefile
+    assert re.search(
+        r"\$\(TOFU\) -chdir=infra/tofu/modules/cloud_activation_guard "
+        r"apply -auto-approve -input=false -no-color",
+        makefile,
+    )
+    assert 'grep -Fq "Cloud activation is blocked pending"' in makefile
+    runbook = RUNBOOK.read_text()
+    assert "precondition in the root-called activation module blocks an" in runbook
+    assert "do not bypass the guard by invoking `tofu apply` directly" in runbook
 
 
 def _cloud_activation_guard(workflow: dict[str, object]) -> dict[str, object]:

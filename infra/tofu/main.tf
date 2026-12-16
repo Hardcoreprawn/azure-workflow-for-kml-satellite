@@ -1,3 +1,7 @@
+module "cloud_activation_guard" {
+  source = "./modules/cloud_activation_guard"
+}
+
 resource "azurerm_resource_group" "main" {
   name     = local.names.resource_group
   location = var.location
