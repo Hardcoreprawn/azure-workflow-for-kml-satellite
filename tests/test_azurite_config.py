@@ -23,6 +23,8 @@ def _restore_azurite_defaults(monkeypatch: pytest.MonkeyPatch):
     """
     yield
     monkeypatch.delenv("AZURITE_BLOB_HOST", raising=False)
+    for name in ("AZURITE_BLOB_PORT", "AZURITE_QUEUE_PORT", "AZURITE_TABLE_PORT"):
+        monkeypatch.delenv(name, raising=False)
     import _azurite
 
     importlib.reload(_azurite)
@@ -50,6 +52,23 @@ def test_blob_host_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "BlobEndpoint=http://azurite:10000/devstoreaccount1" in mod.AZURITE_CONN_STR
     assert "QueueEndpoint=http://azurite:10001/devstoreaccount1" in mod.AZURITE_CONN_STR
     assert "TableEndpoint=http://azurite:10002/devstoreaccount1" in mod.AZURITE_CONN_STR
+
+
+def test_azurite_ports_can_use_task_isolated_host_mappings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AZURITE_BLOB_HOST", "127.0.0.1")
+    monkeypatch.setenv("AZURITE_BLOB_PORT", "41201")
+    monkeypatch.setenv("AZURITE_QUEUE_PORT", "41202")
+    monkeypatch.setenv("AZURITE_TABLE_PORT", "41203")
+    import _azurite
+
+    mod = importlib.reload(_azurite)
+
+    assert mod.AZURITE_BLOB_PORT == 41201
+    assert mod.AZURITE_QUEUE_PORT == 41202
+    assert mod.AZURITE_TABLE_PORT == 41203
+    assert mod.AZURITE_BLOB_BASE == "http://127.0.0.1:41201/devstoreaccount1"
+    assert "QueueEndpoint=http://127.0.0.1:41202/devstoreaccount1" in mod.AZURITE_CONN_STR
+    assert "TableEndpoint=http://127.0.0.1:41203/devstoreaccount1" in mod.AZURITE_CONN_STR
 
 
 def _unused_local_port() -> int:

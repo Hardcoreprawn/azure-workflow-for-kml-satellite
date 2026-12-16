@@ -116,6 +116,8 @@ def build_func_host_env(base_env: dict[str, str], *, test_mode: bool = True, rol
     for key, value in _DUMMY_CIAM_DEFAULTS.items():
         env.setdefault(key, value)
     env["AzureWebJobsStorage"] = AZURITE_CONN_STR
+    # Keep host.json as the provider source of truth; inherited legacy settings must not restore Azure Storage Durable.
+    env.pop("AzureFunctionsJobHost__extensions__durableTask__storageProvider__type", None)
     env.setdefault("FUNCTIONS_WORKER_RUNTIME", "python")
     env.setdefault("AzureWebJobsFeatureFlags", "EnableWorkerIndexing")
     # The Functions HOST (not the Python worker) manages its host-key

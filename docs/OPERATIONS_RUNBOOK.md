@@ -522,8 +522,53 @@ not effective RBAC, network reachability or cloud readiness.
 
 The owner selected native Functions with DTS, sleeping heavy workers, and DTS
 Consumption for DEV only. No production SKU, cloud budget or trial is authorized.
-The existing application still uses AzureStorage; do not combine this bootstrap
-with an ad hoc backend/hosting migration.
+The Python Functions host now selects the Azure Managed Durable Task Scheduler
+provider in `host.json`; `AzureWebJobsStorage` remains necessary for the Functions
+host, application Blob Storage and payload claim-checks. The app-owned
+`TableRateLimiter` remains a separate storage consumer. Do not remove those
+requirements or treat the bootstrap as authorization for cloud deployment or
+workflow cutover.
+
+The local, offline acceptance path uses the digest-pinned DTS emulator and
+Azurite in `docker-compose.dts-e2e.yml`; attach the Functions host to that
+task-scoped network for validation. Initialize storage with
+`AZURITE_BLOB_HOST=azurite AZURITE_BLOB_PORT=10000 AZURITE_QUEUE_PORT=10001 AZURITE_TABLE_PORT=10002 uv run python scripts/init_storage.py`,
+then run `scripts/e2e_local.py` with those Azurite settings and
+`DURABLE_TASK_SCHEDULER_CONNECTION_STRING=Endpoint=http://durable-task-scheduler:8080;TaskHub=DurableFunctionsHub;Authentication=None`.
+Run `scripts/dts_emulator_probe.py` with the same settings to verify external
+event delivery, a Durable timer and Functions host restart while the emulator
+stays alive. The verified local stack used Functions Core Tools 4.17.0, runtime
+4.1055.300.26527, Durable extension 3.12.3, extension bundle 4.35.0, and the
+image digests pinned in the Compose file. The 50-AOI pipeline run completed 350
+downloads in about 37 seconds; all 50 per-AOI enrichment claim blobs were
+written (largest 53,338 bytes), and the 4,003,392-byte manifest remained in
+Blob Storage. The separate probe completed after receiving an external event
+and firing its timer following a Functions host restart.
+
+Durable Task Scheduler documents a 1 MiB limit for orchestrator/activity inputs
+and outputs and a 3.9 MiB work-item completion limit. The emulator reproduced
+the 1 MiB response rejection and an unsupported chunked-completion error before
+the pipeline's large per-AOI enrichment results were moved to the existing Blob
+claim-check pattern. Do not enable native Durable Functions payload offloading:
+Microsoft currently documents that feature for .NET isolated Durable Functions,
+not Python Durable Functions. Keep Durable history payloads small and retain
+business evidence in application Blob Storage, not in orchestration history.
+
+The emulator keeps its state in memory. The host-restart probe therefore shows
+only that a restarted Functions host can resume an orchestration while the same
+emulator process remains alive. It does not prove scheduler restart persistence,
+cloud retention/autopurge, availability, scale-from-zero, or production
+connectivity, identity, quota or billing behavior. These remain separate
+operational gates for an explicitly authorized cloud trial. Durable Functions
+does not support migration between storage providers; this pre-launch local
+change has no live Azure Storage history to migrate and configures no fallback.
+If live history exists at rollout, treat it as a new task-hub/application
+decision rather than implying migration.
+
+References: [Durable Task Scheduler](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler),
+[local emulator](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/develop-with-durable-task-scheduler#durable-task-scheduler-emulator),
+[payload limits and large-payload support](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler-large-payloads),
+and [provider migration limitations](https://learn.microsoft.com/en-us/azure/durable-task/common/durable-task-storage-providers).
 
 Before cloud bootstrap, approve encrypted custody of its own local state,
 subscription/region, recovery and network policy, operator scopes and the

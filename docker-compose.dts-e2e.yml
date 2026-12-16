@@ -1,0 +1,41 @@
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite@sha256:64ab36680716ab7647b5b3a13d01b285f64d5d8acbee15f401ac7094ad485528
+    command:
+      - azurite
+      - --blobHost
+      - 0.0.0.0
+      - --queueHost
+      - 0.0.0.0
+      - --tableHost
+      - 0.0.0.0
+      - --loose
+      - --skipApiVersionCheck
+    ports:
+      - target: 10000
+        published: "0"
+        host_ip: 127.0.0.1
+      - target: 10001
+        published: "0"
+        host_ip: 127.0.0.1
+      - target: 10002
+        published: "0"
+        host_ip: 127.0.0.1
+    volumes:
+      - azurite-data:/data
+    labels:
+      canopex.task: issue-1713
+
+  durable-task-scheduler:
+    image: mcr.microsoft.com/dts/dts-emulator@sha256:93fe4f40eb49b965e334f26dbafdead4edc1ae15f53f7f8d26a7bc7d1b39e621
+    environment:
+      DTS_TASK_HUB_NAMES: DurableFunctionsHub
+    ports:
+      - target: 8080
+        published: "0"
+        host_ip: 127.0.0.1
+    labels:
+      canopex.task: issue-1713
+
+volumes:
+  azurite-data:

@@ -90,6 +90,14 @@ class TestExtractEnrichmentSet:
     def test_no_manifest_returns_empty(self):
         assert _extract_enrichment_set({"ndvi_stats": [{"scene_id": "s1"}]}) == []
 
+    def test_precomputed_enrichment_set_is_preserved(self):
+        assert _extract_enrichment_set(
+            {
+                "manifest_path": "s3://bucket/m.json",
+                "enrichment_set": ["ndvi", "weather"],
+            }
+        ) == ["ndvi", "weather"]
+
 
 class TestBuildStatsDocument:
     def _default_kwargs(self):

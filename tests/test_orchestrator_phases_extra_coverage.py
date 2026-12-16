@@ -194,8 +194,12 @@ class TestPhaseEnrichment:
 
     def test_full_drain_with_per_aoi_fanout(self):
         context = MagicMock()
+        context.instance_id = "run-1"
         data_sources_and_imagery = [{"weather": {}}, {"imagery": []}]
-        per_aoi_results = [{"aoi": "A"}, {"aoi": "B"}]
+        per_aoi_results = [
+            {"aoi_index": 0, "ref": "claims/run-1/enrichment_aoi_0.json"},
+            {"aoi_index": 1, "ref": "claims/run-1/enrichment_aoi_1.json"},
+        ]
         enrichment_manifest = {"manifest": True}
         context.task_all.side_effect = [data_sources_and_imagery, per_aoi_results]
 
@@ -210,6 +214,12 @@ class TestPhaseEnrichment:
         result = _drain(gen, [data_sources_and_imagery, per_aoi_results, enrichment_manifest])
 
         assert result == enrichment_manifest
+        enrichment_calls = [
+            call for call in context.call_activity_with_retry.call_args_list if call.args[0] == "enrich_single_aoi"
+        ]
+        assert len(enrichment_calls) == 2
+        assert all(call.args[2]["instance_id"] == "run-1" for call in enrichment_calls)
+        assert context.call_activity_with_retry.call_args.args[2]["per_aoi_results"] == per_aoi_results
 
 
 class TestSafeFinalizeRun:

@@ -83,6 +83,7 @@ def _phase_enrichment(
                 {
                     "aoi_entry": entry,
                     "aoi_index": idx,
+                    "instance_id": context.instance_id,
                     **{k: v for k, v in enrichment_common.items() if k != "coords"},
                 },
             )

@@ -417,9 +417,15 @@ def enrich_single_aoi(payload: _Payload) -> dict[str, Any]:
     """Enrichment sub-step 3a: per-AOI enrichment (fan-out one per AOI)."""
     from treesight.pipeline.enrichment import enrich_single_aoi_step as _enrich_aoi
     from treesight.storage.client import BlobStorageClient
+    from treesight.storage.offload import PayloadOffloader
+
+    instance_id = payload.get("instance_id")
+    aoi_index = payload.get("aoi_index")
+    if not isinstance(instance_id, str) or not instance_id or type(aoi_index) is not int or aoi_index < 0:
+        raise ValueError("per-AOI enrichment requires an instance ID and non-negative AOI index")
 
     storage = BlobStorageClient()
-    return _enrich_aoi(
+    result = _enrich_aoi(
         payload["aoi_entry"],
         date_start=payload.get("date_start"),
         date_end=payload.get("date_end"),
@@ -430,21 +436,57 @@ def enrich_single_aoi(payload: _Payload) -> dict[str, Any]:
         timestamp=payload["timestamp"],
         output_container=payload.get("output_container", DEFAULT_OUTPUT_CONTAINER),
         storage=storage,
-        aoi_index=payload.get("aoi_index"),
+        aoi_index=aoi_index,
     )
+    ref = PayloadOffloader(storage).store_claim(instance_id, f"enrichment_aoi_{aoi_index}", result)
+    return {"aoi_index": aoi_index, "ref": ref}
+
+
+def _load_enrichment_claims(payload: _Payload, storage: Any) -> list[dict[str, Any]]:
+    """Resolve per-AOI result claims before building the full manifest in an activity."""
+    claim_refs = payload.get("per_aoi_results", [])
+    geometries = payload.get("per_aoi_geometries") or []
+    if not isinstance(claim_refs, list) or not isinstance(geometries, list):
+        raise ValueError("per-AOI enrichment claims and geometries must be lists")
+    if len(geometries) <= 1:
+        if claim_refs:
+            raise ValueError("per-AOI enrichment claims require multiple AOI geometries")
+        return []
+    if len(claim_refs) != len(geometries):
+        raise ValueError("per-AOI enrichment claim count does not match geometry count")
+
+    from treesight.storage.offload import PayloadOffloader
+
+    offloader = PayloadOffloader(storage)
+    results = []
+    for index, claim in enumerate(claim_refs):
+        if (
+            not isinstance(claim, dict)
+            or claim.get("aoi_index") != index
+            or not isinstance(claim.get("ref"), str)
+            or not claim["ref"]
+        ):
+            raise ValueError("per-AOI enrichment claim identity is invalid")
+        result = offloader.load_claim(claim["ref"])
+        if not isinstance(result, dict):
+            raise ValueError("per-AOI enrichment claim did not contain an object")
+        results.append(result)
+    return results
 
 
 @bp.activity_trigger(input_name="payload")
 def enrich_finalize(payload: _Payload) -> dict[str, Any]:
     """Enrichment sub-step 4: merge parallel results + store manifest."""
     from treesight.pipeline.enrichment import enrich_finalize as _finalize
+    from treesight.pipeline.telemetry import compact_enrichment_result
     from treesight.storage.client import BlobStorageClient
 
     storage = BlobStorageClient()
-    return _finalize(
+    per_aoi_results = _load_enrichment_claims(payload, storage)
+    result = _finalize(
         payload["data_sources"],
         payload["imagery"],
-        payload.get("per_aoi_results", []),
+        per_aoi_results,
         per_aoi_geometries=payload.get("per_aoi_geometries"),
         eudr_mode=payload.get("eudr_mode", False),
         date_start=payload.get("date_start"),
@@ -453,6 +495,7 @@ def enrich_finalize(payload: _Payload) -> dict[str, Any]:
         output_container=payload.get("output_container", DEFAULT_OUTPUT_CONTAINER),
         storage=storage,
     )
+    return compact_enrichment_result(result)
 
 
 # ---------------------------------------------------------------------------

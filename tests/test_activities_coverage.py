@@ -666,26 +666,31 @@ class TestEnrichImagery:
 
 
 class TestEnrichSingleAoi:
-    def test_delegates_to_enrich_aoi(self):
+    def test_claim_checks_aoi_result(self):
         from blueprints.pipeline.activities import enrich_single_aoi
 
         expected = {"ndvi_mean": 0.7}
         with (
             patch("treesight.storage.client.BlobStorageClient"),
+            patch("treesight.storage.offload.PayloadOffloader") as offloader,
             patch(
                 "treesight.pipeline.enrichment.enrich_single_aoi_step",
                 return_value=expected,
             ),
         ):
+            offloader.return_value.store_claim.return_value = "claims/run-1/enrichment_7.json"
             result = enrich_single_aoi(
                 {
                     "aoi_entry": {"name": "Block A", "coords": [[36.8, -1.3]]},
+                    "instance_id": "run-1",
+                    "aoi_index": 7,
                     "project_name": "farm",
                     "timestamp": "2024-06-01T00:00:00Z",
                 }
             )
 
-        assert result == expected
+        offloader.return_value.store_claim.assert_called_once_with("run-1", "enrichment_aoi_7", expected)
+        assert result == {"aoi_index": 7, "ref": "claims/run-1/enrichment_7.json"}
 
 
 # ---------------------------------------------------------------------------
@@ -713,8 +718,72 @@ class TestEnrichFinalize:
                 }
             )
 
-        assert result == expected
+        assert result == {"manifest_path": "output/manifest.json", "enrichment_set": ["enrichment"]}
         assert finalize.call_args.kwargs["per_aoi_geometries"] == per_aoi_geometries
+
+    def test_loads_claim_checked_aoi_results_before_finalizing(self):
+        from blueprints.pipeline.activities import enrich_finalize
+
+        per_aoi_results = [{"aoi_index": index, "name": f"Block {index}"} for index in range(2)]
+        claim_refs = [{"aoi_index": index, "ref": f"claims/run-1/enrichment_aoi_{index}.json"} for index in range(2)]
+        with (
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch("treesight.storage.offload.PayloadOffloader") as offloader,
+            patch(
+                "treesight.pipeline.enrichment.enrich_finalize", return_value={"manifest_path": "output/m.json"}
+            ) as finalize,
+        ):
+            offloader.return_value.load_claim.side_effect = per_aoi_results
+            enrich_finalize(
+                {
+                    "data_sources": {},
+                    "imagery": {},
+                    "per_aoi_results": claim_refs,
+                    "per_aoi_geometries": [{"name": "Block 0"}, {"name": "Block 1"}],
+                    "project_name": "farm",
+                    "timestamp": "2024-06-01T00:00:00Z",
+                }
+            )
+
+        assert [call.args[0] for call in offloader.return_value.load_claim.call_args_list] == [
+            claim["ref"] for claim in claim_refs
+        ]
+        assert finalize.call_args.args[2] == per_aoi_results
+
+    def test_returns_small_claim_check_summary_for_large_manifest(self):
+        import json
+
+        from blueprints.pipeline.activities import enrich_finalize
+
+        full_result = {
+            "manifest_path": "enrichment/farm/run/timelapse_payload.json",
+            "enrichment_duration_seconds": 12.5,
+            "resource_usage": {"per_aoi_enrichments": 50},
+            "estimated_cost_pence": 0.5,
+            "ndvi_stats": [{"details": "x" * 1_100_000}],
+            "weather_daily": {"dates": ["2026-01-01"]},
+        }
+        with (
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch("treesight.pipeline.enrichment.enrich_finalize", return_value=full_result),
+        ):
+            result = enrich_finalize(
+                {
+                    "data_sources": {},
+                    "imagery": {},
+                    "per_aoi_geometries": [],
+                    "project_name": "farm",
+                    "timestamp": "2024-06-01T00:00:00Z",
+                }
+            )
+
+        assert result["manifest_path"] == full_result["manifest_path"]
+        assert result["enrichment_duration_seconds"] == 12.5
+        assert result["resource_usage"] == {"per_aoi_enrichments": 50}
+        assert result["estimated_cost_pence"] == 0.5
+        assert result["enrichment_set"] == ["ndvi", "weather"]
+        assert "ndvi_stats" not in result
+        assert len(json.dumps(result).encode("utf-8")) < 1_048_576
 
 
 # ---------------------------------------------------------------------------

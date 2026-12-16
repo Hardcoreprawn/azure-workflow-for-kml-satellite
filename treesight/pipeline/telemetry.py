@@ -148,6 +148,11 @@ def _extract_enrichment_set(enrichment: dict[str, Any]) -> list[str]:
     manifest = enrichment.get("manifest_path") or enrichment.get("manifest")
     if not manifest:
         return []
+    precomputed = enrichment.get("enrichment_set")
+    if precomputed is not None:
+        if not isinstance(precomputed, list) or not all(isinstance(item, str) for item in precomputed):
+            raise ValueError("enrichment_set must be a list of strings")
+        return precomputed
     types = [
         label
         for label, keys in _ENRICHMENT_SET_CANDIDATES.items()
@@ -155,3 +160,19 @@ def _extract_enrichment_set(enrichment: dict[str, Any]) -> list[str]:
     ]
     # Always record that enrichment ran if manifest is present
     return types or ["enrichment"]
+
+
+def compact_enrichment_result(enrichment: dict[str, Any]) -> dict[str, Any]:
+    """Keep only durable summary fields; the complete result lives in its manifest blob."""
+    manifest_path = enrichment.get("manifest_path")
+    if not isinstance(manifest_path, str) or not manifest_path:
+        raise ValueError("enrichment result requires a manifest_path")
+
+    compact = {
+        "manifest_path": manifest_path,
+        "enrichment_set": _extract_enrichment_set(enrichment),
+    }
+    for key in ("enrichment_duration_seconds", "resource_usage", "estimated_cost_pence"):
+        if key in enrichment:
+            compact[key] = enrichment[key]
+    return compact
