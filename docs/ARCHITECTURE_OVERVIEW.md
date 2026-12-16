@@ -48,9 +48,11 @@ select a hosting implementation.
 the 2026-10-28 owner selection of native Container Apps Functions with Durable
 Task Scheduler and sleeping heavy workers. DTS Consumption is approved as the
 DEV design only, not for production or as cloud-spend authorization. The offline
-bootstrap/state-and-identity slice #1625 merged in #1626; current runtime still uses
-AzureStorage. API/bundle/region verification, production SKU, budget and deployed
-wake-up evidence remain gates. No deployment freeze is lifted.
+bootstrap/state-and-identity slice #1625 merged in #1626. The application now
+selects `azureManaged` in `host.json`; checked-in host infrastructure still
+describes Microsoft.Web Function Apps and does not provision DTS. API/bundle/region
+verification, production SKU, budget and deployed wake-up evidence remain gates.
+No deployment freeze is lifted.
 
 Owner decision, 2026-12-16:
 [ADR 0009](adr/0009-unified-bounded-kml-ingestion.md) defines one authenticated,

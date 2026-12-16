@@ -151,10 +151,12 @@ The [enrichment contract](ENRICHMENT_AOI_MODEL.md#polygon-model) owns topology
 and analytical semantics. Flat `exterior_coords`, `interior_coords` and per-AOI
 `coords` are not alternative geometry formats.
 
-Ingestion transports `per_aoi_geometries` through enrichment activities and
-finalization. A bbox cannot replace missing source geometry. This is a direct
-pre-live schema change: regenerate local claims/manifests and restart in-flight
-local orchestrations rather than mixing old and new activity payloads.
+Durable orchestration messages carry AOI claim references and bounded summaries,
+not `per_aoi_geometries`. Enrichment activities resolve geometry from Blob
+claims, and oversized activity results remain claim-checked until finalization.
+A bbox cannot replace missing source geometry. This is a direct pre-live schema
+change: regenerate local claims/manifests and restart in-flight local
+orchestrations rather than mixing old and new activity payloads.
 
 Monitoring creation requires `aoi_geometry.geometry` in this same canonical form,
 alongside `aoi_geometry.centroid`. Scheduled enrichment receives the complete

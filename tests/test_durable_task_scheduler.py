@@ -42,10 +42,7 @@ def test_standard_dev_stack_uses_dts_for_both_functions_hosts() -> None:
 
     compose = yaml.safe_load(Path("docker-compose.yml").read_text())
     services = compose["services"]
-    scheduler_connection = (
-        "Endpoint=http://durable-task-scheduler:8080;"
-        "TaskHub=DurableFunctionsHub;Authentication=None"
-    )
+    scheduler_connection = "Endpoint=http://durable-task-scheduler:8080;TaskHub=DurableFunctionsHub;Authentication=None"
 
     assert services["durable-task-scheduler"]["image"].startswith("mcr.microsoft.com/dts/dts-emulator@sha256:")
     for host_name in ("func", "orch"):

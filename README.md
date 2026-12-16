@@ -41,12 +41,14 @@ Acquisition uses single-shot `check_order_status` activities and Durable timers,
 not blocking `poll_order` sleeps. Accounting is organisation-owned, not a per-user
 quota pool.
 
-The checked-in Azure configuration still uses Microsoft.Web Function Apps and
-AzureStorage; the application is local-only. [ADR 0008](docs/adr/0008-supported-azure-hosting-and-deployment-ownership.md)
-records the approved future native Container Apps Functions + DTS direction,
-with sleeping heavy workers and DTS Consumption for eventual DEV only. Migration,
-cloud authorization, wake-up behavior and production readiness remain separate
-gates; this is not deployed proof or a zero-idle-cost claim.
+The checked-in host infrastructure still describes Microsoft.Web Function Apps,
+while `host.json` selects the `azureManaged` Azure Managed Durable Task Scheduler
+provider. The application remains local-only: local emulator evidence does not
+prove cloud provisioning, connectivity, wake-up behavior or production readiness.
+[ADR 0008](docs/adr/0008-supported-azure-hosting-and-deployment-ownership.md)
+records the approved native Container Apps Functions + DTS direction, with
+sleeping heavy workers and DTS Consumption for eventual DEV only. This is not
+deployed proof or a zero-idle-cost claim.
 
 Authentication uses MSAL.js and Entra External ID (CIAM) bearer JWTs. SWA serves
 static files, not trusted authentication headers. Diagnostics enforce bearer

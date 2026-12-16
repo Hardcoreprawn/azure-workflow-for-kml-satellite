@@ -48,6 +48,7 @@ def _phase_enrichment(
     )
 
     enrichment_common = {
+        "instance_id": context.instance_id,
         "aoi_refs": aoi_refs,
         "eudr_mode": inp.get("eudr_mode", False),
         "date_start": inp.get("date_start"),

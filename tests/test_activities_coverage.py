@@ -221,9 +221,7 @@ class TestPrepareAoi:
             mock_feature.model_validate.return_value = MagicMock()
             mock_offloader.return_value.load_claim.return_value = feature_dict
             mock_offloader.return_value.store_claim.return_value = "claims/run-1/aoi_0.json"
-            result = prepare_aoi(
-                {"feature_ref": "claims/run-1/feature_0.json", "instance_id": "run-1", "aoi_index": 0}
-            )
+            result = prepare_aoi({"feature_ref": "claims/run-1/feature_0.json", "instance_id": "run-1", "aoi_index": 0})
 
         mock_offloader.return_value.load_claim.assert_called_once_with("claims/run-1/feature_0.json")
         mock_offloader.return_value.store_claim.assert_called_once_with("run-1", "aoi_0", aoi_dict)
@@ -241,6 +239,34 @@ class TestPrepareAoi:
 
 
 class TestWriteMetadata:
+    def test_returns_blob_paths_not_full_geometry_to_durable(self):
+        from blueprints.pipeline.activities import write_metadata
+
+        blob_refs = {
+            "metadata_path": "metadata/run/plot.json",
+            "kml_archive_path": "kml/run/plot.kml",
+        }
+        full_result = {
+            **blob_refs,
+            "metadata": {"geometry": {"source_geometry": {"coordinates": [[0, 0], [1, 1]]}}},
+        }
+        with (
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch("blueprints.pipeline.activities._load_aoi", return_value=MagicMock()),
+            patch("treesight.pipeline.ingestion.write_metadata", return_value=full_result),
+        ):
+            result = write_metadata(
+                {
+                    "aoi_ref": "claims/run/aoi_0.json",
+                    "processing_id": "run",
+                    "timestamp": "2024-06-01T00:00:00Z",
+                    "source_file": "plot.kml",
+                    "output_container": "output",
+                }
+            )
+
+        assert result == blob_refs
+
     def test_skips_kml_download_when_no_container(self):
         from blueprints.pipeline.activities import write_metadata
 
@@ -269,11 +295,12 @@ class TestWriteMetadata:
         from blueprints.pipeline.activities import write_metadata
 
         aoi_mock = MagicMock()
+        expected = {"metadata_path": "output/meta.json"}
 
         with (
             patch("treesight.storage.client.BlobStorageClient") as mock_storage,
             patch("blueprints.pipeline.activities._load_aoi", return_value=aoi_mock),
-            patch("treesight.pipeline.ingestion.write_metadata", return_value={"ok": True}),
+            patch("treesight.pipeline.ingestion.write_metadata", return_value=expected),
         ):
             storage_inst = mock_storage.return_value
             storage_inst.download_bytes.side_effect = RuntimeError("Network error")
@@ -289,7 +316,7 @@ class TestWriteMetadata:
                 }
             )
 
-        assert result == {"ok": True}
+        assert result == expected
 
 
 class TestLoadAoiClaim:
@@ -621,6 +648,49 @@ class TestEnrichDataSources:
         mock_ds.assert_called_once()
         assert "weather" in result
 
+    def test_claim_checks_large_result(self):
+        from blueprints.pipeline.activities import enrich_data_sources
+
+        large_result = {"weather": {"geometry": "x" * 100_000}}
+        with (
+            patch("treesight.config.SAFE_MODE", False),
+            patch(
+                "blueprints.pipeline.activities._load_enrichment_aoi_context",
+                return_value=([[36.8, -1.3]], [{"geometry": _make_aoi_dict()["geometry"]}]),
+            ),
+            patch("treesight.pipeline.enrichment.enrich_data_sources", return_value=large_result),
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch("treesight.storage.offload.PayloadOffloader") as offloader,
+        ):
+            offloader.return_value.store_claim.return_value = "claims/run-1/enrichment_data_sources.json"
+            result = enrich_data_sources(
+                {
+                    "aoi_refs": [{"ref": "claims/aoi/0.json"}],
+                    "instance_id": "run-1",
+                }
+            )
+
+        offloader.return_value.store_claim.assert_called_once_with("run-1", "enrichment_data_sources", large_result)
+        assert result == {"__claim_ref__": "claims/run-1/enrichment_data_sources.json"}
+
+    def test_large_result_requires_instance_id(self):
+        from blueprints.pipeline.activities import enrich_data_sources
+
+        with (
+            patch("treesight.config.SAFE_MODE", False),
+            patch(
+                "blueprints.pipeline.activities._load_enrichment_aoi_context",
+                return_value=([[36.8, -1.3]], [{"geometry": _make_aoi_dict()["geometry"]}]),
+            ),
+            patch(
+                "treesight.pipeline.enrichment.enrich_data_sources",
+                return_value={"weather": {"geometry": "x" * 100_000}},
+            ),
+            patch("treesight.storage.client.BlobStorageClient"),
+        ):
+            with pytest.raises(ValueError, match="large enrichment results require an instance ID"):
+                enrich_data_sources({"aoi_refs": [{"ref": "claims/aoi/0.json"}]})
+
 
 # ---------------------------------------------------------------------------
 # enrich_imagery
@@ -649,6 +719,32 @@ class TestEnrichImagery:
             )
 
         assert result == expected
+
+    def test_claim_checks_large_result(self):
+        from blueprints.pipeline.activities import enrich_imagery
+
+        large_result = {"ndvi_stats": [{"geometry": "x" * 100_000}]}
+        with (
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch(
+                "blueprints.pipeline.activities._load_enrichment_aoi_context",
+                return_value=([[36.8, -1.3]], [{"geometry": _make_aoi_dict()["geometry"]}]),
+            ),
+            patch("treesight.pipeline.enrichment.enrich_imagery", return_value=large_result),
+            patch("treesight.storage.offload.PayloadOffloader") as offloader,
+        ):
+            offloader.return_value.store_claim.return_value = "claims/run-1/enrichment_imagery.json"
+            result = enrich_imagery(
+                {
+                    "aoi_refs": [{"ref": "claims/aoi/0.json"}],
+                    "instance_id": "run-1",
+                    "project_name": "farm",
+                    "timestamp": "2024-06-01T00:00:00Z",
+                }
+            )
+
+        offloader.return_value.store_claim.assert_called_once_with("run-1", "enrichment_imagery", large_result)
+        assert result == {"__claim_ref__": "claims/run-1/enrichment_imagery.json"}
 
 
 # ---------------------------------------------------------------------------
@@ -752,6 +848,40 @@ class TestEnrichFinalize:
             claim["ref"] for claim in claim_refs
         ]
         assert finalize.call_args.args[2] == per_aoi_results
+
+    def test_resolves_large_data_source_and_imagery_claims_before_finalizing(self):
+        from blueprints.pipeline.activities import enrich_finalize
+
+        data_sources = {"weather": {"daily": [{"temperature": 21.0}]}}
+        imagery = {"ndvi_stats": [{"mean": 0.7}]}
+        with (
+            patch("treesight.storage.client.BlobStorageClient"),
+            patch("treesight.storage.offload.PayloadOffloader") as offloader,
+            patch(
+                "blueprints.pipeline.activities._load_enrichment_aoi_context",
+                return_value=([], [{"name": "Block 0"}]),
+            ),
+            patch(
+                "treesight.pipeline.enrichment.enrich_finalize",
+                return_value={"manifest_path": "output/m.json"},
+            ) as finalize,
+        ):
+            offloader.return_value.load_claim.side_effect = [data_sources, imagery]
+            enrich_finalize(
+                {
+                    "data_sources": {"__claim_ref__": "claims/run-1/enrichment_data_sources.json"},
+                    "imagery": {"__claim_ref__": "claims/run-1/enrichment_imagery.json"},
+                    "aoi_refs": [{"ref": "claims/run-1/aoi_0.json"}],
+                    "project_name": "farm",
+                    "timestamp": "2024-06-01T00:00:00Z",
+                }
+            )
+
+        assert [call.args[0] for call in offloader.return_value.load_claim.call_args_list] == [
+            "claims/run-1/enrichment_data_sources.json",
+            "claims/run-1/enrichment_imagery.json",
+        ]
+        assert finalize.call_args.args[:2] == (data_sources, imagery)
 
     def test_returns_small_claim_check_summary_for_large_manifest(self):
         import json

@@ -9,10 +9,11 @@ instead of ``dict[str, Any]`` — the runtime cannot resolve parameterised
 generics on binding arguments.
 """
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any, Literal
 
-from treesight.constants import DEFAULT_OUTPUT_CONTAINER, DEFAULT_PROVIDER
+from treesight.constants import DEFAULT_OUTPUT_CONTAINER, DEFAULT_PROVIDER, PAYLOAD_OFFLOAD_THRESHOLD_BYTES
 
 from . import worker_bp as bp
 
@@ -22,6 +23,45 @@ if TYPE_CHECKING:
     _Payload = dict[str, Any]
 else:
     _Payload = dict
+
+
+_ENRICHMENT_CLAIM_REF = "__claim_ref__"
+
+
+def _claim_check_enrichment_result(
+    payload: dict[str, Any], result: dict[str, Any], claim_id: str, storage: Any
+) -> dict[str, Any]:
+    if len(json.dumps(result, default=str).encode("utf-8")) <= PAYLOAD_OFFLOAD_THRESHOLD_BYTES:
+        return result
+
+    instance_id = payload.get("instance_id")
+    if not isinstance(instance_id, str) or not instance_id:
+        raise ValueError("large enrichment results require an instance ID")
+
+    from treesight.storage.offload import PayloadOffloader
+
+    ref = PayloadOffloader(storage).store_claim(instance_id, claim_id, result)
+    return {_ENRICHMENT_CLAIM_REF: ref}
+
+
+def _resolve_enrichment_result(result: Any, storage: Any) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        raise TypeError("enrichment activity result must be an object")
+    if _ENRICHMENT_CLAIM_REF not in result:
+        return result
+    if set(result) != {_ENRICHMENT_CLAIM_REF}:
+        raise ValueError("enrichment claim reference must not include inline result data")
+
+    ref = result[_ENRICHMENT_CLAIM_REF]
+    if not isinstance(ref, str) or not ref:
+        raise ValueError("enrichment claim reference must be a non-empty string")
+
+    from treesight.storage.offload import PayloadOffloader
+
+    value = PayloadOffloader(storage).load_claim(ref)
+    if not isinstance(value, dict):
+        raise ValueError("enrichment claim must contain an object")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +230,7 @@ def write_metadata(payload: _Payload) -> dict[str, Any]:
                 exc_info=True,
             )
 
-    return _write(
+    result = _write(
         aoi=aoi,
         processing_id=payload["processing_id"],
         timestamp=payload["timestamp"],
@@ -200,6 +240,7 @@ def write_metadata(payload: _Payload) -> dict[str, Any]:
         storage=storage,
         kml_bytes=kml_bytes,
     )
+    return {key: result[key] for key in ("metadata_path", "kml_archive_path") if key in result}
 
 
 @bp.activity_trigger(input_name="payload")
@@ -403,7 +444,7 @@ def enrich_data_sources(payload: _Payload) -> dict[str, Any]:
 
     storage = BlobStorageClient()
     coords, geometries = _load_enrichment_aoi_context(payload, storage)
-    return _enrich_ds(
+    result = _enrich_ds(
         coords,
         geometry=PolygonGeometry.model_validate(geometries[0]["geometry"]) if len(geometries) == 1 else None,
         eudr_mode=payload.get("eudr_mode", False),
@@ -412,6 +453,7 @@ def enrich_data_sources(payload: _Payload) -> dict[str, Any]:
         cadence=payload.get("cadence", "maximum"),
         max_history_years=payload.get("max_history_years"),
     )
+    return _claim_check_enrichment_result(payload, result, "enrichment_data_sources", storage)
 
 
 @bp.activity_trigger(input_name="payload")
@@ -423,7 +465,7 @@ def enrich_imagery(payload: _Payload) -> dict[str, Any]:
 
     storage = BlobStorageClient()
     coords, geometries = _load_enrichment_aoi_context(payload, storage)
-    return _enrich_img(
+    result = _enrich_img(
         coords,
         geometry=PolygonGeometry.model_validate(geometries[0]["geometry"]) if len(geometries) == 1 else None,
         eudr_mode=payload.get("eudr_mode", False),
@@ -436,6 +478,7 @@ def enrich_imagery(payload: _Payload) -> dict[str, Any]:
         output_container=payload.get("output_container", DEFAULT_OUTPUT_CONTAINER),
         storage=storage,
     )
+    return _claim_check_enrichment_result(payload, result, "enrichment_imagery", storage)
 
 
 @bp.activity_trigger(input_name="payload")
@@ -538,8 +581,8 @@ def enrich_finalize(payload: _Payload) -> dict[str, Any]:
     claims_payload = {**payload, "per_aoi_geometries": per_aoi_geometries}
     per_aoi_results = _load_enrichment_claims(claims_payload, storage)
     result = _finalize(
-        payload["data_sources"],
-        payload["imagery"],
+        _resolve_enrichment_result(payload["data_sources"], storage),
+        _resolve_enrichment_result(payload["imagery"], storage),
         per_aoi_results,
         per_aoi_geometries=per_aoi_geometries,
         eudr_mode=payload.get("eudr_mode", False),

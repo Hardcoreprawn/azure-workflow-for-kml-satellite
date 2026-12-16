@@ -105,7 +105,10 @@ resource "azurerm_storage_management_policy" "main" {
     name    = "delete-offloaded-payloads-7d"
     enabled = true
     filters {
-      prefix_match = ["pipeline-payloads/payloads/"]
+      prefix_match = [
+        "pipeline-payloads/payloads/",
+        "pipeline-payloads/claims/",
+      ]
       blob_types   = ["blockBlob"]
     }
     actions {

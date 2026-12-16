@@ -310,6 +310,24 @@ def test_storage_network_rules_deny_by_default_without_caller_allowlists() -> No
     _storage_network_policy(MAIN_TF.read_text())
 
 
+def test_pipeline_claims_share_the_seven_day_offloaded_payload_lifecycle() -> None:
+    policy = _resource(MAIN_TF.read_text(), "azurerm_storage_management_policy", "main")
+    rule = _block(policy, "rule", indent=2)
+    assert 'name    = "delete-offloaded-payloads-7d"' in rule
+
+    filters = _block(rule, "filters", indent=4)
+    prefixes = re.search(r"prefix_match\s*=\s*\[(.*?)\]", filters, re.DOTALL)
+    assert prefixes is not None
+    assert set(re.findall(r'"([^"]+)"', prefixes.group(1))) == {
+        "pipeline-payloads/payloads/",
+        "pipeline-payloads/claims/",
+    }
+
+    actions = _block(rule, "actions", indent=4)
+    base_blob = _block(actions, "base_blob", indent=6)
+    assert re.search(r"delete_after_days_since_modification_greater_than\s*=\s*7", base_blob)
+
+
 def test_storage_network_policy_rejects_an_allow_default_negative_control() -> None:
     source = MAIN_TF.read_text()
     storage = _resource(source, "azurerm_storage_account", "main")

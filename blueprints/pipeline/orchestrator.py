@@ -1,8 +1,8 @@
 """Durable orchestrator: four-phase sequential pipeline with fan-out parallelism.
 
-Uses claim-check pattern to keep orchestrator history entries below 48 KiB
-regardless of AOI count.  AOI geometry is stored in blob storage after
-ingestion; subsequent phases receive only lightweight ``{ref, key}`` refs.
+Uses claim checks to keep AOI geometry and oversized activity results out of
+Durable messages. AOI references are bounded by the 500-feature input cap;
+the maximum-count enrichment activity payloads stay below DTS's 1 MiB limit.
 
 Each phase is a generator function that yields Durable Functions tasks
 and returns a result dict.  Phase implementations live in sibling

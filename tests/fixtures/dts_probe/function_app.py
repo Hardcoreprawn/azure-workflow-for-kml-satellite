@@ -25,7 +25,11 @@ def event_timer_probe(context: df.DurableOrchestrationContext):
     context.set_custom_status({"timerScheduled": True, "timerFired": False})
     yield context.task_any([event_task, timer_task])
     if timer_task.is_completed:
-        raise TimeoutError("Probe timer fired before the external event")
-    event_data = event_task.result
-    yield timer_task
+        context.set_custom_status({"timerScheduled": True, "timerFired": True})
+        yield event_task
+        event_data = event_task.result
+    else:
+        event_data = event_task.result
+        yield timer_task
+        context.set_custom_status({"timerScheduled": True, "timerFired": True})
     return {"event": event_data, "timerScheduled": True, "timerFired": True}

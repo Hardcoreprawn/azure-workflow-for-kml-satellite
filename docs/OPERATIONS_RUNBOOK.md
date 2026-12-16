@@ -547,19 +547,23 @@ and timer completion after restart. The standard `make dev-all` stack also
 starts DTS and passes the scheduler connection to both Functions hosts. The
 verified local stack used Functions Core Tools 4.17.0, runtime
 4.1055.300.26527, Durable extension 3.12.3, extension bundle 4.35.0, and the
-image digests pinned in the Compose file. A refreshed 50-AOI run used a
-task-local Pro-tier ticket (the un-ticketed Free-tier negative control correctly
-rejected 50 AOIs above its five-AOI cap) and completed 350 downloads in 43.36
-seconds, excluding host startup. It wrote 360 claim blobs to `pipeline-payloads`
-(largest 53,338 bytes) and stored the 4,003,170-byte manifest in `kml-output`.
-The separate probe completed after receiving an external event and firing its
-timer following a Functions host restart.
+image digests pinned in the Compose file. The canonical sample produced two AOIs
+and 14 completed downloads. The separate probe completed after receiving an
+external event and firing its timer following a Functions host restart.
 
 Durable Task Scheduler documents a 1 MiB limit for orchestrator/activity inputs
 and outputs and a 3.9 MiB work-item completion limit. The emulator reproduced
-the 1 MiB response rejection and an unsupported chunked-completion error before
-large feature, AOI and per-AOI enrichment payloads were moved behind Blob claim
-references across pipeline phases. Do not enable native Durable Functions payload offloading:
+large geometry lifecycle behavior on the final branch: a 1,680,298-byte KML with
+60,000 ring vertices completed as one AOI. Its feature, AOI, data-source, and
+imagery claims were 1,785,665, 1,785,919, 1,808,359, and 1,843,739 bytes,
+respectively; Durable messages carried references rather than those payloads.
+These are local emulator results, not cloud persistence evidence.
+
+The checked-in storage lifecycle rule applies the existing seven-day expiry to
+both `pipeline-payloads/payloads/` and `pipeline-payloads/claims/`. This transient
+claim cleanup is separate from retained metadata, source KML archives and
+imagery artifacts in `kml-output`; the emulator does not execute or prove the
+cloud lifecycle rule. Do not enable native Durable Functions payload offloading:
 Microsoft currently documents that feature for .NET isolated Durable Functions,
 not Python Durable Functions. Keep Durable history payloads small and retain
 business evidence in application Blob Storage, not in orchestration history.
@@ -888,9 +892,10 @@ does not execute those checks, lift `DEPLOY_PAUSED` or authorize a deployment.
 
 **Stage completion is not production readiness.** The roadmap's completed Stage
 2E records delivery status, not satisfaction of the outstanding #1013/#708
-release gates. The application remains local-only; the current Microsoft.Web /
-AzureStorage configuration is distinct from the approved future native Functions
-with DTS target in [ADR 0008](adr/0008-supported-azure-hosting-and-deployment-ownership.md).
+release gates. The application remains local-only; `host.json` now selects
+`azureManaged`, while checked-in host infrastructure still describes Microsoft.Web
+Function Apps and does not provision DTS. The approved target is recorded in
+[ADR 0008](adr/0008-supported-azure-hosting-and-deployment-ownership.md).
 
 For a failure, preserve the workflow evidence, identify the run, correlate stage
 exceptions, and verify referenced blobs and storage access. A health response or

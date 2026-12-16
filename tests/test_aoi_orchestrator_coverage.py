@@ -200,7 +200,7 @@ class TestAoiAcquire:
         ctx.task_all.return_value = []
         aoi_ref = {"key": "Block A", "ref": "claims/inst/0.json"}
 
-        single_order = {"order_id": "ord-1", "scene_id": "sc-1"}
+        single_order = {"order_id": "ord-1", "scene_id": "sc-1", "aoi_key": "Block A"}
         ctx.call_activity_with_retry.return_value = single_order
 
         gen = _aoi_acquire(ctx, {"composite_search": False}, aoi_ref)
@@ -224,7 +224,7 @@ class TestAoiAcquire:
 
         ctx = MagicMock()
         orders = [
-            {"order_id": "ord-1", "scene_id": "sc-1"},
+            {"order_id": "ord-1", "scene_id": "sc-1", "aoi_key": "Block A"},
             {"scene_id": "sc-2"},  # no order_id
         ]
         ctx.call_activity_with_retry.return_value = orders
@@ -275,7 +275,7 @@ class TestAoiAcquire:
         from blueprints.pipeline.aoi_orchestrator import _aoi_acquire
 
         ctx = MagicMock()
-        orders = [{"order_id": "ord-1", "scene_id": "sc-1"}]
+        orders = [{"order_id": "ord-1", "scene_id": "sc-1", "aoi_key": "Field"}]
         ctx.call_activity_with_retry.return_value = orders
         ctx.task_all.return_value = [{"state": "ready", "order_id": "ord-1", "is_terminal": True}]
         aoi_ref = {"key": "Field", "ref": "claims/inst/0.json"}

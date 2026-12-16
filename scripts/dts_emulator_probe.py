@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import httpx
+
 from scripts.e2e_local import build_func_host_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -64,9 +65,8 @@ def _wait_for_host(proc: subprocess.Popen, timeout: float = TIMEOUT_SECONDS) -> 
             raise RuntimeError(f"Probe Functions host exited with code {proc.returncode}; see {LOG_PATH}")
         try:
             response = httpx.get(f"{BASE_URL}/api/health", timeout=2)
-            if response.status_code == 200:
-                return
         except httpx.TransportError:
+            # The health endpoint is unavailable until Core Tools finishes starting; retry.
             response = None
         if response is not None and response.status_code == 200:
             return
@@ -78,7 +78,7 @@ def _fetch_status(status_url: str) -> dict:
     deadline = time.monotonic() + TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         response = httpx.get(status_url, timeout=5)
-        if response.status_code == 200:
+        if response.status_code in {200, 202}:
             payload = response.json()
             if payload.get("runtimeStatus") == "Completed":
                 return payload
@@ -90,18 +90,46 @@ def _fetch_status(status_url: str) -> dict:
 
 def _wait_for_timer_scheduled(status_url: str, timeout: float = TIMEOUT_SECONDS) -> dict:
     deadline = time.monotonic() + timeout
+    last_status = None
     while time.monotonic() < deadline:
         response = httpx.get(status_url, timeout=5)
-        if response.status_code == 200:
+        if response.status_code in {200, 202}:
             payload = response.json()
+            last_status = payload
             status = payload.get("runtimeStatus")
             if status in {"Failed", "Canceled", "Terminated", "Completed"}:
                 raise RuntimeError(f"Probe orchestration ended before scheduling its timer: {payload}")
             custom_status = payload.get("customStatus")
-            if isinstance(custom_status, dict) and custom_status.get("timerScheduled") is True:
+            if (
+                isinstance(custom_status, dict)
+                and custom_status.get("timerScheduled") is True
+                and custom_status.get("timerFired") is False
+            ):
                 return payload
         time.sleep(0.25)
-    raise TimeoutError("Probe orchestration timer was not scheduled before host restart")
+    raise TimeoutError(f"Probe orchestration timer was not scheduled before host restart: {last_status}")
+
+
+def _wait_for_timer_fired(status_url: str, timeout: float = TIMEOUT_SECONDS) -> dict:
+    deadline = time.monotonic() + timeout
+    last_status = None
+    while time.monotonic() < deadline:
+        response = httpx.get(status_url, timeout=5)
+        if response.status_code in {200, 202}:
+            payload = response.json()
+            last_status = payload
+            status = payload.get("runtimeStatus")
+            if status in {"Failed", "Canceled", "Terminated", "Completed"}:
+                raise RuntimeError(f"Probe orchestration ended before its timer fired: {payload}")
+            custom_status = payload.get("customStatus")
+            if (
+                isinstance(custom_status, dict)
+                and custom_status.get("timerScheduled") is True
+                and custom_status.get("timerFired") is True
+            ):
+                return payload
+        time.sleep(0.25)
+    raise TimeoutError(f"Probe timer did not fire after host restart: {last_status}")
 
 
 def run_probe() -> dict:
@@ -133,6 +161,7 @@ def run_probe() -> dict:
         _stop_host(host)
         host = _start_host()
         _wait_for_host(host)
+        _wait_for_timer_fired(status_url)
         event = {"recoveredAfterRestart": True}
         response = httpx.post(event_url, json=event, timeout=10)
         response.raise_for_status()

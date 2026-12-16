@@ -83,8 +83,8 @@ latency SLO nor warm-instance budget.
   assumes a same-name, same-resource-group `Microsoft.App/containerApps` backing
   resource, and patches its scaling. #1621 rejects an absent/mismatched resource;
   it does not establish that this update target is supported.
-- The Durable backend is `AzureStorage`. The existing scale rule watches
-  `durable-workitems`. Compute owns **both orchestration listeners and activities**;
+- At the time of this decision, the Durable backend was `AzureStorage`. The existing
+  scale rule watches `durable-workitems`. Compute owns **both orchestration listeners and activities**;
   the host named `orchestrator` is admission and a Durable client. See
   [pipeline registration](../../blueprints/pipeline/__init__.py) and
   [shared registration](../../function_registration.py); monitoring's scheduler
@@ -128,8 +128,10 @@ they do not certify availability in our eventual region, image or account.
 
 The owner selected **native Functions with DTS**, requiring sleeping workers.
 Retaining AzureStorage with warm heavy workers is not the accepted alternative.
-The current application still uses AzureStorage; migrating the host/backend is
-a subsequent tested slice, not a side effect of this decision or the bootstrap PR.
+Issue #1713 changes the pre-launch application provider to `azureManaged` with
+local DTS/Azurite evidence. The checked-in host infrastructure still does not
+provision DTS or establish cloud connectivity, identity, wake-up or retention
+behavior; these remain separately gated and are not a side effect of the bootstrap PR.
 
 Current Microsoft [native hosting documentation](https://learn.microsoft.com/en-us/azure/container-apps/functions-overview#event-driven-scaling)
 lists automatic Durable scaling for SQL and DTS. The
@@ -139,11 +141,17 @@ The [DTS identity guidance](https://learn.microsoft.com/en-us/azure/durable-task
 supports user-assigned identities and task-hub-scoped roles. These are future
 binding requirements, not configuration changes made here.
 
-Before migration, test the actual pipeline against DTS payload/completion limits,
-instance-ID constraints and retention behavior; do not assume AzureStorage history
-or large in-memory activity results transfer unchanged. Use the existing payload
-offloading surfaces where appropriate and validate them with the DTS emulator
-before any authorized cloud proof.
+The issue #1713 local slice runs the canonical two-AOI pipeline and timer/event
+host-restart probe against the DTS emulator. A separate 1.68 MB KML with 60,000
+ring vertices completed as one AOI while its 1.7–1.8 MB feature, AOI,
+data-source and imagery values remained in Blob claims. A maximum-500-AOI
+reference-payload contract test stays below the documented 1 MiB DTS
+input/output limit; this is serialization evidence, not a 500-AOI emulator
+workload or cloud task-hub retention/cleanup proof. Do not assume AzureStorage
+history or large in-memory activity results transfer unchanged. Use the
+existing Blob claim-check surfaces and retain cloud
+retention/identity/connectivity validation as gates before any authorized cloud
+proof.
 
 [DTS Consumption](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler-billing)
 bills dispatched actions without a base fee, but is limited to 500 actions/second,

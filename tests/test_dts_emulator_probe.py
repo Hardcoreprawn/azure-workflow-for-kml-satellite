@@ -55,7 +55,11 @@ def test_probe_restarts_host_then_completes_event_and_timer(monkeypatch: pytest.
     first_host = object()
     second_host = object()
     hosts = iter((first_host, second_host))
-    monkeypatch.setattr(probe, "_start_host", lambda: next(hosts))
+
+    def start_host() -> object:
+        return next(hosts)
+
+    monkeypatch.setattr(probe, "_start_host", start_host)
     monkeypatch.setattr(probe, "_wait_for_host", lambda _host: None)
     stopped: list[object] = []
     monkeypatch.setattr(probe, "_stop_host", stopped.append)
@@ -67,28 +71,47 @@ def test_probe_restarts_host_then_completes_event_and_timer(monkeypatch: pytest.
     }
     post_responses = iter((_Response(management), _Response({})))
     posted: list[tuple[str, dict]] = []
+    timeline: list[str] = []
 
     def post(url: str, **kwargs: dict) -> _Response:
         posted.append((url, kwargs))
+        if url.endswith("/events/continue"):
+            timeline.append("external_event")
         return next(post_responses)
 
     status_responses = iter(
         (
-            _Response({"runtimeStatus": "Running", "customStatus": {"timerScheduled": True}}),
-            _Response(
-                {
-                    "runtimeStatus": "Completed",
-                    "output": {
-                        "event": {"recoveredAfterRestart": True},
-                        "timerScheduled": True,
-                        "timerFired": True,
-                    },
-                }
-            ),
+            {
+                "runtimeStatus": "Running",
+                "customStatus": {"timerScheduled": True, "timerFired": False},
+            },
+            {
+                "runtimeStatus": "Running",
+                "customStatus": {"timerScheduled": True, "timerFired": True},
+            },
+            {
+                "runtimeStatus": "Completed",
+                "output": {
+                    "event": {"recoveredAfterRestart": True},
+                    "timerScheduled": True,
+                    "timerFired": True,
+                },
+            },
         )
     )
+
+    def get_status(*_args: object, **_kwargs: object) -> _Response:
+        payload = next(status_responses)
+        custom_status = payload.get("customStatus", {})
+        if custom_status.get("timerFired") is True:
+            timeline.append("timer_fired")
+        elif custom_status.get("timerScheduled") is True:
+            timeline.append("timer_pending")
+        status_code = 202 if payload["runtimeStatus"] == "Running" else 200
+        return _Response(payload, status_code=status_code)
+
     monkeypatch.setattr(probe.httpx, "post", post)
-    monkeypatch.setattr(probe.httpx, "get", lambda *_args, **_kwargs: next(status_responses))
+    monkeypatch.setattr(probe.httpx, "get", get_status)
 
     result = probe.run_probe()
 
@@ -102,10 +125,62 @@ def test_probe_restarts_host_then_completes_event_and_timer(monkeypatch: pytest.
     }
     assert posted[1][0] == "http://localhost/events/continue"
     assert posted[1][1]["json"] == {"recoveredAfterRestart": True}
+    assert timeline == ["timer_pending", "timer_fired", "external_event"]
     assert stopped == [first_host, second_host]
     assert not log_path.exists()
     assert not secrets_path.exists()
     assert all(name not in probe.os.environ for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY"))
+
+
+def test_probe_does_not_send_event_until_recovered_timer_fires(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_probe_paths(monkeypatch)
+    monkeypatch.setenv("DURABLE_TASK_SCHEDULER_CONNECTION_STRING", "Endpoint=http://localhost:8080")
+    monkeypatch.setattr(probe.socket, "socket", _Socket)
+    hosts = iter((object(), object()))
+
+    def start_host() -> object:
+        return next(hosts)
+
+    monkeypatch.setattr(probe, "_start_host", start_host)
+    monkeypatch.setattr(probe, "_wait_for_host", lambda _host: None)
+    monkeypatch.setattr(probe, "_stop_host", lambda _host: None)
+
+    management = {
+        "id": "run-1",
+        "statusQueryGetUri": "http://localhost/status/run-1",
+        "sendEventPostUri": "http://localhost/events/{eventName}",
+    }
+    posted_urls: list[str] = []
+
+    def post(url: str, **_kwargs: dict) -> _Response:
+        posted_urls.append(url)
+        if url.endswith("/api/start"):
+            return _Response(management)
+        return _Response({})
+
+    monkeypatch.setattr(probe.httpx, "post", post)
+    monkeypatch.setattr(
+        probe.httpx,
+        "get",
+        lambda *_args, **_kwargs: _Response(
+            {"runtimeStatus": "Completed", "output": {"event": {}, "timerScheduled": True, "timerFired": True}}
+        ),
+    )
+    monkeypatch.setattr(
+        probe,
+        "_wait_for_timer_scheduled",
+        lambda _status_url: {"customStatus": {"timerScheduled": True, "timerFired": False}},
+    )
+
+    def missing_recovery(_status_url: str) -> dict:
+        raise TimeoutError("Probe timer did not fire after host restart")
+
+    monkeypatch.setattr(probe, "_wait_for_timer_fired", missing_recovery, raising=False)
+
+    with pytest.raises(TimeoutError, match="did not fire after host restart"):
+        probe.run_probe()
+
+    assert posted_urls == ["http://127.0.0.1:7073/api/start"]
 
 
 def test_probe_requires_scheduler_connection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,8 +301,52 @@ def test_probe_requires_timer_pending_before_host_restart(monkeypatch: pytest.Mo
     monkeypatch.setattr(
         probe.httpx,
         "get",
-        lambda *_args, **_kwargs: _Response({"runtimeStatus": "Running", "customStatus": None}),
+        lambda *_args, **_kwargs: _Response({"runtimeStatus": "Running", "customStatus": None}, status_code=202),
     )
 
     with pytest.raises(TimeoutError, match="timer was not scheduled"):
         probe._wait_for_timer_scheduled("http://localhost/status", timeout=1.0)
+
+
+def test_wait_for_timer_fired_times_out_while_timer_is_still_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(probe, "TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(probe.time, "monotonic", Mock(side_effect=(0, 0, 2)))
+    monkeypatch.setattr(probe.time, "sleep", Mock())
+    monkeypatch.setattr(
+        probe.httpx,
+        "get",
+        lambda *_args, **_kwargs: _Response(
+            {
+                "runtimeStatus": "Running",
+                "customStatus": {"timerScheduled": True, "timerFired": False},
+            },
+            status_code=202,
+        ),
+    )
+
+    with pytest.raises(TimeoutError, match="did not fire after host restart"):
+        probe._wait_for_timer_fired("http://localhost/status", timeout=1.0)
+
+
+def test_timer_waiters_read_running_status_responses(monkeypatch: pytest.MonkeyPatch) -> None:
+    statuses = iter(
+        (
+            _Response(
+                {"runtimeStatus": "Running", "customStatus": {"timerScheduled": True, "timerFired": False}},
+                status_code=202,
+            ),
+            _Response(
+                {"runtimeStatus": "Running", "customStatus": {"timerScheduled": True, "timerFired": True}},
+                status_code=202,
+            ),
+        )
+    )
+    monkeypatch.setattr(probe.httpx, "get", lambda *_args, **_kwargs: next(statuses))
+    monkeypatch.setattr(probe.time, "monotonic", Mock(side_effect=(0, 0, 2, 0, 0, 2)))
+    monkeypatch.setattr(probe.time, "sleep", Mock())
+
+    pending = probe._wait_for_timer_scheduled("http://localhost/status", timeout=1.0)
+    fired = probe._wait_for_timer_fired("http://localhost/status", timeout=1.0)
+
+    assert pending["customStatus"]["timerFired"] is False
+    assert fired["customStatus"]["timerFired"] is True

@@ -76,11 +76,7 @@ class TestPhaseIngestion:
 
         assert result["ingestion"]["offloaded"] is True
         assert result["ingestion"]["feature_count"] == 1
-        preparation_call = next(
-            call
-            for call in context.call_activity.call_args_list
-            if call.args[0] == "prepare_aoi"
-        )
+        preparation_call = next(call for call in context.call_activity.call_args_list if call.args[0] == "prepare_aoi")
         assert preparation_call.args[1]["feature_ref"] == "claims/kml-ref.json"
         assert "feature" not in preparation_call.args[1]
 
@@ -198,6 +194,45 @@ class TestPhaseEnrichment:
 
         assert result == {}
 
+    def test_maximum_aoi_reference_fanout_fits_dts_message_limit(self):
+        import json
+
+        from treesight.constants import DTS_MESSAGE_LIMIT_BYTES, MAX_FEATURES_PER_KML
+
+        context = MagicMock()
+        context.instance_id = "00000000-0000-4000-8000-000000000000"
+        aoi_refs = [
+            {
+                "ref": f"claims/{context.instance_id}/aoi_{index}.json",
+                "key": f"aoi_{index}",
+                "area_ha": 1.7976931348623157e308,
+                "centroid": [179.99999999999997, -89.99999999999997],
+            }
+            for index in range(MAX_FEATURES_PER_KML)
+        ]
+        data_sources_and_imagery = [{"weather": {}}, {"imagery": []}]
+        per_aoi_results = [
+            {"aoi_index": index, "ref": f"claims/{context.instance_id}/enrichment_aoi_{index}.json"}
+            for index in range(MAX_FEATURES_PER_KML)
+        ]
+        context.task_all.side_effect = [data_sources_and_imagery, per_aoi_results]
+
+        gen = _phase_enrichment(context, {}, CTX, aoi_refs, "output")
+        _drain(gen, [data_sources_and_imagery, per_aoi_results, {"manifest_path": "manifest.json"}])
+
+        activity_payloads = [
+            call.args[2]
+            for call in context.call_activity_with_retry.call_args_list
+            if call.args[0] in {"enrich_data_sources", "enrich_imagery", "enrich_single_aoi", "enrich_finalize"}
+        ]
+        serialized_sizes = [
+            len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+            for payload in activity_payloads
+        ]
+        assert len(aoi_refs) == MAX_FEATURES_PER_KML
+        assert len(activity_payloads) == MAX_FEATURES_PER_KML + 3
+        assert max(serialized_sizes) < DTS_MESSAGE_LIMIT_BYTES
+
     def test_full_drain_with_per_aoi_fanout(self):
         context = MagicMock()
         context.instance_id = "run-1"
@@ -224,6 +259,13 @@ class TestPhaseEnrichment:
         ]
         assert len(enrichment_calls) == 2
         assert all(call.args[2]["instance_id"] == "run-1" for call in enrichment_calls)
+        parallel_calls = [
+            call
+            for call in context.call_activity_with_retry.call_args_list
+            if call.args[0] in {"enrich_data_sources", "enrich_imagery"}
+        ]
+        assert len(parallel_calls) == 2
+        assert all(call.args[2]["instance_id"] == "run-1" for call in parallel_calls)
         assert context.call_activity_with_retry.call_args.args[2]["aoi_refs"] == [
             {"ref": "claims/aoi/A.json", "key": "A"},
             {"ref": "claims/aoi/B.json", "key": "B"},

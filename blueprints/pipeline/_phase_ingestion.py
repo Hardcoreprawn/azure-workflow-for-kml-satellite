@@ -101,9 +101,7 @@ def _phase_ingestion(
     # polygon (see blueprints/monitoring.py's identical check) -- including it
     # would wildly inflate max_spread_km with a fake distance to Null Island.
     aoi_centroids: list[list[float]] = [
-        a["centroid"]
-        for a in aoi_refs
-        if a.get("centroid") and len(a["centroid"]) == 2 and a["centroid"] != [0.0, 0.0]
+        a["centroid"] for a in aoi_refs if a.get("centroid") and len(a["centroid"]) == 2 and a["centroid"] != [0.0, 0.0]
     ]
 
     # Fan-out: write metadata (activities retrieve AOI from claim check)
