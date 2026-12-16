@@ -1,5 +1,14 @@
 # App Shell Health Plan
 
+> **Historical modularization context (reviewed 2026-12-16):**
+> Checked boxes record prior extraction work, not a new multi-app launch mandate
+> or verified manual smoke. Remaining EUDR work and the unchecked manual-smoke
+> item are not declared complete or superseded by this notice. Confirm residual
+> work against current modules, tests and its owning issue before reuse.
+> [Roadmap — Direction](ROADMAP.md#direction) governs EUDR-first delivery;
+> conservation is mothballed. This plan is not a current authentication contract;
+> use the [API reference](API_INTERFACE_REFERENCE.md#public-http-endpoints).
+
 ## Goal
 
 Break `website/js/app-shell.js` into modules that are safe to change independently, without losing business context (auth, billing, run lifecycle, evidence, EUDR workflows).
