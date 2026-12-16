@@ -2407,8 +2407,15 @@ components:
               type: number
         bbox:
           type: array
+          description: Closed polygon of five bounding-box corner positions in `[longitude, latitude]` order.
+          minItems: 5
+          maxItems: 5
           items:
-            type: number
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: number
         center:
           type: object
           properties:
@@ -2430,19 +2437,46 @@ components:
                 type: string
             additionalProperties: true
         weather_daily:
-          type: array
-          items:
-            type: object
-            additionalProperties: true
+          oneOf:
+            - type: object
+              properties:
+                dates:
+                  type: array
+                  items:
+                    type: string
+                    format: date
+                temp:
+                  type: array
+                  items:
+                    type: [number, "null"]
+                precip:
+                  type: array
+                  items:
+                    type: [number, "null"]
+                latitude:
+                  type: number
+                longitude:
+                  type: number
+                start_date:
+                  type: string
+                  format: date
+                end_date:
+                  type: string
+                  format: date
+              required: [dates, temp, precip, latitude, longitude, start_date, end_date]
+              additionalProperties: true
+            - type: "null"
         ndvi_stats:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            oneOf:
+              - type: object
+                additionalProperties: true
+              - type: "null"
         ndvi_raster_paths:
           type: array
           items:
-            type: string
+            type: [string, "null"]
         change_detection:
           type: object
           additionalProperties: true
@@ -2653,10 +2687,10 @@ components:
           type: string
         period_start:
           type: string
-          format: date
+          format: date-time
         period_end:
           type: string
-          format: date
+          format: date-time
         allowance:
           type: integer
         reserved:

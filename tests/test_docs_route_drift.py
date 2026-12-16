@@ -22,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 import yaml
-from jsonschema import ValidationError
+from jsonschema import FormatChecker, ValidationError
 from jsonschema import validate as validate_json_schema
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -425,6 +425,56 @@ def test_export_openapi_schemas_accept_actual_geojson_and_dds_payloads() -> None
 
     validate_json_schema(_build_geojson(manifest), geojson_schema)
     validate_json_schema(_build_eudr_dds(manifest), dds_schema)
+
+
+def test_partial_enrichment_and_pool_payloads_match_openapi_formats() -> None:
+    from unittest.mock import patch
+
+    from treesight.billing.accounting import get_pool_status
+    from treesight.pipeline.enrichment.mosaic import _coords_to_bbox
+    from treesight.pipeline.enrichment.weather import fetch_weather
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    weather_response = SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {
+            "daily": {
+                "time": ["2026-12-01"],
+                "temperature_2m_mean": [None],
+                "precipitation_sum": [0.0],
+            }
+        },
+    )
+    with (
+        patch("treesight.pipeline.enrichment.weather.is_test_mode_enabled", return_value=False),
+        patch("treesight.pipeline.enrichment.weather.httpx.get", return_value=weather_response),
+    ):
+        weather_daily = fetch_weather(52.0, -0.5, "2026-12-01", "2026-12-01")
+    manifest = {
+        "bbox": _coords_to_bbox([[-0.5, 52.0], [-0.4, 52.1]]),
+        "weather_daily": weather_daily,
+        "ndvi_stats": [None, {"mean": 0.4}],
+        "ndvi_raster_paths": [None, "ndvi/frame-2.tif"],
+    }
+    validate_json_schema(
+        manifest,
+        _inline_schema_refs(spec, {"$ref": "#/components/schemas/EnrichmentManifest"}),
+        format_checker=FormatChecker(),
+    )
+
+    with (
+        patch("treesight.security.orgs.get_org", return_value={"members": []}),
+        patch(
+            "treesight.billing.accounting._now",
+            return_value=datetime(2026, 12, 16, 12, tzinfo=UTC),
+        ),
+    ):
+        pool_snapshot = get_pool_status("org-test")
+    validate_json_schema(
+        pool_snapshot,
+        spec["components"]["schemas"]["PoolSnapshot"],
+        format_checker=FormatChecker(),
+    )
 
 
 @pytest.mark.parametrize("status", ["502", "503"])
