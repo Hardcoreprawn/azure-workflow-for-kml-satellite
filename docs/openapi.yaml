@@ -2269,10 +2269,14 @@ components:
           type: number
         date_range_start:
           type: string
-          format: date
+          anyOf:
+            - format: date
+            - format: date-time
         date_range_end:
           type: string
-          format: date
+          anyOf:
+            - format: date
+            - format: date-time
         frame_count:
           type: integer
           minimum: 0
@@ -2281,11 +2285,15 @@ components:
           maxItems: 120
           items:
             type: object
-            required: [date, mean]
+            required: [mean]
             properties:
               date:
                 type: string
-                format: date
+                anyOf:
+                  - format: date
+                  - format: date-time
+              year:
+                type: number
               mean:
                 type: number
               min:
@@ -2301,9 +2309,9 @@ components:
               month_index:
                 type: integer
               temperature:
-                type: number
+                type: [number, "null"]
               precipitation:
-                type: number
+                type: [number, "null"]
             additionalProperties: true
       required: [ndvi_timeseries]
       additionalProperties: true
@@ -2896,7 +2904,7 @@ components:
           maximum: 90
         radius_m:
           type: number
-      oneOf:
+      anyOf:
         - required: [coordinates]
         - required: [lon, lat]
 

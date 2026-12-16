@@ -477,6 +477,76 @@ def test_partial_enrichment_and_pool_payloads_match_openapi_formats() -> None:
     )
 
 
+def test_analysis_openapi_accepts_timestamps_and_year_only_eudr_observations() -> None:
+    from treesight.analysis.prompts import build_eudr_prompt, build_timelapse_prompt
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    timelapse_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/timelapse-analysis"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    eudr_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/eudr-assessment"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    timestamp_request = {
+        "context": {
+            "date_range_start": "2024-01-01T00:00:00Z",
+            "date_range_end": "2024-12-31T23:59:59Z",
+            "ndvi_timeseries": [{"date": "2024-06-15T10:30:00Z", "mean": 0.6}],
+        }
+    }
+    year_only_eudr_request = {"context": {"ndvi_timeseries": [{"year": 2024, "mean": 0.6}]}}
+
+    validate_json_schema(timestamp_request, timelapse_schema, format_checker=FormatChecker())
+    validate_json_schema(year_only_eudr_request, eudr_schema, format_checker=FormatChecker())
+    assert build_timelapse_prompt(timestamp_request["context"])[0]
+    assert build_eudr_prompt(year_only_eudr_request["context"])[0] is not None
+
+
+def test_analysis_openapi_accepts_null_monthly_weather_measurements() -> None:
+    from treesight.analysis.prompts import build_timelapse_prompt
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/timelapse-analysis"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    request = {
+        "context": {
+            "ndvi_timeseries": [{"date": "2024-06-15", "mean": 0.6}],
+            "weather_timeseries": [{"month_index": 0, "temperature": None, "precipitation": None}],
+        }
+    }
+
+    validate_json_schema(request, schema, format_checker=FormatChecker())
+    assert build_timelapse_prompt(request["context"])[0]
+
+
+def test_coordinate_plot_openapi_matches_handler_alternatives() -> None:
+    from treesight.eudr.plots import validate_plot
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    request_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/convert-coordinates"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    plots = [
+        {"coordinates": [[0, 0], [1, 0], [0, 1]]},
+        {"lon": 1, "lat": 2},
+        {"coordinates": [[0, 0], [1, 0], [0, 1]], "lon": 1, "lat": 2},
+    ]
+
+    for index, plot in enumerate(plots):
+        assert isinstance(validate_plot(index, plot), dict)
+        validate_json_schema({"plots": [plot]}, request_schema)
+
+    invalid_plot = {"lon": 181, "lat": 2}
+    assert isinstance(validate_plot(0, invalid_plot), str)
+    with pytest.raises(ValidationError):
+        validate_json_schema({"plots": [invalid_plot]}, request_schema)
+
+
 @pytest.mark.parametrize("status", ["502", "503"])
 def test_upload_token_documents_storage_errors(status: str) -> None:
     spec = yaml.safe_load(OPENAPI.read_text())
