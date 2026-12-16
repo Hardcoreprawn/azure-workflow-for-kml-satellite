@@ -35,3 +35,9 @@ def test_local_host_env_keeps_task_scheduler_and_host_storage_separate() -> None
     assert env["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"].startswith("Endpoint=http://127.0.0.1:8080;")
     assert env["AzureWebJobsStorage"]
     assert "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type" not in env
+
+
+def test_infrastructure_does_not_override_host_json_durable_provider() -> None:
+    infrastructure = Path("infra/tofu/main.tf").read_text()
+
+    assert "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type" not in infrastructure

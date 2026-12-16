@@ -953,10 +953,6 @@ resource "azapi_resource" "function_app" {
               value = "~4"
             },
             {
-              name  = "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type"
-              value = "AzureStorage"
-            },
-            {
               name  = "KEY_VAULT_URI"
               value = azurerm_key_vault.main.vault_uri
             },
@@ -1092,10 +1088,6 @@ resource "azapi_resource" "function_app_orch" {
             {
               name  = "FUNCTIONS_EXTENSION_VERSION"
               value = "~4"
-            },
-            {
-              name  = "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type"
-              value = "AzureStorage"
             },
             {
               name  = "PIPELINE_ROLE"

@@ -366,8 +366,13 @@ endpoint ACLs without approved caller routes will block hosted access,
 including browser uploads and the runtime's Storage/CMK dependencies. CORS,
 SAS, RBAC and local/Azurite success do not establish network reachability.
 
-The current root still selects the AzureStorage Durable provider and the
-Table-backed rate limiter. It retains Blob read/write/delete diagnostics,
+The Function App settings no longer override the Python Durable provider with
+`AzureStorage`; `host.json` selects `azureManaged`. The OpenTofu root does not
+provision a DTS scheduler or set `DURABLE_TASK_SCHEDULER_CONNECTION_STRING`, so
+this is not a cloud-ready provider configuration. Do not apply or deploy it:
+the #1717 guards remain in force, and no cloud connection or runtime behavior
+has been tested. The Table-backed rate limiter and required Azure Storage
+consumers remain separate. The root retains Blob read/write/delete diagnostics,
 adds Queue and Table read/write/delete diagnostics, and sends Key Vault
 `AuditEvent` records to the existing Log Analytics workspace. Queue operations
 also have legacy Storage Analytics request logging enabled for read/write/delete
@@ -388,10 +393,10 @@ workflow-input override: remove the blocker only in a separately owner-reviewed
 change after approving viable browser, runtime, operator and service caller
 paths and collecting live allowed/denied access and audit-delivery evidence.
 Do not apply or deploy this offline baseline to Azure; it deliberately has no
-approved cloud caller configuration. Local/Azurite upload and pipeline code is
-unchanged by this tranche; the task-local pipeline gate remains required proof.
-This only provides offline coverage for #1683, #1684 and #1685; those issues
-remain open for viable caller paths and live network/log-delivery evidence.
+approved cloud caller configuration. The task-local DTS/Azurite pipeline gate
+does not prove live caller reachability or log delivery. This only provides
+offline coverage for #1683, #1684 and #1685; those issues remain open for viable
+caller paths and live network/log-delivery evidence.
 
 Local validation loop (no Azure):
 
