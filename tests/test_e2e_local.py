@@ -135,6 +135,25 @@ class TestBuildFuncHostEnv:
         env = runner.build_func_host_env({"AzureWebJobsScriptRoot": "/home/site/wwwroot"})
         assert env["AzureWebJobsScriptRoot"] == str(runner.REPO_ROOT)
 
+    def test_pins_pwd_to_repo_root(self):
+        env = runner.build_func_host_env({"PWD": "/workspace"})
+        assert env["PWD"] == str(runner.REPO_ROOT)
+
+    def test_host_start_requires_dts_connection_before_launch(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("DURABLE_TASK_SCHEDULER_CONNECTION_STRING", raising=False)
+        launch = MagicMock()
+        monkeypatch.setattr(runner.subprocess, "Popen", launch)
+
+        with pytest.raises(RuntimeError, match="DURABLE_TASK_SCHEDULER_CONNECTION_STRING"):
+            runner._start_role_host(
+                role="compute",
+                port=7071,
+                log_path=tmp_path / "host.log",
+                test_mode=True,
+            )
+
+        launch.assert_not_called()
+
     def test_forces_filesystem_secrets_storage(self):
         """The Functions host's blob-backed secrets repository resolves
         devstoreaccount1 straight to 127.0.0.1, ignoring AzureWebJobsStorage's

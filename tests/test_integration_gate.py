@@ -107,6 +107,17 @@ def test_pipeline_e2e_uses_managed_dts_scheduler() -> None:
     assert "--file docker-compose.dts-e2e.yml" in workflow
 
 
+@pytest.mark.parametrize("target", ["real-acquisition-check", "corpus-check"])
+def test_standalone_pipeline_runners_require_the_standard_dts_service(target: str) -> None:
+    makefile = MAKEFILE.read_text()
+    match = re.search(rf"^{target}:.*?(?=^\S)", makefile, re.MULTILINE | re.DOTALL)
+
+    assert match is not None, f"Missing Make target: {target}"
+    recipe = match.group(0)
+    assert "DURABLE_TASK_SCHEDULER_CONNECTION_STRING" in recipe
+    assert "durable-task-scheduler" in recipe
+
+
 def test_docker_storage_initializer_pins_blob_sdk_to_lockfile() -> None:
     source = (ROOT / "scripts/init_storage_docker.py").read_text()
     lockfile = (ROOT / "uv.lock").read_text()

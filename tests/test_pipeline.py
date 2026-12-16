@@ -155,6 +155,128 @@ class TestBuildPipelineSummary:
         )
         assert result["status"] == "partial_imagery"
 
+    def test_maximum_pipeline_summary_is_chunked_below_dts_payload_limit(self):
+        from treesight.pipeline.orchestrator import compact_pipeline_summary
+
+        aoi_count = 500
+        assets_per_aoi = 7
+        result_count = aoi_count * assets_per_aoi
+        metadata_results = [
+            {"metadata_path": f"metadata/run/aoi-{index}.json", "kml_archive_path": f"source/run/aoi-{index}.kmz"}
+            for index in range(aoi_count)
+        ]
+        imagery_outcomes = [
+            {
+                "state": "ready",
+                "order_id": f"order-{index}",
+                "scene_id": f"scene-{index}",
+                "provider": "stub",
+                "aoi_feature_name": f"aoi-{index // assets_per_aoi}",
+                "poll_count": 1,
+                "elapsed_seconds": 0.1,
+                "error": "",
+                "cloud_cover_pct": 0.0,
+                "acquisition_date": "2026-01-01",
+                "spatial_resolution_m": 10.0,
+                "asset_url": "https://example.test/a.tif",
+                "role": "data",
+                "collection": "s2",
+            }
+            for index in range(result_count)
+        ]
+        download_results = [
+            {
+                "order_id": f"order-{index}",
+                "scene_id": f"scene-{index}",
+                "provider": "stub",
+                "aoi_feature_name": f"aoi-{index // assets_per_aoi}",
+                "blob_path": f"imagery/raw/run/aoi-{index // assets_per_aoi}/scene-{index}.tif",
+                "adapter_blob_path": "",
+                "container": "kml-output",
+                "size_bytes": 1024,
+                "content_type": "image/tiff",
+                "download_duration_seconds": 0.1,
+                "retry_count": 0,
+                "state": "completed",
+                "error": "",
+            }
+            for index in range(result_count)
+        ]
+        post_process_results = [
+            {
+                "order_id": f"order-{index}",
+                "source_blob_path": download_results[index]["blob_path"],
+                "clipped_blob_path": f"imagery/framed/run/aoi-{index // assets_per_aoi}/scene-{index}.tif",
+                "container": "kml-output",
+                "clipped": True,
+                "reprojected": False,
+                "source_crs": "EPSG:4326",
+                "target_crs": "EPSG:4326",
+                "source_size_bytes": 1024,
+                "output_size_bytes": 1024,
+                "processing_duration_seconds": 0.1,
+                "state": "completed",
+                "error": "",
+                "clip_error": "",
+            }
+            for index in range(result_count)
+        ]
+        summary = build_pipeline_summary(
+            instance_id="run-500",
+            blob_name="maximum.kml",
+            blob_url="",
+            ingestion={
+                "feature_count": aoi_count,
+                "aoi_count": aoi_count,
+                "metadata_count": aoi_count,
+                "metadata_results": metadata_results,
+            },
+            acquisition={"ready_count": result_count, "imagery_outcomes": imagery_outcomes},
+            fulfilment={
+                "downloads_completed": result_count,
+                "downloads_succeeded": result_count,
+                "download_results": download_results,
+                "pp_completed": result_count,
+                "pp_clipped": result_count,
+                "post_process_results": post_process_results,
+            },
+        )
+        original_size = len(json.dumps(summary, separators=(",", ":"), default=str).encode())
+        assert original_size > 1_048_576
+
+        bounded, chunks = compact_pipeline_summary(summary)
+
+        bounded_size = len(json.dumps(bounded, separators=(",", ":"), default=str).encode())
+        assert bounded_size < 1_048_576
+        assert bounded["status"] == "completed"
+        assert "download_results" not in bounded
+        assert "post_process_results" not in bounded
+        assert "artifacts" not in bounded
+        assert chunks
+
+        restored = {field: [] for field in ("metadata_results", "imagery_outcomes", "download_results", "post_process_results")}
+        for chunk in chunks:
+            activity_input = {"instance_id": "run-500", **chunk}
+            assert len(json.dumps(activity_input, separators=(",", ":"), default=str).encode()) < 49_152
+            restored[chunk["field"]].extend(chunk["items"])
+        for field, expected in (
+            ("metadata_results", metadata_results),
+            ("imagery_outcomes", summary["imagery_outcomes"]),
+            ("download_results", download_results),
+            ("post_process_results", post_process_results),
+        ):
+            assert restored[field] == expected
+
+    def test_small_summary_stays_inline(self):
+        from treesight.pipeline.orchestrator import compact_pipeline_summary
+
+        summary = {"status": "completed", "download_results": [{"blob_path": "raw.tif"}], "artifacts": {}}
+
+        bounded, chunks = compact_pipeline_summary(summary)
+
+        assert bounded == summary
+        assert chunks == []
+
 
 class TestParseHistoryLimit:
     def test_valid_limit(self):

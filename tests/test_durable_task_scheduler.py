@@ -45,6 +45,9 @@ def test_standard_dev_stack_uses_dts_for_both_functions_hosts() -> None:
     scheduler_connection = "Endpoint=http://durable-task-scheduler:8080;TaskHub=DurableFunctionsHub;Authentication=None"
 
     assert services["durable-task-scheduler"]["image"].startswith("mcr.microsoft.com/dts/dts-emulator@sha256:")
+    assert services["durable-task-scheduler"]["ports"] == [
+        {"target": 8080, "published": "0", "host_ip": "127.0.0.1"}
+    ]
     for host_name in ("func", "orch"):
         host = services[host_name]
         assert host["environment"]["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"] == scheduler_connection
