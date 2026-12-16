@@ -120,6 +120,8 @@ jobs:
         with:
           tofu_version: "1.13.2"
           tofu_wrapper: false
+      - name: Validate retained infrastructure activation guard
+        run: make test-retained-infra
       - name: Validate isolated bootstrap contracts
         run: make test-bootstrap
       - name: Validate isolated foundation contracts and all mock phases

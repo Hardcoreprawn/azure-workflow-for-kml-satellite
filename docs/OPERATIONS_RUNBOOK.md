@@ -336,16 +336,62 @@ human review is still required before signing off #1379.
 
 ### Reset Mode (pipeline reset in progress)
 
-The checked-in deploy workflow has a release-safety `preflight` gate. This
-describes configuration, not verified live repository-variable or cloud state:
+The checked-in deploy workflow has a release-safety `preflight` gate, and the
+root OpenTofu configuration has a separate non-variable-gated activation
+precondition. This describes configuration, not verified live repository-variable
+or cloud state:
 
 - **Production is frozen.** Any `prd` target fails immediately at `preflight`.
    Removing this guard requires owner approval and current release evidence,
    including authenticated/authorized diagnostics and the acceptance gate in #708.
 - **Auto dev deploys are paused.** While the repo variable `DEPLOY_PAUSED=true`,
-  a merge to `main` (CI success → `workflow_run`) will not deploy into the
-  torn-down dev environment. Set `DEPLOY_PAUSED=false` to resume, or deploy
-  deliberately via `workflow_dispatch`.
+  a merge to `main` (CI success → `workflow_run`) skips the deploy workflow for
+  the torn-down dev environment. Setting `DEPLOY_PAUSED=false` or using
+  `workflow_dispatch` passes only this pause check; the #1717
+  connectivity-proof guard still fails before build. Direct root `tofu apply`
+  is also blocked by the root precondition. Cloud deployment remains blocked
+  until a separate owner-reviewed change approves viable caller routes and live
+  proof.
+
+### Retained legacy infrastructure security boundary (#1717)
+
+The retained root OpenTofu template now defaults its Storage and Key Vault
+network ACLs to deny, with no IP/subnet allow rules. Storage retains the
+provider's prior effective `AzureServices` platform-default bypass; this
+explicit value preserves that baseline, not a new caller allowlist. Key Vault
+uses `None`. The Storage bypass is not proof that the browser, runtime, deployer
+or other required callers can connect. This is intentionally an offline
+security baseline, not a viable connected deployment configuration. Public
+endpoint ACLs without approved caller routes will block hosted access,
+including browser uploads and the runtime's Storage/CMK dependencies. CORS,
+SAS, RBAC and local/Azurite success do not establish network reachability.
+
+The current root still selects the AzureStorage Durable provider and the
+Table-backed rate limiter. It retains Blob read/write/delete diagnostics,
+adds Queue and Table read/write/delete diagnostics, and sends Key Vault
+`AuditEvent` records to the existing Log Analytics workspace. Queue operations
+also have legacy Storage Analytics request logging enabled for read/write/delete
+with ten-day retention because Trivy `AZU-0057` checks that service-level
+configuration; modern diagnostic settings alone do not satisfy that rule.
+These settings add log ingestion/storage cost within the existing daily
+Log Analytics quota. The repository proves configuration only, not log delivery.
+Revisit the service inventory before retiring any binding; this change does not
+provision a File service or claim that File is unused.
+
+An unconditional precondition in the root-called activation module blocks an
+unmodified root `tofu apply` independently of the workflow gate. Its native
+OpenTofu plan test expects this failure, and the test target also asserts that a
+direct native `tofu apply` fails with the guard message. These controls use no
+Azure credentials or remote backend. The existing automatic-dev pause and
+production freeze also remain in force. There is no repository-variable or
+workflow-input override: remove the blocker only in a separately owner-reviewed
+change after approving viable browser, runtime, operator and service caller
+paths and collecting live allowed/denied access and audit-delivery evidence.
+Do not apply or deploy this offline baseline to Azure; it deliberately has no
+approved cloud caller configuration. Local/Azurite upload and pipeline code is
+unchanged by this tranche; the task-local pipeline gate remains required proof.
+This only provides offline coverage for #1683, #1684 and #1685; those issues
+remain open for viable caller paths and live network/log-delivery evidence.
 
 Local validation loop (no Azure):
 
@@ -456,9 +502,9 @@ with its authority, tenant, audience, and `REQUIRE_AUTH=true`, then run
 control and a member of a distinct organization for the wrong-org control. Keep
 tokens out of command arguments, logs, and committed files.
 
-Manual dev deployment remains possible; do not interpret the production freeze
-as disabling every cloud deployment. Confirm `DEPLOY_PAUSED` and target state
-before deploying. Guard removal is a reviewed change, not a routine reset command.
+Manual dev deployment is currently blocked by #1717 at both workflow preflight
+and root OpenTofu; do not bypass the guard by invoking `tofu apply` directly.
+Guard removal is a reviewed change, not a routine reset command.
 
 The 2026-09-16 audit found a stale, non-writable image-owned Python environment
 (#1521). A workspace-owned environment synchronized with
