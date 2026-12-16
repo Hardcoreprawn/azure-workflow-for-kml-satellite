@@ -30,6 +30,75 @@ def _resource(source: str, resource_type: str, name: str) -> str:
     return _block(source, f'resource "{resource_type}" "{name}"')
 
 
+def _defender_foundations(source: str) -> None:
+    for name, plan in (("discovery", "Discovery"), ("foundational_cspm", "FoundationalCspm")):
+        pricing = _resource(source, "azapi_update_resource", name)
+        assert re.search(r'type\s*=\s*"Microsoft.Security/pricings@2024-01-01"', pricing)
+        assert re.search(
+            rf'resource_id\s*=\s*"/subscriptions/\$\{{var.subscription_id\}}/providers/Microsoft.Security/pricings/{plan}"',
+            pricing,
+        )
+        body = _block(pricing, "body =", indent=2)
+        properties = _block(body, "properties =", indent=4)
+        assert re.fullmatch(r'\s*pricingTier\s*=\s*"Standard"\s*', properties)
+
+
+def test_defender_foundations_retain_exact_standard_only_arm_plans() -> None:
+    _defender_foundations((INFRA / "defender.tf").read_text())
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('pricingTier = "Standard"', 'pricingTier = "Free"'),
+        ("/pricings/Discovery", "/pricings/CloudPosture"),
+        ("/pricings/FoundationalCspm", "/pricings/CloudPosture"),
+    ],
+)
+def test_defender_foundations_reject_cost_or_coverage_changes(before: str, after: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    assert before in source
+    with pytest.raises(AssertionError):
+        _defender_foundations(source.replace(before, after))
+
+
+def test_defender_workload_pricing_preserves_paid_coverage_and_free_unused_plans() -> None:
+    source = (INFRA / "defender.tf").read_text()
+    actual = {}
+    for match in re.finditer(
+        r'^resource "azurerm_security_center_subscription_pricing" "([^"]+)"', source, re.MULTILINE
+    ):
+        pricing = _resource(source, "azurerm_security_center_subscription_pricing", match.group(1))
+        plan = re.search(r'resource_type\s*=\s*"([^"]+)"', pricing)
+        tier = re.search(r'tier\s*=\s*"([^"]+)"', pricing)
+        subplan = re.search(r'subplan\s*=\s*"([^"]+)"', pricing)
+        assert plan is not None and tier is not None
+        assert plan.group(1) not in actual
+        actual[plan.group(1)] = (tier.group(1), subplan.group(1) if subplan else None)
+    expected = dict.fromkeys(
+        (
+            "VirtualMachines",
+            "SqlServers",
+            "SqlServerVirtualMachines",
+            "KubernetesService",
+            "ContainerRegistry",
+            "Arm",
+            "Dns",
+            "OpenSourceRelationalDatabases",
+            "Containers",
+            "CosmosDbs",
+            "Api",
+        ),
+        ("Free", None),
+    )
+    expected.update(
+        AppServices=("Standard", None),
+        StorageAccounts=("Standard", "PerTransaction"),
+        KeyVaults=("Standard", "PerTransaction"),
+    )
+    assert actual == expected
+
+
 def _storage_network_policy(source: str) -> None:
     storage = _resource(source, "azurerm_storage_account", "main")
     rules = _block(storage, "network_rules", indent=2)
