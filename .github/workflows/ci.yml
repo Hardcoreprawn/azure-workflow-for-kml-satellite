@@ -177,6 +177,9 @@ jobs:
           jq --version
       # Canonical test command lives in the Makefile (matches local `make test`).
       - run: make test
+      # Node is already provided by the digest-pinned dev image for pyright.
+      - name: Website JavaScript tests
+        run: make test-js
       # Changed-lines coverage is shared with local `make check`.
       - name: Changed-lines coverage (required gate)
         if: github.event_name == 'pull_request'
