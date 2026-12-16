@@ -1,5 +1,5 @@
 locals {
-  name_suffix               = "${var.project_code}-${var.environment}"
+  name_suffix = "${var.project_code}-${var.environment}"
 
   names = {
     resource_group             = "rg-${local.name_suffix}"

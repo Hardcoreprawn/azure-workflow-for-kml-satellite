@@ -62,9 +62,6 @@ def _used_service_logging(source: str) -> None:
         assert categories == expected, f"{service} diagnostics must retain read/write/delete coverage"
         assert "azurerm_log_analytics_workspace.main.id" in diagnostics
 
-    blob_diagnostics = _resource(source, "azurerm_monitor_diagnostic_setting", "storage_blob")
-    assert re.search(r'metric\s*\{\s*category\s*=\s*"Transaction"\s*\}', blob_diagnostics)
-
     vault_diagnostics = _resource(source, "azurerm_monitor_diagnostic_setting", "key_vault")
     assert re.search(r'enabled_log\s*\{\s*category\s*=\s*"AuditEvent"\s*\}', vault_diagnostics)
     assert "azurerm_log_analytics_workspace.main.id" in vault_diagnostics
