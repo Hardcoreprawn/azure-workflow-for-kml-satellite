@@ -883,8 +883,12 @@ Operational checks:
    Without those settings, APIs fall back to Durable history + stale-run
    classification only.
 
-If startup evidence is missing, query for `logger=function_app` first to confirm
-the startup logging installer ran before config validation and rate-limiter setup.
+In both entrypoints, source ordering places configured logging before config
+validation and rate-limiter setup; it does not emit an unconditional startup-success
+record. Inspect available startup diagnostics for actual validation failures or
+rate-limiter warnings (`logger=function_app` or `logger=function_app_orch`).
+Absence of warnings is not proof of healthy startup: use readiness checks,
+registered-function evidence and an authenticated journey.
 Both Function Apps initialise the active Table-backed rate limiters; the retired
 demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings have been
 removed. This does not change host/Durable storage or its permissions.
