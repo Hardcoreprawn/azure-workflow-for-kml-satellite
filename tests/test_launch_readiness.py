@@ -38,7 +38,7 @@ import pytest
 import yaml
 from coverage import CoverageData
 
-from scripts.backlog_autopilot import IssueCandidate, select_issues
+from scripts.backlog_autopilot import AgentPrCapacity, IssueCandidate, select_issues
 from scripts.backlog_autopilot import main as backlog_autopilot_main
 from scripts.pr_watchdog import PRSummary, ReviewThread, _process_pr, render_comment, should_auto_promote
 from treesight.security.url import csp_token_matches_host as _csp_token_matches_host
@@ -1038,6 +1038,15 @@ class TestDeployWorkflowSettings:
             "deploy-marker-infra-failure job must only run when deploy-infra itself failed"
         )
         assert "outcome: failure" in body, "deploy-marker-infra-failure job must record outcome: failure"
+
+
+def test_ci_runs_javascript_tests() -> None:
+    workflow = yaml.safe_load(CI_YML.read_text())
+    steps = workflow["jobs"]["test"]["steps"]
+    python_tests = next(index for index, step in enumerate(steps) if step.get("run") == "make test")
+    javascript_tests = next(index for index, step in enumerate(steps) if step.get("run") == "make test-js")
+
+    assert python_tests < javascript_tests
 
 
 @pytest.mark.parametrize(
@@ -2198,13 +2207,52 @@ class TestAgentDeliveryContracts:
                 "2026-09-17",
             ],
         )
-        monkeypatch.setattr("scripts.backlog_autopilot.count_open_copilot_prs", lambda **_kwargs: 3)
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot.load_open_agent_pr_capacity",
+            lambda **_kwargs: AgentPrCapacity(work=5, ba_docs=0),
+        )
         monkeypatch.setattr(
             "scripts.backlog_autopilot.load_open_issues",
             lambda **_kwargs: pytest.fail("WIP gate must run before issue loading"),
         )
 
         assert backlog_autopilot_main() == 0
+
+    def test_autopilot_clamps_dispatch_to_remaining_work_slots(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "backlog_autopilot",
+                "--owner",
+                "o",
+                "--repo",
+                "r",
+                "--monthly-budget-usd",
+                "1000",
+                "--month-spend-used-usd",
+                "0",
+                "--max-new-assignments",
+                "2",
+                "--dry-run",
+            ],
+        )
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot.load_open_agent_pr_capacity",
+            lambda **_kwargs: AgentPrCapacity(work=4, ba_docs=0),
+        )
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot.load_open_issues",
+            lambda **_kwargs: [self.issue(1, {"moscow:must"}), self.issue(2, {"moscow:must"})],
+        )
+        monkeypatch.setattr("scripts.backlog_autopilot.load_open_pr_linked_issues", lambda **_kwargs: set())
+
+        assert backlog_autopilot_main() == 0
+        output = capsys.readouterr().out
+        assert "- #1 Issue 1" in output
+        assert "- #2 Issue 2" not in output
 
     def test_autopilot_dry_run_selects_without_assignment(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -2227,7 +2275,10 @@ class TestAgentDeliveryContracts:
                 "--dry-run",
             ],
         )
-        monkeypatch.setattr("scripts.backlog_autopilot.count_open_copilot_prs", lambda **_kwargs: 0)
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot.load_open_agent_pr_capacity",
+            lambda **_kwargs: AgentPrCapacity(work=0, ba_docs=0),
+        )
         monkeypatch.setattr(
             "scripts.backlog_autopilot.load_open_issues",
             lambda **_kwargs: [self.issue(1, {"moscow:must"})],

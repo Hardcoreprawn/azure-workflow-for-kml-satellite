@@ -1,5 +1,15 @@
 # User Journeys — Golden Paths by Persona
 
+> **Retained-surface journey reference (reviewed 2026-12-16):**
+> Conservation and agriculture sections describe retained surfaces and regression
+> context, not an active multi-vertical launch plan.
+> [Roadmap — Direction](ROADMAP.md#direction) governs EUDR-first delivery;
+> conservation is mothballed and agriculture is deferred. Historical gap/status
+> notes below are not a current implementation inventory. Use the
+> [EUDR inventory](EUDR_USER_JOURNEYS.md#current-implementation-inventory) for
+> current capability distinctions and the [runbook](OPERATIONS_RUNBOOK.md#workflow-evidence)
+> for release proof; a journey description is not scientific or legal certification.
+
 **Purpose:** For each of the three personas in
 [PERSONA_DEEP_DIVE.md](PERSONA_DEEP_DIVE.md), define the single most
 important journey — first landing to a completed, exportable analysis —

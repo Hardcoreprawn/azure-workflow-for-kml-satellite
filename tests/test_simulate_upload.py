@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -117,3 +119,42 @@ def test_fire_event_grid_honours_func_base_override(monkeypatch: pytest.MonkeyPa
     )
 
     assert captured["url"] == "http://orch:80/runtime/webhooks/eventgrid"
+
+
+def test_upload_kmz_uses_kmz_content_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = MagicMock()
+    container = MagicMock()
+    container.exists.return_value = True
+    blob = MagicMock()
+    service.get_container_client.return_value = container
+    service.get_blob_client.return_value = blob
+    monkeypatch.setattr(simulate_upload.BlobServiceClient, "from_connection_string", lambda *_: service)
+    fixture = Path(__file__).parent / "fixtures" / "medium_50.kmz"
+
+    simulate_upload.upload_kml(fixture, "kml-input")
+
+    assert blob.upload_blob.call_args.kwargs["content_settings"].content_type == "application/vnd.google-earth.kmz"
+
+
+def test_fire_event_grid_marks_kmz_content_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_post(_url: str, **kwargs: object) -> _DummyResponse:
+        captured["json"] = kwargs.get("json")
+        return _DummyResponse(202, "accepted")
+
+    monkeypatch.setattr(simulate_upload.httpx, "post", _fake_post)
+    simulate_upload.fire_event_grid(
+        blob_url="http://127.0.0.1:10000/devstoreaccount1/kml-input/parcel.kmz",
+        blob_name="parcel.kmz",
+        content_length=123,
+        container="kml-input",
+    )
+
+    payload = captured["json"]
+    assert isinstance(payload, list)
+    event = payload[0]
+    assert isinstance(event, dict)
+    data = event["data"]
+    assert isinstance(data, dict)
+    assert data["contentType"] == "application/vnd.google-earth.kmz"

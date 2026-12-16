@@ -11,10 +11,12 @@ import builtins
 import json
 import subprocess
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -277,22 +279,27 @@ class TestRepresentativeScenario:
         monkeypatch.setattr(runner, "start_func_host", lambda **kwargs: host)
         monkeypatch.setattr(runner, "stop_func_host", stop)
         monkeypatch.setattr(runner, "wait_for_func_host", lambda **kwargs: None)
-        run_case = MagicMock(
-            side_effect=[
-                {"status": "Failed", "instanceId": "failed"},
-                {"status": "Succeeded", "instanceId": "ok-1"},
-                {"status": "Succeeded", "instanceId": "ok-2"},
-            ]
-        )
+        matrix = runner.build_representative_case_matrix()
+        first_case_id = matrix[0]["caseId"]
+
+        def fake_run_case(case, **_kwargs):
+            status = "Failed" if case["caseId"] == first_case_id else "Succeeded"
+            return {"status": status, "instanceId": case["caseId"]}
+
+        run_case = MagicMock(side_effect=fake_run_case)
         monkeypatch.setattr(runner, "_run_single_case", run_case)
         summary = runner.run_scenario("representative", dry_run_matrix=False, timeout=17, interval=0.1)
-        assert summary["totals"] == {"succeeded": 2, "failed": 1, "dryRun": 0}
-        assert run_case.call_count == 3
-        assert run_case.call_args.kwargs == {"timeout": 17, "interval": 0.1}
+        assert summary["totals"] == {"succeeded": len(matrix) - 1, "failed": 1, "dryRun": 0}
+        assert run_case.call_count == len(matrix)
         stop.assert_called_once_with(host)
         output = capsys.readouterr().out
-        assert "[1/3] rep-001-single-upload: Failed (passed=0 failed=1 remaining=2)" in output
-        assert "[3/3] rep-003-alt-container: Succeeded (passed=2 failed=1 remaining=0)" in output
+        assert (
+            f"[1/{len(matrix)}] rep-001-sample-kml: Failed (passed=0 failed=1 remaining={len(matrix) - 1})"
+        ) in output
+        assert (
+            f"[{len(matrix)}/{len(matrix)}] rep-011-high-vertex-kml: Succeeded "
+            f"(passed={len(matrix) - 1} failed=1 remaining=0)"
+        ) in output
 
     def test_dry_run_never_starts_host(self, monkeypatch):
         host = MagicMock(side_effect=AssertionError("dry run started host"))
@@ -316,45 +323,96 @@ class TestRepresentativeScenario:
     def test_representative_case_matrix_uses_stable_case_ids(self):
         matrix = runner.build_representative_case_matrix()
         assert [case["caseId"] for case in matrix] == [
-            "rep-001-single-upload",
-            "rep-002-repeat-upload",
-            "rep-003-alt-container",
+            "rep-001-sample-kml",
+            "rep-002-adjacent-polygons",
+            "rep-003-five-polygons",
+            "rep-004-vineyard-multi-feature",
+            "rep-005-polygon-with-hole",
+            "rep-006-multipolygon-placemark",
+            "rep-007-many-parcels-kml",
+            "rep-008-many-parcels-kmz",
+            "rep-009-portfolio-kml",
+            "rep-010-portfolio-kmz",
+            "rep-011-high-vertex-kml",
         ]
 
     def test_run_scenario_dry_run_tracks_each_case_and_totals(self):
         summary = runner.run_scenario("representative", dry_run_matrix=True)
+        expected = runner.build_representative_case_matrix()
         assert summary["scenario"] == "representative"
-        assert summary["totalCases"] == 3
-        assert summary["cases"] == [
-            {
-                "caseId": "rep-001-single-upload",
-                "container": runner.DEFAULT_CONTAINER,
-                "inputPath": str(runner.REPO_ROOT / "tests" / "fixtures" / "sample.kml"),
-                "status": "DryRun",
-                "instanceId": None,
-                "runtimeStatus": None,
-                "error": None,
-            },
-            {
-                "caseId": "rep-002-repeat-upload",
-                "container": runner.DEFAULT_CONTAINER,
-                "inputPath": str(runner.REPO_ROOT / "tests" / "fixtures" / "sample.kml"),
-                "status": "DryRun",
-                "instanceId": None,
-                "runtimeStatus": None,
-                "error": None,
-            },
-            {
-                "caseId": "rep-003-alt-container",
-                "container": f"rep-alt-{runner.DEFAULT_CONTAINER}",
-                "inputPath": str(runner.REPO_ROOT / "tests" / "fixtures" / "sample.kml"),
-                "status": "DryRun",
-                "instanceId": None,
-                "runtimeStatus": None,
-                "error": None,
-            },
-        ]
-        assert summary["totals"] == {"succeeded": 0, "failed": 0, "dryRun": 3}
+        assert summary["totalCases"] == len(expected)
+        assert [case["caseId"] for case in summary["cases"]] == [case["caseId"] for case in expected]
+        assert all(case["status"] == "DryRun" for case in summary["cases"])
+        assert all(case["instanceId"] is None for case in summary["cases"])
+        assert summary["totals"] == {"succeeded": 0, "failed": 0, "dryRun": len(expected)}
+
+    def test_representative_dry_run_profiles_mixed_inputs_for_five_synthetic_users(self):
+        from treesight.constants import MAX_FEATURES_PER_KML, MAX_KML_FILE_SIZE_BYTES, MAX_KMZ_DECOMPRESSED_BYTES
+
+        first = runner.run_scenario("representative", dry_run_matrix=True, users=5)
+        second = runner.run_scenario("representative", dry_run_matrix=True, users=5)
+
+        assert first["totalCases"] >= 10
+        assert first["cases"] == second["cases"]
+        assert first["users"] == 5
+        assert first["totals"]["dryRun"] == first["totalCases"]
+        assert {Path(case["inputPath"]).suffix.lower() for case in first["cases"]} == {".kml", ".kmz"}
+        owners = [case["syntheticUserId"] for case in first["cases"]]
+        assert set(owners) == {f"synthetic-user-{index:03d}" for index in range(1, 6)}
+        assert all(owners[index] == f"synthetic-user-{index % 5 + 1:03d}" for index in range(len(owners)))
+        assert all(owners.count(owner) >= 2 for owner in set(owners))
+        assert sum(case["aoiCount"] > 1 for case in first["cases"]) >= 4
+        assert any(case["aoiCount"] > 1 and case["inputPath"].endswith(".kmz") for case in first["cases"])
+
+        for case in first["cases"]:
+            assert case["rawBytes"] == Path(case["inputPath"]).stat().st_size
+            assert case["rawBytes"] <= MAX_KML_FILE_SIZE_BYTES
+            assert case["decompressedBytes"] >= case["rawBytes"]
+            assert case["decompressedBytes"] <= MAX_KMZ_DECOMPRESSED_BYTES
+            assert case["aoiCount"] > 0
+            assert case["placemarkAoiCount"] == case["aoiCount"]
+            assert case["aoiCount"] <= MAX_FEATURES_PER_KML
+            assert case["polygonPartCount"] >= case["aoiCount"]
+            assert case["holeCount"] >= 0
+            assert case["vertexCount"] >= case["aoiCount"] * 3
+
+        profiles = {case["profile"]: case for case in first["cases"]}
+        assert profiles["many-ordinary-parcel"]["aoiCount"] >= 50
+        assert profiles["high-vertex"]["vertexCount"] >= 2_000
+        assert profiles["multipart"]["polygonPartCount"] > profiles["multipart"]["aoiCount"]
+        assert profiles["with-holes"]["holeCount"] > 0
+        assert first["pipelineContext"]["targetIssue"].endswith("/issues/1726")
+        assert first["pipelineContext"]["targetAdr"].endswith("/docs/adr/0009-unified-bounded-kml-ingestion.md")
+        assert first["pipelineContext"]["documentationPr"].endswith("/pull/1733")
+        assert "do not prove bounded streaming" in first["pipelineContext"]["scopeNote"]
+
+    def test_representative_cli_reports_configured_owners_and_concurrency(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "e2e_local.py",
+                "--scenario",
+                "representative",
+                "--users",
+                "5",
+                "--execution",
+                "parallel",
+                "--concurrency",
+                "3",
+                "--dry-run-matrix",
+            ],
+        )
+
+        runner.main()
+
+        summary = json.loads(capsys.readouterr().out.split("Scenario summary:\n", 1)[1])
+        assert summary["totalCases"] >= 10
+        assert summary["users"] == 5
+        assert summary["execution"] == "parallel"
+        assert summary["concurrency"] == 3
+        assert all(case["syntheticUserId"].startswith("synthetic-user-") for case in summary["cases"])
+        assert all(case["rawBytes"] > 0 and case["decompressedBytes"] >= case["rawBytes"] for case in summary["cases"])
+        assert summary["totals"]["dryRun"] == summary["totalCases"]
 
     def test_run_scenario_raises_for_unknown_scenario(self):
         with pytest.raises(ValueError, match="Unknown scenario"):
@@ -372,12 +430,13 @@ class TestFixtureManifest:
         manifest.write_text(
             json.dumps(
                 {
-                    "schemaVersion": 1,
+                    "schemaVersion": 2,
                     "cases": [
                         {
                             "caseId": "limit",
                             "inputPath": fixture.name,
                             "container": "alternate-input",
+                            "profile": "normal",
                             "expectedStatus": "Succeeded",
                         }
                     ],
@@ -402,10 +461,11 @@ class TestFixtureManifest:
             "caseId": "field-001",
             "inputPath": fixture.name,
             "container": "kml-output" if defect == "container" else "kml-input",
+            "profile": "normal",
             "expectedStatus": "Succeeded",
         }
         manifest = tmp_path / "catalogue.json"
-        manifest.write_text(json.dumps({"schemaVersion": 1, "cases": [case]}))
+        manifest.write_text(json.dumps({"schemaVersion": 2, "cases": [case]}))
         host = MagicMock(side_effect=AssertionError("invalid catalogue started host"))
         monkeypatch.setattr(runner, "start_func_host", host)
 
@@ -424,11 +484,12 @@ class TestFixtureManifest:
                     "caseId": directory,
                     "inputPath": f"{directory}/field.kml",
                     "container": "kml-input",
+                    "profile": "normal",
                     "expectedStatus": "Succeeded",
                 }
             )
         manifest = tmp_path / "catalogue.json"
-        manifest.write_text(json.dumps({"schemaVersion": 1, "cases": cases}))
+        manifest.write_text(json.dumps({"schemaVersion": 2, "cases": cases}))
         host = MagicMock(side_effect=AssertionError("invalid catalogue started host"))
         monkeypatch.setattr(runner, "start_func_host", host)
 
@@ -443,12 +504,13 @@ class TestFixtureManifest:
         manifest.write_text(
             json.dumps(
                 {
-                    "schemaVersion": 1,
+                    "schemaVersion": 2,
                     "cases": [
                         {
                             "caseId": "field-001",
                             "inputPath": "field.kml",
                             "container": "kml-input",
+                            "profile": "normal",
                             "expectedStatus": "Succeeded",
                         }
                     ],
@@ -458,7 +520,15 @@ class TestFixtureManifest:
 
         cases = runner.build_representative_case_matrix(manifest)
 
-        assert cases == [{"caseId": "field-001", "inputPath": str(fixture), "container": "kml-input"}]
+        assert cases == [
+            {
+                "caseId": "field-001",
+                "inputPath": str(fixture),
+                "container": "kml-input",
+                "profile": "normal",
+                "syntheticUserId": "synthetic-user-001",
+            }
+        ]
 
     @pytest.mark.parametrize(
         "defect", ["empty", "duplicate", "missing", "unsupported-outcome", "version", "unknown-field"]
@@ -470,9 +540,10 @@ class TestFixtureManifest:
             "caseId": "field-001",
             "inputPath": "field.kml",
             "container": "kml-input",
+            "profile": "normal",
             "expectedStatus": "Succeeded",
         }
-        payload = {"schemaVersion": 1, "cases": [case]}
+        payload = {"schemaVersion": 2, "cases": [case]}
         if defect == "empty":
             payload["cases"] = []
         elif defect == "duplicate":
@@ -482,7 +553,7 @@ class TestFixtureManifest:
         elif defect == "unsupported-outcome":
             case["expectedStatus"] = "Failed"
         elif defect == "version":
-            payload["schemaVersion"] = 2
+            payload["schemaVersion"] = 1
         else:
             case["expectdStatus"] = "Succeeded"
         manifest = tmp_path / "catalogue.json"
@@ -496,17 +567,21 @@ class TestFixtureManifest:
 
     def test_cli_loads_external_catalogue_in_parallel_dry_run(self, monkeypatch, tmp_path, capsys):
         fixture = tmp_path / "external.kmz"
-        fixture.write_bytes(b"fixture")
+        archive = BytesIO()
+        with ZipFile(archive, "w", compression=ZIP_DEFLATED) as zipped:
+            zipped.writestr("doc.kml", (Path(__file__).parent / "fixtures" / "sample.kml").read_bytes())
+        fixture.write_bytes(archive.getvalue())
         manifest = tmp_path / "catalogue.json"
         manifest.write_text(
             json.dumps(
                 {
-                    "schemaVersion": 1,
+                    "schemaVersion": 2,
                     "cases": [
                         {
                             "caseId": "external-case",
                             "inputPath": "external.kmz",
                             "container": "kml-input",
+                            "profile": "normal",
                             "expectedStatus": "Succeeded",
                         }
                     ],
@@ -542,14 +617,15 @@ class TestExecutionMode:
         monkeypatch.setattr(runner, "wait_for_func_host", lambda **kwargs: None)
 
         def run_case(case, **kwargs):
-            if case == matrix[0]:
+            if case["caseId"] == matrix[0]["caseId"]:
                 assert release_first.wait(timeout=5), "first case blocked completion reporting"
             return {"caseId": case["caseId"], "status": "Succeeded"}
 
         def report(message, **kwargs):
             builtins.print(message, **kwargs)
-            if "rep-002-repeat-upload: Succeeded" in message:
-                assert "passed=1 failed=0 remaining=2" in message
+            second_case_id = matrix[1]["caseId"]
+            if f"{second_case_id}: Succeeded" in message:
+                assert f"passed=1 failed=0 remaining={len(matrix) - 1}" in message
                 assert kwargs["flush"] is True
                 release_first.set()
 
@@ -558,12 +634,13 @@ class TestExecutionMode:
         summary = runner.run_scenario("representative", dry_run_matrix=False, execution="parallel", concurrency=2)
 
         output = capsys.readouterr().out
-        assert output.index("rep-002-repeat-upload: Succeeded") < output.index("rep-001-single-upload: Succeeded")
+        assert output.index(f"{matrix[1]['caseId']}: Succeeded") < output.index(f"{matrix[0]['caseId']}: Succeeded")
         assert [case["caseId"] for case in summary["cases"]] == [case["caseId"] for case in matrix]
 
-    @pytest.mark.parametrize("scenario,expected", [("representative", 3), ("single", 1)])
-    def test_parallel_clamps_workers_to_case_count(self, scenario, expected):
+    @pytest.mark.parametrize("scenario", ["representative", "single"])
+    def test_parallel_clamps_workers_to_case_count(self, scenario):
         summary = runner.run_scenario(scenario, dry_run_matrix=True, execution="parallel", concurrency=99)
+        expected = len(runner.build_representative_case_matrix()) if scenario == "representative" else 1
         assert summary["concurrency"] == expected
 
     def test_parallel_overlaps_cases_with_bounded_concurrency_and_retains_failures(self, monkeypatch):
@@ -581,18 +658,19 @@ class TestExecutionMode:
             with lock:
                 active["count"] += 1
                 active["peak"] = max(active["peak"], active["count"])
-            if case != matrix[-1]:
+            if case["caseId"] != matrix[-1]["caseId"]:
                 rendezvous.wait()
             with lock:
                 active["count"] -= 1
-            return {"caseId": case["caseId"], "status": "Failed" if case == matrix[0] else "Succeeded"}
+            status = "Failed" if case["caseId"] == matrix[0]["caseId"] else "Succeeded"
+            return {"caseId": case["caseId"], "status": status}
 
         monkeypatch.setattr(runner, "_run_single_case", run_case)
         summary = runner.run_scenario("representative", dry_run_matrix=False, execution="parallel", concurrency=2)
 
         assert active == {"count": 0, "peak": 2}
         assert [case["caseId"] for case in summary["cases"]] == [case["caseId"] for case in matrix]
-        assert summary["totals"] == {"succeeded": 2, "failed": 1, "dryRun": 0}
+        assert summary["totals"] == {"succeeded": len(matrix) - 1, "failed": 1, "dryRun": 0}
         assert summary["execution"] == "parallel"
         assert summary["concurrency"] == 2
         assert summary["elapsedSeconds"] >= 0
@@ -604,6 +682,13 @@ class TestExecutionMode:
         monkeypatch.setattr(runner, "start_func_host", host)
         with pytest.raises(ValueError):
             runner.run_scenario("representative", dry_run_matrix=False, execution=execution, concurrency=concurrency)
+        host.assert_not_called()
+
+    def test_nonpositive_synthetic_user_count_is_rejected_before_starting_host(self, monkeypatch):
+        host = MagicMock()
+        monkeypatch.setattr(runner, "start_func_host", host)
+        with pytest.raises(ValueError, match="users must be positive"):
+            runner.run_scenario("representative", dry_run_matrix=False, users=0)
         host.assert_not_called()
 
     def test_cli_parallel_dry_run_reports_effective_concurrency(self, monkeypatch, capsys):
@@ -624,7 +709,7 @@ class TestExecutionMode:
         summary = json.loads(capsys.readouterr().out.split("Scenario summary:\n", 1)[1])
         assert summary["execution"] == "parallel"
         assert summary["concurrency"] == 2
-        assert summary["totals"]["dryRun"] == 3
+        assert summary["totals"]["dryRun"] == len(runner.build_representative_case_matrix())
 
     def test_serial_dry_run_uses_one_worker(self):
         summary = runner.run_scenario("representative", dry_run_matrix=True, execution="serial", concurrency=3)
@@ -738,6 +823,7 @@ class TestScenarioCommand:
                 dry_run_matrix=False,
                 execution="serial",
                 concurrency=runner.E2E_DEFAULT_CONCURRENCY,
+                users=runner.DEFAULT_SYNTHETIC_USERS,
                 manifest=None,
                 orchestration_timeout_seconds=17,
                 poll_interval_seconds=0.1,
@@ -747,9 +833,9 @@ class TestScenarioCommand:
             "scenario": "representative",
             "totalCases": 3,
             "cases": [
-                {"caseId": "rep-001-single-upload", "status": "Failed", "instanceId": "failed-instance"},
-                {"caseId": "rep-002-repeat-upload", "status": "Succeeded", "instanceId": "second-instance"},
-                {"caseId": "rep-003-alt-container", "status": "Succeeded", "instanceId": "third-instance"},
+                {"caseId": "rep-001-sample-kml", "status": "Failed", "instanceId": "failed-instance"},
+                {"caseId": "rep-002-adjacent-polygons", "status": "Succeeded", "instanceId": "second-instance"},
+                {"caseId": "rep-003-five-polygons", "status": "Succeeded", "instanceId": "third-instance"},
             ],
             "totals": {"succeeded": 2, "failed": 1, "dryRun": 0},
         }
@@ -768,6 +854,7 @@ class TestScenarioCommand:
             execution="serial",
             concurrency=runner.E2E_DEFAULT_CONCURRENCY,
             manifest=None,
+            users=runner.DEFAULT_SYNTHETIC_USERS,
         )
 
     def test_dry_run_preserves_proof_without_starting_host(self, monkeypatch, tmp_path: Path, capsys):
@@ -783,6 +870,7 @@ class TestScenarioCommand:
                 dry_run_matrix=True,
                 execution="serial",
                 concurrency=runner.E2E_DEFAULT_CONCURRENCY,
+                users=runner.DEFAULT_SYNTHETIC_USERS,
                 manifest=None,
                 orchestration_timeout_seconds=17,
                 poll_interval_seconds=0.1,
@@ -797,7 +885,11 @@ class TestScenarioCommand:
         assert result_path.read_text() == previous_proof
         output = capsys.readouterr().out
         summary = json.loads(output.split("Scenario summary:\n", 1)[1])
-        assert summary["totals"] == {"succeeded": 0, "failed": 0, "dryRun": 3}
+        assert summary["totals"] == {
+            "succeeded": 0,
+            "failed": 0,
+            "dryRun": len(runner.build_representative_case_matrix()),
+        }
         assert "PASS" not in output
 
     def test_default_single_command_preserves_proof_format(self, monkeypatch, tmp_path: Path):

@@ -1146,6 +1146,12 @@ This is the honest number.
 
 ## 10. Dual Pricing Model
 
+> **Historical pricing research (reviewed 2026-12-16):**
+> The quotations and tier tables below preserve the original pricing rationale;
+> they are not current commercial policy or billing implementation instructions.
+> [Roadmap — Direction](ROADMAP.md#direction) governs the EUDR-first, per-org
+> commercial direction.
+
 ### 10.1 The Decision: Offer Both Tiers
 
 The user's direction: "We can do both the £19/15 + extras, or the £49/45 + cheaper extras."
@@ -1340,6 +1346,14 @@ These ratios make the price defence trivially easy: "Canopex costs less than one
 ---
 
 ## 12. Recommendations — Updated
+
+> **Historical recommendations (reviewed 2026-12-16):**
+> Preserve these persona findings and earlier recommendations as research, not a
+> current priority order, launch plan or missing-feature inventory.
+> [Roadmap — Direction](ROADMAP.md#direction) now governs EUDR-first delivery;
+> conservation is mothballed and agriculture is deferred. Use the
+> [current EUDR implementation inventory](EUDR_USER_JOURNEYS.md#current-implementation-inventory)
+> before proposing work; satellite screening is not legal certification.
 
 ### 12.1 Persona Priority (Unchanged, Now Evidence-Backed by §7–§8)
 

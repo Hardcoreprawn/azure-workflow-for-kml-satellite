@@ -17,7 +17,7 @@ Usage:
   # or directly:
   uv run python scripts/e2e_local.py
   uv run python scripts/e2e_local.py --scenario representative
-  uv run python scripts/e2e_local.py --scenario representative --dry-run-matrix
+  uv run python scripts/e2e_local.py --scenario representative --users 5 --dry-run-matrix
 """
 
 from __future__ import annotations
@@ -33,14 +33,14 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 from _azurite import AZURITE_CONN_STR
 from local_durable import fetch_poll_status as _fetch_poll_status
 from local_durable import validate_local_host
 from pydantic import BaseModel, ConfigDict, Field
-from simulate_upload import DEFAULT_CONTAINER, fire_event_grid, upload_kml
+from simulate_upload import DEFAULT_CONTAINER, fire_event_grid, input_content_type, upload_kml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -61,8 +61,23 @@ E2E_RESULT_PATH = REPO_ROOT / ".e2e-local-result.json"
 _TERMINAL_STATUSES = frozenset({"Completed", "Failed", "Canceled", "Terminated"})
 _REPRESENTATIVE_SCENARIO = "representative"
 _DEFAULT_SCENARIO = "single"
+DEFAULT_SYNTHETIC_USERS = 5
 DEFAULT_POLL_INTERVAL_SECONDS = 3.0
 DEFAULT_ORCH_TIMEOUT_SECONDS = 600.0
+_REPRESENTATIVE_PIPELINE_CONTEXT = {
+    "currentPath": "e2e_local -> simulate_upload -> Event Grid -> Durable pipeline -> parse_kml_from_blob",
+    "targetIssue": "https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/1726",
+    "targetAdr": (
+        "https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/"
+        "blob/main/docs/adr/0009-unified-bounded-kml-ingestion.md"
+    ),
+    "documentationPr": "https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/pull/1733",
+    "scopeNote": (
+        "Dry-run profiles use the existing parse_kml_from_blob and prepare_aois implementations but skip "
+        "admission and Durable execution; they do not prove bounded streaming, end-to-end execution, "
+        "or portfolio capacity."
+    ),
+}
 
 # Dummy CIAM values so treesight.config.validate_config() doesn't fail
 # function indexing — REQUIRE_AUTH stays unset, so nothing ever verifies
@@ -333,24 +348,38 @@ class FixtureCase(BaseModel):
     case_id: str = Field(alias="caseId", min_length=1)
     input_path: str = Field(alias="inputPath", min_length=1)
     container: str = Field(min_length=1)
+    profile: Literal["normal", "multi-aoi", "many-ordinary-parcel", "high-vertex", "multipart", "with-holes"]
     expected_status: Literal["Succeeded"] = Field(alias="expectedStatus")
 
 
 class FixtureCatalogue(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    schema_version: Literal[1] = Field(alias="schemaVersion")
+    schema_version: Literal[2] = Field(alias="schemaVersion")
     cases: list[FixtureCase] = Field(min_length=1)
 
 
-def build_representative_case_matrix(manifest: Path = DEFAULT_MANIFEST) -> list[dict[str, str]]:
+class _FixtureBlobStorage:
+    def __init__(self, content: bytes) -> None:
+        self._content = content
+
+    def download_bytes(self, _container: str, _blob: str) -> bytes:
+        return self._content
+
+
+def build_representative_case_matrix(
+    manifest: Path = DEFAULT_MANIFEST, *, users: int = DEFAULT_SYNTHETIC_USERS
+) -> list[dict[str, Any]]:
     """Load validated cases in catalogue order; paths are relative to the catalogue."""
     from blueprints.pipeline._blob_url import _validate_blob_event
 
+    if users < 1:
+        raise ValueError("users must be positive")
     catalogue = FixtureCatalogue.model_validate_json(manifest.read_text())
     identifiers = [case.case_id for case in catalogue.cases]
     if len(set(identifiers)) != len(identifiers):
         raise ValueError("Fixture catalogue contains duplicate case IDs")
+    assigned_user_count = min(users, len(catalogue.cases))
     cases = []
     blob_paths: dict[tuple[str, str], Path] = {}
     for case in catalogue.cases:
@@ -362,24 +391,68 @@ def build_representative_case_matrix(manifest: Path = DEFAULT_MANIFEST) -> list[
         if blob_key in blob_paths and blob_paths[blob_key] != path:
             raise ValueError(f"Distinct fixtures share a blob key: {blob_key}")
         blob_paths[blob_key] = path
-        cases.append({"caseId": case.case_id, "inputPath": str(path), "container": case.container})
+        cases.append(
+            {
+                "caseId": case.case_id,
+                "inputPath": str(path),
+                "container": case.container,
+                "profile": case.profile,
+                "syntheticUserId": f"synthetic-user-{len(cases) % assigned_user_count + 1:03d}",
+            }
+        )
     return cases
 
 
-def _build_case_matrix(scenario: str, manifest: Path | None = None) -> list[dict[str, str]]:
+def _profile_representative_case(case: dict[str, Any]) -> dict[str, Any]:
+    from treesight.models.blob_event import BlobEvent
+    from treesight.parsers import maybe_unzip
+    from treesight.pipeline.ingestion import parse_kml_from_blob, prepare_aois
+    from treesight.storage.client import BlobStorageClient
+
+    path = Path(case["inputPath"])
+    raw_bytes = path.read_bytes()
+    parsed_bytes = maybe_unzip(raw_bytes)
+    event = BlobEvent(
+        blob_url=f"http://local/{case['container']}/{path.name}",
+        container_name=case["container"],
+        blob_name=path.name,
+        content_length=len(raw_bytes),
+        content_type=input_content_type(path.name),
+        event_time="2026-01-01T00:00:00Z",
+        correlation_id=case["caseId"],
+    )
+    features = parse_kml_from_blob(event, cast(BlobStorageClient, _FixtureBlobStorage(raw_bytes)))
+    aois = prepare_aois(features)
+    parts = [part for aoi in aois for part in aoi.geometry.parts]
+    rings = [ring for part in parts for ring in (part.outer, *part.inners)]
+    return {
+        "rawBytes": len(raw_bytes),
+        "decompressedBytes": len(parsed_bytes),
+        "placemarkAoiCount": len(features),
+        "aoiCount": len(aois),
+        "polygonPartCount": len(parts),
+        "holeCount": sum(len(part.inners) for part in parts),
+        "vertexCount": sum(len(ring) - int(len(ring) > 1 and ring[0] == ring[-1]) for ring in rings),
+    }
+
+
+def _build_case_matrix(
+    scenario: str, manifest: Path | None = None, *, users: int = DEFAULT_SYNTHETIC_USERS
+) -> list[dict[str, Any]]:
     if manifest is not None and scenario != _REPRESENTATIVE_SCENARIO:
         raise ValueError("--manifest requires --scenario representative")
     if scenario == _DEFAULT_SCENARIO:
         return [{"caseId": "single-001-default-upload", "inputPath": str(DEFAULT_KML), "container": DEFAULT_CONTAINER}]
     if scenario == _REPRESENTATIVE_SCENARIO:
-        return build_representative_case_matrix(manifest or DEFAULT_MANIFEST)
+        return build_representative_case_matrix(manifest or DEFAULT_MANIFEST, users=users)
     raise ValueError(f"Unknown scenario {scenario!r}. Expected one of: {_DEFAULT_SCENARIO}, {_REPRESENTATIVE_SCENARIO}")
 
 
 def _run_single_case(
-    case: dict[str, str], *, timeout: float, interval: float = DEFAULT_POLL_INTERVAL_SECONDS
+    case: dict[str, Any], *, timeout: float, interval: float = DEFAULT_POLL_INTERVAL_SECONDS
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
+        **case,
         "caseId": case["caseId"],
         "container": case["container"],
         "inputPath": case["inputPath"],
@@ -405,7 +478,7 @@ def _run_single_case(
 
 
 def _run_case_with_progress(
-    index: int, case: dict[str, str], total: int, *, timeout: float, interval: float
+    index: int, case: dict[str, Any], total: int, *, timeout: float, interval: float
 ) -> dict[str, Any]:
     print(f"  [{index + 1}/{total}] Running case {case['caseId']} ({case['container']})", flush=True)
     started_at = time.monotonic()
@@ -414,7 +487,7 @@ def _run_case_with_progress(
 
 
 def _execute_cases(
-    cases: list[dict[str, str]], *, concurrency: int, timeout: float, interval: float
+    cases: list[dict[str, Any]], *, concurrency: int, timeout: float, interval: float
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Overlap blocking client I/O; AOI scheduling remains owned by Durable Functions."""
     if concurrency == 1:
@@ -439,17 +512,27 @@ def run_scenario(
     execution: str = "serial",
     concurrency: int = E2E_DEFAULT_CONCURRENCY,
     manifest: Path | None = None,
+    users: int = DEFAULT_SYNTHETIC_USERS,
 ) -> dict[str, Any]:
     """Run one scenario and return a structured summary."""
     if execution not in {"serial", "parallel"}:
         raise ValueError("execution must be serial or parallel")
     if concurrency < 1:
         raise ValueError("concurrency must be positive")
-    cases = _build_case_matrix(scenario, manifest)
+    cases = _build_case_matrix(scenario, manifest, users=users)
+    if scenario == _REPRESENTATIVE_SCENARIO:
+        cases = [{**case, **_profile_representative_case(case)} for case in cases]
     workers = 1 if execution == "serial" else min(concurrency, len(cases))
-    metadata = {"scenario": scenario, "totalCases": len(cases), "execution": execution, "concurrency": workers}
+    metadata: dict[str, Any] = {
+        "scenario": scenario,
+        "totalCases": len(cases),
+        "execution": execution,
+        "concurrency": workers,
+    }
     if scenario == _REPRESENTATIVE_SCENARIO:
         metadata["manifest"] = str((manifest or DEFAULT_MANIFEST).resolve())
+        metadata["users"] = len({case["syntheticUserId"] for case in cases})
+        metadata["pipelineContext"] = _REPRESENTATIVE_PIPELINE_CONTEXT
     results: list[dict[str, Any]] = []
     totals = {"succeeded": 0, "failed": 0, "dryRun": 0}
 
@@ -457,6 +540,7 @@ def run_scenario(
         for case in cases:
             results.append(
                 {
+                    **case,
                     "caseId": case["caseId"],
                     "container": case["container"],
                     "inputPath": case["inputPath"],
@@ -511,6 +595,12 @@ def _parse_args() -> argparse.Namespace:
         help="Maximum simultaneous cases in parallel mode (serial always uses one)",
     )
     parser.add_argument(
+        "--users",
+        type=int,
+        default=DEFAULT_SYNTHETIC_USERS,
+        help="Number of synthetic owner IDs assigned round-robin to representative cases",
+    )
+    parser.add_argument(
         "--scenario",
         default=_DEFAULT_SCENARIO,
         choices=[_DEFAULT_SCENARIO, _REPRESENTATIVE_SCENARIO],
@@ -552,6 +642,7 @@ def main() -> None:
             execution=args.execution,
             concurrency=args.concurrency,
             manifest=args.manifest,
+            users=args.users,
         )
         print("\nScenario summary:")
         print(json.dumps(summary, indent=2))

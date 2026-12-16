@@ -1,6 +1,14 @@
 # Canopex — Brand Guide
 
 > Single source of truth for the Canopex visual identity, colour system, site/app architecture, and rebrand execution plan.
+>
+> **Scope clarification (reviewed 2026-12-16):** Retain the visual identity and
+> colour guidance. The site/app architecture and rebrand checklist below are
+> dated context, not current launch, navigation or authentication policy.
+> [Roadmap — Direction](ROADMAP.md#direction) governs the EUDR-first entry point
+> and mothballed conservation surface; the [API reference](API_INTERFACE_REFERENCE.md#public-http-endpoints)
+> governs current CIAM bearer authentication. Checklist entries are historical
+> status, not proof of a live release.
 
 ---
 
