@@ -90,6 +90,22 @@ def test_pipeline_e2e_target_owns_disposable_compose_lifecycle() -> None:
     assert "attached=1" in target
 
 
+def test_pipeline_e2e_uses_managed_dts_scheduler() -> None:
+    makefile = MAKEFILE.read_text()
+    match = re.search(r"^test-pipeline-local:.*?(?=^\S)", makefile, re.MULTILINE | re.DOTALL)
+
+    assert match is not None
+    target = match.group(0)
+    assert "--file docker-compose.dts-e2e.yml" in target
+    assert " port azurite " in target
+    assert " port durable-task-scheduler " in target
+    assert "DURABLE_TASK_SCHEDULER_CONNECTION_STRING" in target
+    assert "TaskHub=DurableFunctionsHub" in target
+
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "--file docker-compose.dts-e2e.yml" in workflow
+
+
 def test_docker_storage_initializer_pins_blob_sdk_to_lockfile() -> None:
     source = (ROOT / "scripts/init_storage_docker.py").read_text()
     lockfile = (ROOT / "uv.lock").read_text()

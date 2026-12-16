@@ -536,19 +536,20 @@ workflow cutover.
 
 The local, offline acceptance path uses the digest-pinned DTS emulator and
 Azurite in `docker-compose.dts-e2e.yml`; attach the Functions host to that
-task-scoped network for validation. Initialize storage with
-`AZURITE_BLOB_HOST=azurite AZURITE_BLOB_PORT=10000 AZURITE_QUEUE_PORT=10001 AZURITE_TABLE_PORT=10002 uv run python scripts/init_storage.py`,
-then run `scripts/e2e_local.py` with those Azurite settings and
-`DURABLE_TASK_SCHEDULER_CONNECTION_STRING=Endpoint=http://durable-task-scheduler:8080;TaskHub=DurableFunctionsHub;Authentication=None`.
-Run `scripts/dts_emulator_probe.py` with the same settings to verify external
+task-scoped network for validation. The canonical local/CI golden-journey
+target is `make test-pipeline-local`: it starts both emulators, attaches the
+Functions host to the task-scoped network when running in a container (or uses
+the dynamically published loopback ports on a host), initializes Azurite, and
+runs `scripts/e2e_local.py` with the scheduler connection string. Run
+`scripts/dts_emulator_probe.py` with the same environment to verify external
 event delivery, a Durable timer and Functions host restart while the emulator
 stays alive. The verified local stack used Functions Core Tools 4.17.0, runtime
 4.1055.300.26527, Durable extension 3.12.3, extension bundle 4.35.0, and the
-image digests pinned in the Compose file. The 50-AOI pipeline run completed 350
-downloads in about 37 seconds; all 50 per-AOI enrichment claim blobs were
-written (largest 53,338 bytes), and the 4,003,392-byte manifest remained in
-Blob Storage. The separate probe completed after receiving an external event
-and firing its timer following a Functions host restart.
+image digests pinned in the Compose file. A refreshed 50-AOI run completed 350
+downloads in 46.51 seconds, excluding host startup. It wrote 100 claim blobs
+to `pipeline-payloads` (largest 53,338 bytes) and stored the 4,003,392-byte
+manifest in `kml-output`. The separate probe completed after receiving an
+external event and firing its timer following a Functions host restart.
 
 Durable Task Scheduler documents a 1 MiB limit for orchestrator/activity inputs
 and outputs and a 3.9 MiB work-item completion limit. The emulator reproduced
