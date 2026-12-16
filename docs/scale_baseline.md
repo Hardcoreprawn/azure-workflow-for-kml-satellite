@@ -1,5 +1,14 @@
 # Scale Baseline: 200+ AOI KML Processing
 
+> **Historical synthetic baseline (reviewed 2026-12-16):**
+> Preserve the methodology and original results below. The timings measure mocked
+> fan-out overhead, not end-to-end memory, real-provider throughput, scientific
+> validity, current supported parcel capacity or cloud sizing. The recorded
+> parse/fan-out checks do not prove the opening whole-pipeline capacity claim.
+> [ADR 0009](adr/0009-unified-bounded-kml-ingestion.md#delivery-and-verification)
+> requires representative bounded-workload evidence before expanding supported
+> limits; its target is not a claim that such capacity has shipped.
+
 **Issue**: [#437 — End-to-end validation: prove 200+ AOI KMZ processing at scale](https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/437)
 **Stage**: Stage 2 exit criterion
 
