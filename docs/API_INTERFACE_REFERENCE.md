@@ -4,9 +4,10 @@ Canonical checked-in interface reference. OpenAPI owns machine-readable HTTP
 schemas; this document explains activity and storage semantics. Neither proves
 live deployment. Product requirements belong in the PID, not this contract.
 
-Known contract gap: the OpenAPI inventory and method/auth/payload coverage are
-not yet exhaustive. [#1530](https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/1530)
-tracks completing them against registered public and operational interfaces.
+The OpenAPI document is the machine-readable contract for customer integrations.
+Operational and test-only routes are intentionally excluded; their operational
+handling is documented in the runbook. This audience classification does not
+assert network isolation.
 
 ## Public HTTP Endpoints
 
