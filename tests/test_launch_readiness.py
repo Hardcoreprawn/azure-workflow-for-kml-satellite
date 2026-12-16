@@ -38,7 +38,7 @@ import pytest
 import yaml
 from coverage import CoverageData
 
-from scripts.backlog_autopilot import IssueCandidate, select_issues
+from scripts.backlog_autopilot import AgentPrCapacity, IssueCandidate, select_issues
 from scripts.backlog_autopilot import main as backlog_autopilot_main
 from scripts.pr_watchdog import PRSummary, ReviewThread, _process_pr, render_comment, should_auto_promote
 from treesight.security.url import csp_token_matches_host as _csp_token_matches_host
@@ -2198,7 +2198,10 @@ class TestAgentDeliveryContracts:
                 "2026-09-17",
             ],
         )
-        monkeypatch.setattr("scripts.backlog_autopilot.count_open_copilot_prs", lambda **_kwargs: 3)
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot.load_open_agent_pr_capacity",
+            lambda **_kwargs: AgentPrCapacity(work=5, ba_docs=0),
+        )
         monkeypatch.setattr(
             "scripts.backlog_autopilot.load_open_issues",
             lambda **_kwargs: pytest.fail("WIP gate must run before issue loading"),
@@ -2227,7 +2230,10 @@ class TestAgentDeliveryContracts:
                 "--dry-run",
             ],
         )
-        monkeypatch.setattr("scripts.backlog_autopilot.count_open_copilot_prs", lambda **_kwargs: 0)
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot.load_open_agent_pr_capacity",
+            lambda **_kwargs: AgentPrCapacity(work=0, ba_docs=0),
+        )
         monkeypatch.setattr(
             "scripts.backlog_autopilot.load_open_issues",
             lambda **_kwargs: [self.issue(1, {"moscow:must"})],
