@@ -30,6 +30,182 @@ def _resource(source: str, resource_type: str, name: str) -> str:
     return _block(source, f'resource "{resource_type}" "{name}"')
 
 
+def _active_defender_hcl(source: str) -> str:
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|/\*.*?\*/|#[^\n]*|//[^\n]*',
+        lambda match: match.group(0) if match.group(0).startswith('"') else "",
+        source,
+        flags=re.DOTALL,
+    )
+
+
+def _defender_foundations(source: str) -> None:
+    source = _active_defender_hcl(source)
+    resources = re.findall(r'^resource "(azapi_(?:update_)?resource)" "([^"]+)"', source, re.MULTILINE)
+    assert sorted(resources) == [
+        ("azapi_update_resource", "discovery"),
+        ("azapi_update_resource", "foundational_cspm"),
+    ]
+    for name, plan in (("discovery", "Discovery"), ("foundational_cspm", "FoundationalCspm")):
+        pricing = _resource(source, "azapi_update_resource", name)
+        assert re.findall(r'^\s*type\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE) == [
+            "Microsoft.Security/pricings@2024-01-01"
+        ]
+        assert re.findall(r'^\s*resource_id\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE) == [
+            f"/subscriptions/${{var.subscription_id}}/providers/Microsoft.Security/pricings/{plan}"
+        ]
+        body = _block(pricing, "body =", indent=2)
+        properties = _block(body, "properties =", indent=4)
+        assert re.fullmatch(r'\s*pricingTier\s*=\s*"Standard"\s*', properties)
+
+
+def test_defender_foundations_retain_exact_standard_only_arm_plans() -> None:
+    _defender_foundations((INFRA / "defender.tf").read_text())
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('pricingTier = "Standard"', 'pricingTier = "Free"'),
+        ("/pricings/Discovery", "/pricings/CloudPosture"),
+        ("/pricings/FoundationalCspm", "/pricings/CloudPosture"),
+    ],
+)
+def test_defender_foundations_reject_cost_or_coverage_changes(before: str, after: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    assert before in source
+    with pytest.raises(AssertionError):
+        _defender_foundations(source.replace(before, after))
+
+
+@pytest.mark.parametrize("resource_type", ["azapi_resource", "azapi_update_resource"])
+def test_defender_foundations_reject_an_additional_paid_azapi_plan(resource_type: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    extra_plan = f'''
+resource "{resource_type}" "paid_posture" {{
+  type        = "Microsoft.Security/pricings@2024-01-01"
+  resource_id = "/subscriptions/${{var.subscription_id}}/providers/Microsoft.Security/pricings/CloudPosture"
+  body = {{
+    properties = {{
+      pricingTier = "Standard"
+    }}
+  }}
+}}
+'''
+    with pytest.raises(AssertionError):
+        _defender_foundations(source + extra_plan)
+
+
+@pytest.mark.parametrize(
+    ("assignment", "replacement"),
+    [
+        (
+            '  type        = "Microsoft.Security/pricings@2024-01-01"',
+            '  type        = "Microsoft.Security/pricings@2023-01-01"',
+        ),
+        (
+            '  resource_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Security/pricings/Discovery"',
+            '  resource_id = "/subscriptions/${var.subscription_id}'
+            '/providers/Microsoft.Security/pricings/CloudPosture"',
+        ),
+    ],
+)
+def test_defender_foundations_reject_comment_only_correct_assignments(assignment: str, replacement: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    assert assignment in source
+    with pytest.raises(AssertionError):
+        _defender_foundations(source.replace(assignment, f"  # {assignment.strip()}\n{replacement}", 1))
+
+
+@pytest.mark.parametrize("name", ["discovery", "foundational_cspm"])
+def test_defender_foundations_reject_a_block_commented_resource(name: str) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    body = _resource(source, "azapi_update_resource", name)
+    block = f'resource "azapi_update_resource" "{name}" {{{body}}}'
+    assert block in source
+    with pytest.raises(AssertionError):
+        _defender_foundations(source.replace(block, f"/*\n{block}\n*/", 1))
+
+
+def test_ci_validates_the_locked_retained_root_separately_from_the_activation_guard() -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    steps = workflow["jobs"]["lint"]["steps"]
+    root = next(step for step in steps if step.get("name") == "Validate retained root with locked providers")
+    assert root["run"].splitlines() == [
+        "tofu -chdir=infra/tofu init -backend=false -input=false -lockfile=readonly",
+        "tofu -chdir=infra/tofu validate -no-color",
+    ]
+    assert "if" not in root
+    guard = next(step for step in steps if step.get("name") == "Validate retained infrastructure activation guard")
+    assert guard["run"] == "make test-retained-infra"
+
+
+def _defender_workloads(source: str) -> None:
+    source = _active_defender_hcl(source)
+    actual = {}
+    for match in re.finditer(
+        r'^resource "azurerm_security_center_subscription_pricing" "([^"]+)"', source, re.MULTILINE
+    ):
+        pricing = _resource(source, "azurerm_security_center_subscription_pricing", match.group(1))
+        plan = re.search(r'^\s*resource_type\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE)
+        tier = re.search(r'^\s*tier\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE)
+        subplan = re.search(r'^\s*subplan\s*=\s*"([^"]+)"\s*$', pricing, re.MULTILINE)
+        assert plan is not None and tier is not None
+        assert plan.group(1) not in actual
+        actual[plan.group(1)] = (tier.group(1), subplan.group(1) if subplan else None)
+    expected = dict.fromkeys(
+        (
+            "VirtualMachines",
+            "SqlServers",
+            "SqlServerVirtualMachines",
+            "KubernetesService",
+            "ContainerRegistry",
+            "Arm",
+            "Dns",
+            "OpenSourceRelationalDatabases",
+            "Containers",
+            "CosmosDbs",
+            "Api",
+        ),
+        ("Free", None),
+    )
+    expected.update(
+        AppServices=("Standard", None),
+        StorageAccounts=("Standard", "PerTransaction"),
+        KeyVaults=("Standard", "PerTransaction"),
+    )
+    assert actual == expected
+
+
+def test_defender_workload_pricing_preserves_paid_coverage_and_free_unused_plans() -> None:
+    _defender_workloads((INFRA / "defender.tf").read_text())
+
+
+@pytest.mark.parametrize(
+    ("name", "attribute", "before", "after"),
+    [
+        ("virtual_machines", "tier", "Free", "Standard"),
+        ("virtual_machines", "resource_type", "VirtualMachines", "CloudPosture"),
+        ("storage_accounts", "subplan", "PerTransaction", "DefenderForStorageV2"),
+    ],
+)
+def test_defender_workloads_reject_comment_only_correct_assignments(
+    name: str, attribute: str, before: str, after: str
+) -> None:
+    source = (INFRA / "defender.tf").read_text()
+    body = _resource(source, "azurerm_security_center_subscription_pricing", name)
+    incorrect = re.sub(
+        rf'^  {attribute}\s*=\s*"{before}"',
+        f'  # {attribute} = "{before}"\n  {attribute} = "{after}"',
+        body,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert incorrect != body
+    with pytest.raises(AssertionError):
+        _defender_workloads(source.replace(body, incorrect, 1))
+
+
 def _storage_network_policy(source: str) -> None:
     storage = _resource(source, "azurerm_storage_account", "main")
     rules = _block(storage, "network_rules", indent=2)

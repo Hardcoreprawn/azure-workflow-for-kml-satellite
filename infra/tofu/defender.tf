@@ -8,8 +8,8 @@
 # | AppServices                | Standard | —              | Active FAs + SWA; threat detection on  |
 # | StorageAccounts            | Standard | PerTransaction | Active storage (real data); malware    |
 # | KeyVaults                  | Standard | PerTransaction | Active KV (real secrets); alert on key |
-# | Discovery                  | Standard | —              | CSPM mandatory foundation              |
-# | FoundationalCspm           | Standard | —              | CSPM mandatory foundation              |
+# | Discovery                  | Standard | —              | Standard-only foundation, not paid CSPM |
+# | FoundationalCspm           | Standard | —              | Standard-only foundation, not paid CSPM |
 # | VirtualMachines            | Free     | —              | No VMs in this subscription            |
 # | SqlServers                 | Free     | —              | No Azure SQL in this subscription      |
 # | SqlServerVirtualMachines   | Free     | —              | No SQL VMs in this subscription        |
@@ -46,14 +46,29 @@ resource "azurerm_security_center_subscription_pricing" "key_vaults" {
   subplan       = "PerTransaction"
 }
 
-resource "azurerm_security_center_subscription_pricing" "discovery" {
-  tier          = "Standard"
-  resource_type = "Discovery"
+# AzureRM 4.68.0 omits these Standard-only plans from its enum. Preserve their
+# exact ARM IDs and tier through the already-pinned AzAPI provider, not the
+# separate paid CloudPosture plan. Evidence and lifecycle: README.md.
+resource "azapi_update_resource" "discovery" {
+  type        = "Microsoft.Security/pricings@2024-01-01"
+  resource_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Security/pricings/Discovery"
+
+  body = {
+    properties = {
+      pricingTier = "Standard"
+    }
+  }
 }
 
-resource "azurerm_security_center_subscription_pricing" "foundational_cspm" {
-  tier          = "Standard"
-  resource_type = "FoundationalCspm"
+resource "azapi_update_resource" "foundational_cspm" {
+  type        = "Microsoft.Security/pricings@2024-01-01"
+  resource_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Security/pricings/FoundationalCspm"
+
+  body = {
+    properties = {
+      pricingTier = "Standard"
+    }
+  }
 }
 
 # --- Unused / low-value plans pinned to Free ---
