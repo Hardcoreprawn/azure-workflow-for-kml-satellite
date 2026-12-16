@@ -884,7 +884,10 @@ Operational checks:
    classification only.
 
 If startup evidence is missing, query for `logger=function_app` first to confirm
-the startup logging installer ran before config validation and replay-store setup.
+the startup logging installer ran before config validation and rate-limiter setup.
+Both Function Apps initialise the active Table-backed rate limiters; the retired
+demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings have been
+removed. This does not change host/Durable storage or its permissions.
 
 ## Troubleshoot Common Failures
 
