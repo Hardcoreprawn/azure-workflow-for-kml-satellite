@@ -187,6 +187,45 @@ class TestParseKml:
 # ---------------------------------------------------------------------------
 
 
+class TestStorePipelineSummaryDetail:
+    def test_stores_typed_detail_claim_and_returns_reference(self, monkeypatch):
+        from blueprints.pipeline.activities import store_pipeline_summary_detail
+
+        storage = MagicMock()
+        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", lambda: storage)
+
+        result = store_pipeline_summary_detail(
+            {
+                "instance_id": "run-1",
+                "field": "download_results",
+                "chunk_index": 0,
+                "items": [{"blob_path": "imagery/raw/aoi-0/scene-0.tif"}],
+            }
+        )
+
+        storage.upload_bytes.assert_called_once()
+        assert result == {
+            "field": "download_results",
+            "ref": "claims/run-1/summary_download_results_0.json",
+            "count": 1,
+        }
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"field": "download_results", "chunk_index": 0, "items": []},
+            {"instance_id": "run-1", "field": "other", "chunk_index": 0, "items": [{"x": 1}]},
+            {"instance_id": "run-1", "field": "download_results", "chunk_index": -1, "items": [{"x": 1}]},
+            {"instance_id": "run-1", "field": "download_results", "chunk_index": 0, "items": []},
+        ],
+    )
+    def test_rejects_invalid_claim_payload(self, payload):
+        from blueprints.pipeline.activities import store_pipeline_summary_detail
+
+        with pytest.raises(ValueError, match="summary detail"):
+            store_pipeline_summary_detail(payload)
+
+
 class TestPrepareAoi:
     def test_loads_feature_and_claim_checks_large_aoi_output(self):
         from blueprints.pipeline.activities import prepare_aoi

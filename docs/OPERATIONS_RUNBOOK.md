@@ -288,7 +288,30 @@ label after host shutdown. GPU execution requires its own hardware validation.
 ### Real-Acquisition Proof Artifacts
 
 The on-demand `scripts/real_acquisition_runner.py` requires the `dev` extra
-(including `pypdf`), Azurite and a **disposable local Cosmos emulator**.
+(including `pypdf`), Azurite, the pinned Durable Task Scheduler emulator and a
+**disposable local Cosmos emulator**. The offline AOI corpus runner also needs
+Azurite and the DTS emulator. For standalone host runs, start emulator services
+without the sibling Functions containers, which use the same local ports:
+
+```bash
+# Corpus: use the same COMPOSE_PROJECT_NAME for startup and the runner target.
+docker compose up -d azurite durable-task-scheduler init-storage
+make corpus-check
+
+# Real acquisition additionally requires the disposable Cosmos emulator.
+docker compose up -d azurite cosmos durable-task-scheduler init-storage
+make real-acquisition-check
+```
+
+The Make targets discover the selected Compose project's loopback ports (or
+temporarily attach the workspace container to its network), pass the required
+`DURABLE_TASK_SCHEDULER_CONNECTION_STRING` and Azurite endpoints to both the
+initializer and Functions host, and remove only a network attachment they made.
+Direct `func start` runner invocations must provide that scheduler connection
+explicitly; missing configuration fails before a host process starts. These
+emulator tests do not establish cloud task-hub persistence or production
+connectivity.
+
 Initialise `orgs` (`/org_id`), `users` (`/user_id`) and `runs` (`/user_id`)
 using `scripts/cosmos_init/01-create-containers.csh`. Set `COSMOS_ENDPOINT`
 to `http://cosmos:8081` inside the isolated Docker network (alias `cosmos`),
@@ -558,6 +581,16 @@ large geometry lifecycle behavior on the final branch: a 1,680,298-byte KML with
 imagery claims were 1,785,665, 1,785,919, 1,808,359, and 1,843,739 bytes,
 respectively; Durable messages carried references rather than those payloads.
 These are local emulator results, not cloud persistence evidence.
+
+The final pipeline summary also keeps detailed metadata, imagery, download,
+post-process and per-AOI result arrays behind Blob claims when inline results
+exceed the 48 KiB history threshold. The orchestrator writes individually
+bounded claim chunks and returns only their references, with a serialized final
+output required to stay below the documented 1 MiB DTS limit. Status/history
+shaping resolves artifact paths from those claims so the diagnostics contract
+does not lose its artifact lists. These transient summary claims use the
+existing `pipeline-payloads/claims/` lifecycle; that expiry is not evidence or
+business-artifact retention.
 
 The checked-in storage lifecycle rule applies the existing seven-day expiry to
 both `pipeline-payloads/payloads/` and `pipeline-payloads/claims/`. This transient

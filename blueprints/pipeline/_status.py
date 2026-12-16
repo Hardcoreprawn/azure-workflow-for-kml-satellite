@@ -51,6 +51,12 @@ _HISTORY_PHASE_HINTS = {
     "enrich_single_aoi_step": ("enrichment", "per_aoi"),
     "enrich_finalize": ("enrichment", "finalizing"),
 }
+_SUMMARY_ARTIFACT_FIELDS = {
+    "metadata_results": ("metadataPaths", "metadata_path"),
+    "download_results": ("rawImageryPaths", "blob_path"),
+    "post_process_results": ("clippedImageryPaths", "clipped_blob_path"),
+}
+_SUMMARY_DETAIL_FIELDS = (*_SUMMARY_ARTIFACT_FIELDS, "imagery_outcomes", "per_aoi_summaries")
 
 
 def _coerce_custom_status(custom_status: Any) -> dict[str, Any] | None:
@@ -335,6 +341,62 @@ def _durable_status_payload(status: Any, *, telemetry_hint: dict[str, Any] | Non
     }
 
 
+def _append_claimed_artifacts(
+    artifacts: dict[str, Any],
+    detail_ref: Any,
+    offloader: Any,
+) -> None:
+    if not isinstance(detail_ref, dict):
+        raise ValueError("Pipeline summary detail reference must be an object")
+    field = detail_ref.get("field")
+    if field not in _SUMMARY_DETAIL_FIELDS:
+        raise ValueError("Pipeline summary detail reference has an unknown field")
+    ref = detail_ref.get("ref")
+    count = detail_ref.get("count")
+    if not isinstance(ref, str) or not ref or type(count) is not int or count < 0:
+        raise ValueError("Pipeline summary detail reference is invalid")
+    if field not in _SUMMARY_ARTIFACT_FIELDS:
+        return
+
+    claim = offloader.load_claim(ref)
+    if not isinstance(claim, dict) or claim.get("field") != field or not isinstance(claim.get("items"), list):
+        raise ValueError("Pipeline summary detail claim does not match its reference")
+    items = claim["items"]
+    if len(items) != count:
+        raise ValueError("Pipeline summary detail claim count does not match its reference")
+    artifacts_key, item_key = _SUMMARY_ARTIFACT_FIELDS[field]
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Pipeline summary detail claim contains an invalid item")
+        path = item.get(item_key)
+        if path is not None and not isinstance(path, str):
+            raise ValueError("Pipeline summary detail claim contains an invalid artifact path")
+        if path:
+            artifacts[artifacts_key].append(path)
+
+
+def _summary_artifacts(output: dict[str, Any]) -> dict[str, Any]:
+    if "details_refs" not in output:
+        return output.get("artifacts", {})
+    refs = output["details_refs"]
+    if not isinstance(refs, list):
+        raise ValueError("Pipeline summary detail references must be a list")
+    existing = output.get("artifacts") or {}
+    if not isinstance(existing, dict):
+        raise ValueError("Pipeline summary artifacts must be an object")
+    artifacts = dict(existing)
+    for artifacts_key, _ in _SUMMARY_ARTIFACT_FIELDS.values():
+        artifacts[artifacts_key] = list(artifacts.get(artifacts_key) or [])
+
+    from treesight.storage.client import BlobStorageClient
+    from treesight.storage.offload import PayloadOffloader
+
+    offloader = PayloadOffloader(BlobStorageClient())
+    for detail_ref in refs:
+        _append_claimed_artifacts(artifacts, detail_ref, offloader)
+    return artifacts
+
+
 def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
     """Reshape PipelineSummary to the diagnostics contract.
 
@@ -361,7 +423,7 @@ def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
         "downloadsFailed": output.get("downloads_failed", 0),
         "postProcessCompleted": output.get("post_process_completed", 0),
         "postProcessFailed": output.get("post_process_failed", 0),
-        "artifacts": output.get("artifacts", {}),
+        "artifacts": _summary_artifacts(output),
     }
     if output.get("enrichment_manifest"):
         result["enrichmentManifest"] = output["enrichment_manifest"]

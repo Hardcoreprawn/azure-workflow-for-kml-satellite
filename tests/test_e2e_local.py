@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import subprocess
 from functools import partial
 from io import BytesIO
@@ -138,6 +139,14 @@ class TestBuildFuncHostEnv:
     def test_pins_pwd_to_repo_root(self):
         env = runner.build_func_host_env({"PWD": "/workspace"})
         assert env["PWD"] == str(runner.REPO_ROOT)
+
+    def test_client_claim_hydration_uses_the_selected_azurite_connection(self, monkeypatch):
+        monkeypatch.setenv("AzureWebJobsStorage", "inherited-remote-storage")
+        monkeypatch.setattr(runner, "AZURITE_CONN_STR", "selected-azurite-connection")
+
+        runner.configure_local_client_storage()
+
+        assert os.environ[runner._AZURE_WEB_JOBS_STORAGE_KEY] == "selected-azurite-connection"
 
     def test_host_start_requires_dts_connection_before_launch(self, monkeypatch, tmp_path):
         monkeypatch.delenv("DURABLE_TASK_SCHEDULER_CONNECTION_STRING", raising=False)

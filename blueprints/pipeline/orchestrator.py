@@ -13,14 +13,23 @@ NOTE: Do NOT add ``from __future__ import annotations`` to this module.
 See blueprints/pipeline/__init__.py for details.
 """
 
+import json
 import logging
 from collections.abc import Generator
 from typing import Any, cast
 
 import azure.durable_functions as df
 
-from treesight.constants import DEFAULT_OUTPUT_CONTAINER
-from treesight.pipeline.orchestrator import build_pipeline_summary, derive_project_context
+from treesight.constants import (
+    DEFAULT_OUTPUT_CONTAINER,
+    DTS_MESSAGE_LIMIT_BYTES,
+    PIPELINE_SUMMARY_DETAIL_FANOUT,
+)
+from treesight.pipeline.orchestrator import (
+    build_pipeline_summary,
+    compact_pipeline_summary,
+    derive_project_context,
+)
 
 from . import worker_bp as bp
 from ._aggregation import _aggregate_aoi_results, _validate_aoi_results
@@ -164,6 +173,26 @@ def _apply_enrichment_to_summary(summary: dict[str, Any], enrichment: dict[str, 
             summary[k] = enrichment[k]
 
 
+def _store_summary_details(
+    context: df.DurableOrchestrationContext,
+    summary: dict[str, Any],
+    instance_id: str,
+) -> _PhaseGen:
+    bounded, chunks = compact_pipeline_summary(summary)
+    refs: list[dict[str, Any]] = []
+    for offset in range(0, len(chunks), PIPELINE_SUMMARY_DETAIL_FANOUT):
+        batch = chunks[offset : offset + PIPELINE_SUMMARY_DETAIL_FANOUT]
+        tasks = [context.call_activity("store_pipeline_summary_detail", chunk) for chunk in batch]
+        refs.extend((yield context.task_all(tasks)))
+
+    if refs:
+        bounded = {**bounded, "details_refs": refs}
+    encoded = json.dumps(bounded, default=str, separators=(",", ":")).encode("utf-8")
+    if len(encoded) >= DTS_MESSAGE_LIMIT_BYTES:
+        raise ValueError(f"Pipeline summary output exceeds the {DTS_MESSAGE_LIMIT_BYTES}-byte DTS limit")
+    return bounded
+
+
 @bp.orchestration_trigger(context_name="context")
 def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ignore[return-type]
     """Orchestrator with per-AOI progressive delivery (#585).
@@ -196,6 +225,7 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
             fulfilment=ful_s,
         )
         _apply_enrichment_to_summary(summary, enrichment)
+        summary = yield from _store_summary_details(context, summary, instance_id)
         context.set_custom_status({"phase": "completed", "step": "done"})
         if user_id and tier != "demo" and inp.get("org_id"):
             yield from _safe_finalize_run(context, inp["org_id"], instance_id, "completed")

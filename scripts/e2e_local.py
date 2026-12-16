@@ -7,10 +7,11 @@ against Azurite and separate admission/worker ``func start`` host processes, wit
 provider (see ``treesight/providers/stub.py``). No live Azure environment
 required.
 
-Prerequisite: Azurite must already be up and reachable (the canonical
-entrypoint is ``make test-pipeline-local``; direct callers can use
-``make dev-up`` or a sibling ``azurite`` service in CI). This script manages
-the func host lifecycle and trigger/poll/assert flow.
+Prerequisite: Azurite and the DTS emulator must already be up and reachable
+(the canonical entrypoint is ``make test-pipeline-local``). Direct callers must
+set ``DURABLE_TASK_SCHEDULER_CONNECTION_STRING`` and the local Azurite endpoint
+environment. This script manages the func host lifecycle and trigger/poll/assert
+flow.
 
 Usage:
   make test-pipeline-local
@@ -57,6 +58,7 @@ DEFAULT_KML = REPO_ROOT / "tests" / "fixtures" / "sample.kml"
 DEFAULT_MANIFEST = REPO_ROOT / "tests" / "fixtures" / "catalogues" / "representative.json"
 FUNC_HOST_LOG_PATH = REPO_ROOT / ".e2e-local-func-host.log"
 E2E_RESULT_PATH = REPO_ROOT / ".e2e-local-result.json"
+_AZURE_WEB_JOBS_STORAGE_KEY = "AzureWebJobsStorage"
 
 _TERMINAL_STATUSES = frozenset({"Completed", "Failed", "Canceled", "Terminated"})
 _REPRESENTATIVE_SCENARIO = "representative"
@@ -128,6 +130,9 @@ def build_func_host_env(base_env: dict[str, str], *, test_mode: bool = True, rol
     # root for this gate — never a setdefault, this ambient value is never
     # correct here.
     env["AzureWebJobsScriptRoot"] = str(REPO_ROOT)
+    # Popen(cwd=...) does not rewrite the inherited PWD environment value.
+    # Keep Core Tools' working-directory hint aligned with this checkout.
+    env["PWD"] = str(REPO_ROOT)
     for key, value in _DUMMY_CIAM_DEFAULTS.items():
         env.setdefault(key, value)
     env["AzureWebJobsStorage"] = AZURITE_CONN_STR
@@ -147,8 +152,15 @@ def build_func_host_env(base_env: dict[str, str], *, test_mode: bool = True, rol
     return env
 
 
+def configure_local_client_storage() -> None:
+    """Keep local status claim reads on the selected Azurite account."""
+    os.environ[_AZURE_WEB_JOBS_STORAGE_KEY] = AZURITE_CONN_STR
+
+
 def _start_role_host(*, log_path: Path, test_mode: bool, role: str, port: int) -> subprocess.Popen:
     env = build_func_host_env(dict(os.environ), test_mode=test_mode, role=role)
+    if not env.get("DURABLE_TASK_SCHEDULER_CONNECTION_STRING"):
+        raise RuntimeError("DURABLE_TASK_SCHEDULER_CONNECTION_STRING is required to start a local Functions host")
     log_file = log_path.open("w")
     try:
         return subprocess.Popen(
@@ -626,6 +638,7 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    configure_local_client_storage()
     # Avoid proxy env vars breaking localhost httpx calls in CI/dev shells.
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SOCKS_PROXY"):
         os.environ.pop(var, None)

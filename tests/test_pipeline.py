@@ -156,6 +156,7 @@ class TestBuildPipelineSummary:
         assert result["status"] == "partial_imagery"
 
     def test_maximum_pipeline_summary_is_chunked_below_dts_payload_limit(self):
+        from treesight.constants import DTS_MESSAGE_LIMIT_BYTES, PAYLOAD_OFFLOAD_THRESHOLD_BYTES
         from treesight.pipeline.orchestrator import compact_pipeline_summary
 
         aoi_count = 500
@@ -242,30 +243,65 @@ class TestBuildPipelineSummary:
             },
         )
         original_size = len(json.dumps(summary, separators=(",", ":"), default=str).encode())
-        assert original_size > 1_048_576
+        assert original_size >= DTS_MESSAGE_LIMIT_BYTES
 
         bounded, chunks = compact_pipeline_summary(summary)
 
-        bounded_size = len(json.dumps(bounded, separators=(",", ":"), default=str).encode())
-        assert bounded_size < 1_048_576
         assert bounded["status"] == "completed"
         assert "download_results" not in bounded
         assert "post_process_results" not in bounded
         assert "artifacts" not in bounded
         assert chunks
 
-        restored = {field: [] for field in ("metadata_results", "imagery_outcomes", "download_results", "post_process_results")}
+        refs = [
+            {
+                "field": chunk["field"],
+                "ref": f"claims/run-500/summary_{chunk['field']}_{chunk['chunk_index']}.json",
+                "count": len(chunk["items"]),
+            }
+            for chunk in chunks
+        ]
+        bounded_with_refs = {**bounded, "details_refs": refs}
+        assert len(json.dumps(bounded_with_refs, separators=(",", ":"), default=str).encode()) < DTS_MESSAGE_LIMIT_BYTES
+
+        restored = {
+            field: []
+            for field in (
+                "metadata_results",
+                "imagery_outcomes",
+                "download_results",
+                "post_process_results",
+                "per_aoi_summaries",
+            )
+        }
         for chunk in chunks:
             activity_input = {"instance_id": "run-500", **chunk}
-            assert len(json.dumps(activity_input, separators=(",", ":"), default=str).encode()) < 49_152
+            assert len(json.dumps(activity_input, separators=(",", ":"), default=str).encode()) < (
+                PAYLOAD_OFFLOAD_THRESHOLD_BYTES
+            )
             restored[chunk["field"]].extend(chunk["items"])
         for field, expected in (
-            ("metadata_results", metadata_results),
+            ("metadata_results", summary["metadata_results"]),
             ("imagery_outcomes", summary["imagery_outcomes"]),
-            ("download_results", download_results),
-            ("post_process_results", post_process_results),
+            ("download_results", summary["download_results"]),
+            ("post_process_results", summary["post_process_results"]),
+            ("per_aoi_summaries", summary["per_aoi_summaries"]),
         ):
             assert restored[field] == expected
+
+    def test_summary_rejects_a_detail_item_larger_than_one_activity_message(self):
+        from treesight.constants import PAYLOAD_OFFLOAD_THRESHOLD_BYTES
+        from treesight.pipeline.orchestrator import compact_pipeline_summary
+
+        summary = {
+            "instance_id": "run-500",
+            "status": "partial_imagery",
+            "metadata_results": [{"metadata_path": "x" * PAYLOAD_OFFLOAD_THRESHOLD_BYTES}],
+            "artifacts": {},
+        }
+
+        with pytest.raises(ValueError, match="detail item exceeds"):
+            compact_pipeline_summary(summary)
 
     def test_small_summary_stays_inline(self):
         from treesight.pipeline.orchestrator import compact_pipeline_summary
@@ -276,6 +312,47 @@ class TestBuildPipelineSummary:
 
         assert bounded == summary
         assert chunks == []
+
+    def test_status_reshape_restores_artifact_paths_from_summary_claims(self, monkeypatch):
+        from blueprints.pipeline._status import _reshape_output
+        from treesight.storage.offload import PayloadOffloader
+
+        claims = {
+            "claims/run/summary_metadata_results_0.json": {
+                "field": "metadata_results",
+                "items": [{"metadata_path": "metadata/aoi-0.json"}],
+            },
+            "claims/run/summary_download_results_0.json": {
+                "field": "download_results",
+                "items": [{"blob_path": "imagery/raw/aoi-0/scene-0.tif"}],
+            },
+            "claims/run/summary_post_process_results_0.json": {
+                "field": "post_process_results",
+                "items": [{"clipped_blob_path": "imagery/framed/aoi-0/scene-0.tif"}],
+            },
+        }
+        monkeypatch.setattr(PayloadOffloader, "load_claim", lambda _self, ref: claims[ref])
+        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", lambda: object())
+
+        output = _reshape_output(
+            {
+                "status": "completed",
+                "details_refs": [
+                    {"field": field, "ref": ref, "count": 1}
+                    for field, ref in (
+                        ("metadata_results", "claims/run/summary_metadata_results_0.json"),
+                        ("download_results", "claims/run/summary_download_results_0.json"),
+                        ("post_process_results", "claims/run/summary_post_process_results_0.json"),
+                    )
+                ],
+            }
+        )
+
+        assert output["artifacts"] == {
+            "metadataPaths": ["metadata/aoi-0.json"],
+            "rawImageryPaths": ["imagery/raw/aoi-0/scene-0.tif"],
+            "clippedImageryPaths": ["imagery/framed/aoi-0/scene-0.tif"],
+        }
 
 
 class TestParseHistoryLimit:

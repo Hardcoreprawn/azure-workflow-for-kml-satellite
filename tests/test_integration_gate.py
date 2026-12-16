@@ -114,8 +114,13 @@ def test_standalone_pipeline_runners_require_the_standard_dts_service(target: st
 
     assert match is not None, f"Missing Make target: {target}"
     recipe = match.group(0)
-    assert "DURABLE_TASK_SCHEDULER_CONNECTION_STRING" in recipe
-    assert "durable-task-scheduler" in recipe
+    assert "local_dts_env.sh" in recipe
+    helper = (ROOT / "scripts" / "local_dts_env.sh").read_text()
+    assert "DURABLE_TASK_SCHEDULER_CONNECTION_STRING" in helper
+    assert "AzureWebJobsStorage" in helper
+    assert "durable-task-scheduler" in helper
+    assert "docker network connect" in helper
+    assert "docker network disconnect" in helper
 
 
 def test_docker_storage_initializer_pins_blob_sdk_to_lockfile() -> None:

@@ -13,7 +13,12 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any, Literal
 
-from treesight.constants import DEFAULT_OUTPUT_CONTAINER, DEFAULT_PROVIDER, PAYLOAD_OFFLOAD_THRESHOLD_BYTES
+from treesight.constants import (
+    DEFAULT_OUTPUT_CONTAINER,
+    DEFAULT_PROVIDER,
+    PAYLOAD_OFFLOAD_THRESHOLD_BYTES,
+    PIPELINE_SUMMARY_DETAIL_FIELDS,
+)
 
 from . import worker_bp as bp
 
@@ -251,6 +256,40 @@ def load_aoi_claim(payload: _Payload) -> dict[str, Any]:
 
     offloader = PayloadOffloader(BlobStorageClient())
     return offloader.load_claim(payload.get("aoi_ref") or payload["ref"])
+
+
+@bp.activity_trigger(input_name="payload")
+def store_pipeline_summary_detail(payload: _Payload) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise TypeError("store_pipeline_summary_detail expects a dict payload")
+
+    instance_id = payload.get("instance_id")
+    field = payload.get("field")
+    chunk_index = payload.get("chunk_index")
+    items = payload.get("items")
+    if (
+        not isinstance(instance_id, str)
+        or not instance_id
+        or field not in PIPELINE_SUMMARY_DETAIL_FIELDS
+        or type(chunk_index) is not int
+        or chunk_index < 0
+        or not isinstance(items, list)
+        or not items
+        or not all(isinstance(item, dict) for item in items)
+    ):
+        raise ValueError("store_pipeline_summary_detail requires a valid summary detail claim")
+    if len(json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8")) >= PAYLOAD_OFFLOAD_THRESHOLD_BYTES:
+        raise ValueError("store_pipeline_summary_detail payload exceeds the Durable history limit")
+
+    from treesight.storage.client import BlobStorageClient
+    from treesight.storage.offload import PayloadOffloader
+
+    ref = PayloadOffloader(BlobStorageClient()).store_claim(
+        instance_id,
+        f"summary_{field}_{chunk_index}",
+        {"field": field, "items": items},
+    )
+    return {"field": field, "ref": ref, "count": len(items)}
 
 
 # ---------------------------------------------------------------------------

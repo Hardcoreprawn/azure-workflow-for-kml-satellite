@@ -185,6 +185,13 @@
         "type": "activityTrigger"
       }
     ],
+    "store_pipeline_summary_detail": [
+      {
+        "direction": "IN",
+        "name": "payload",
+        "type": "activityTrigger"
+      }
+    ],
     "treesight_orchestrator": [
       {
         "direction": "IN",

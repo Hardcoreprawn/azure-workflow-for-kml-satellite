@@ -1,6 +1,6 @@
 .PHONY: help setup dev-up dev-down dev-init \
        dev-all dev-all-stub dev-logs dev-status dev-build dev-rebuild \
-	test-upload ux-smoke test-fast test test-js test-int test-int-live test-int-stripe test-pipeline-local real-acquisition-check blueprint-parity-check verify-local verify-local-api lint fmt check smoke clean prune-branches \
+	test-upload ux-smoke test-fast test test-js test-int test-int-live test-int-stripe test-pipeline-local corpus-check real-acquisition-check blueprint-parity-check verify-local verify-local-api lint fmt check smoke clean prune-branches \
 	sast scan scan-iac scan-fs scan-image lint-actions build-rust ci-local
 
 .PHONY: test-pipeline-local-clean test-bootstrap scan-bootstrap
@@ -177,8 +177,11 @@ test-pipeline-local: ## Unattended local/CI pipeline e2e gate with managed Azuri
 
 real-acquisition-check: ## Run real-world EUDR fixtures against the REAL Planetary Computer provider for manual review (#1379) — not a CI gate
 	@command -v func >/dev/null 2>&1 || { echo "ERROR: func not found. Run: bash scripts/setup_func_tools.sh"; exit 1; }
-	AZURITE_BLOB_HOST=$(AZURITE_BLOB_HOST) uv run python scripts/init_storage.py
-	AZURITE_BLOB_HOST=$(AZURITE_BLOB_HOST) uv run python scripts/real_acquisition_runner.py
+	bash scripts/local_dts_env.sh bash -c 'uv run python scripts/init_storage.py && uv run python scripts/real_acquisition_runner.py'
+
+corpus-check: ## Run the offline AOI corpus against the standard local Azurite and DTS emulators
+	@command -v func >/dev/null 2>&1 || { echo "ERROR: func not found. Run: bash scripts/setup_func_tools.sh"; exit 1; }
+	bash scripts/local_dts_env.sh bash -c 'uv run python scripts/init_storage.py && uv run python scripts/corpus_runner.py'
 
 blueprint-parity-check: ## Verify fail-closed worker/admission route matrix (needs both local hosts)
 	uv run python scripts/validate_blueprint_parity.py

@@ -73,6 +73,10 @@ services:
     image: mcr.microsoft.com/dts/dts-emulator@sha256:93fe4f40eb49b965e334f26dbafdead4edc1ae15f53f7f8d26a7bc7d1b39e621
     environment:
       DTS_TASK_HUB_NAMES: DurableFunctionsHub
+    ports:
+      - target: 8080
+        published: "0"
+        host_ip: 127.0.0.1
 
   # One-off gate runner used by `make ci-local` / scripts/ci_local.sh (#1086).
   # Runs the integration suite inside the published dev image against the
