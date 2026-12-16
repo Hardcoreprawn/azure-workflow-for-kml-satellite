@@ -578,8 +578,11 @@ def _is_ba_doc_path(path: str) -> bool:
     return False
 
 
-def _changed_files_are_ba_docs(*, token: str, owner: str, repo: str, pr: dict[str, Any], number: int) -> bool:
-    changed_files = pr.get("changed_files")
+def _changed_files_are_ba_docs(*, token: str, owner: str, repo: str, number: int) -> bool:
+    pr_details = _github_api(token=token, method="GET", path=f"/repos/{owner}/{repo}/pulls/{number}")
+    if not isinstance(pr_details, dict):
+        raise RuntimeError(f"Open PR #{number} is missing pull request details")
+    changed_files = pr_details.get("changed_files")
     if not isinstance(changed_files, int) or isinstance(changed_files, bool) or changed_files < 0:
         raise RuntimeError(f"Open PR #{number} is missing changed-file count metadata")
     files = _fetch_paginated(token, f"/repos/{owner}/{repo}/pulls/{number}/files")
@@ -596,6 +599,16 @@ def _changed_files_are_ba_docs(*, token: str, owner: str, repo: str, pr: dict[st
         filename = file.get("filename")
         if not isinstance(filename, str) or not filename:
             raise RuntimeError(f"Open PR #{number} has missing filename metadata")
+        status = file.get("status")
+        if not isinstance(status, str) or not status:
+            raise RuntimeError(f"Open PR #{number} has missing file status metadata")
+        previous_filename = file.get("previous_filename")
+        if status == "renamed" and (not isinstance(previous_filename, str) or not previous_filename):
+            raise RuntimeError(f"Open PR #{number} has missing previous filename metadata")
+        if previous_filename is not None:
+            if not isinstance(previous_filename, str) or not previous_filename:
+                raise RuntimeError(f"Open PR #{number} has malformed previous filename metadata")
+            filenames.append(previous_filename)
         filenames.append(filename)
     return all(_is_ba_doc_path(filename) for filename in filenames)
 
@@ -619,7 +632,6 @@ def load_open_agent_pr_capacity(*, token: str, owner: str, repo: str) -> AgentPr
             token=token,
             owner=owner,
             repo=repo,
-            pr=pr,
             number=number,
         ):
             ba_docs_count += 1

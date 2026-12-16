@@ -7,6 +7,8 @@ from scripts.backlog_autopilot import (
     COPILOT_ACTOR_ID,
     AgentPrCapacity,
     IssueCandidate,
+    _fetch_paginated,
+    _is_ba_doc_path,
     assign_issue_to_copilot,
     capacity_bounded_assignment_count,
     compute_budget_status,
@@ -356,7 +358,6 @@ def test_open_agent_pr_capacity_separates_verified_ba_docs(monkeypatch) -> None:
             "draft": False,
             "title": "BA documentation",
             "labels": [{"name": "ba-docs-only"}],
-            "changed_files": 1,
         },
         {
             "number": 4,
@@ -364,7 +365,6 @@ def test_open_agent_pr_capacity_separates_verified_ba_docs(monkeypatch) -> None:
             "draft": False,
             "title": "[WIP] mixed files are work",
             "labels": [{"name": "ba-docs-only"}],
-            "changed_files": 2,
         },
         {
             "number": 5,
@@ -393,25 +393,35 @@ def test_open_agent_pr_capacity_separates_verified_ba_docs(monkeypatch) -> None:
             "draft": False,
             "title": "mislabelled docs lane",
             "labels": [{"name": "agent-origin"}, {"name": "ba-docs-only"}],
-            "changed_files": 1,
         },
     ]
+
+    def fake_api(*, token: str, method: str, path: str) -> dict[str, int]:
+        changed_files = {"/pulls/3": 1, "/pulls/4": 2, "/pulls/8": 1}
+        for suffix, count in changed_files.items():
+            if path.endswith(suffix):
+                return {"changed_files": count}
+        raise AssertionError(f"unexpected path: {path}")
 
     def fake_fetch(token: str, path: str) -> list[dict[str, object]]:
         if path.endswith("/pulls?state=open"):
             return open_prs
         if path.endswith("/pulls/3/files"):
-            return [{"filename": "docs/adr/0001-example.md"}]
+            return [{"filename": "docs/adr/0001-example.md", "status": "modified"}]
         if path.endswith("/pulls/4/files"):
-            return [{"filename": "docs/adr/0001-example.md"}, {"filename": "tests/test_example.py"}]
+            return [
+                {"filename": "docs/adr/0001-example.md", "status": "modified"},
+                {"filename": "tests/test_example.py", "status": "modified"},
+            ]
         if path.endswith("/pulls/8/files"):
-            return [{"filename": "README.md"}]
+            return [{"filename": "README.md", "status": "modified"}]
         raise AssertionError(f"unexpected path: {path}")
 
     monkeypatch.setattr(
         "scripts.backlog_autopilot._fetch_paginated",
         fake_fetch,
     )
+    monkeypatch.setattr("scripts.backlog_autopilot._github_api", fake_api)
 
     capacity = load_open_agent_pr_capacity(token="t", owner="o", repo="r")
 
@@ -427,9 +437,13 @@ def test_ba_docs_label_requires_complete_file_metadata(monkeypatch) -> None:
             "user": {"login": "Hardcoreprawn"},
             "title": "BA documentation",
             "labels": [{"name": "agent-origin"}, {"name": "ba-docs-only"}],
-            "changed_files": 1,
         }
     ]
+
+    monkeypatch.setattr(
+        "scripts.backlog_autopilot._github_api",
+        lambda **_kwargs: {"changed_files": 1},
+    )
 
     def fake_fetch(token: str, path: str) -> list[dict[str, object]]:
         if path.endswith("/pulls?state=open"):
@@ -481,6 +495,37 @@ def test_open_pr_metadata_failure_is_not_an_empty_queue(monkeypatch) -> None:
         load_open_agent_pr_capacity(token="t", owner="o", repo="r")
 
 
+def test_paginated_pr_metadata_rejects_nonlists_and_malformed_items(monkeypatch) -> None:
+    import pytest
+
+    for response, error_message in (("bad response", "non-list"), ([{}, None], "malformed")):
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot._github_api",
+            lambda response=response, **_kwargs: response,
+        )
+        with pytest.raises(RuntimeError, match=error_message):
+            _fetch_paginated("t", "/repos/o/r/pulls")
+
+    monkeypatch.setattr("scripts.backlog_autopilot._github_api", lambda **_kwargs: [])
+    assert _fetch_paginated("t", "/repos/o/r/pulls") == []
+
+
+def test_paginated_pr_metadata_reads_every_page(monkeypatch) -> None:
+    batches = [[{"number": number} for number in range(100)], [{"number": 101}]]
+    calls = 0
+
+    def fake_api(**_kwargs: object) -> list[dict[str, int]]:
+        nonlocal calls
+        batch = batches[calls]
+        calls += 1
+        return batch
+
+    monkeypatch.setattr("scripts.backlog_autopilot._github_api", fake_api)
+
+    assert len(_fetch_paginated("t", "/repos/o/r/pulls")) == 101
+    assert calls == 2
+
+
 def test_missing_pr_labels_fail_closed(monkeypatch) -> None:
     import pytest
 
@@ -492,8 +537,77 @@ def test_missing_pr_labels_fail_closed(monkeypatch) -> None:
         load_open_agent_pr_capacity(token="t", owner="o", repo="r")
 
 
+def test_incomplete_open_pr_metadata_fails_closed(monkeypatch) -> None:
+    import pytest
+
+    invalid_prs = [
+        (None, "malformed open PR"),
+        ({"number": 0, "user": {"login": "Copilot"}, "title": "a", "labels": []}, "valid number"),
+        ({"number": 1, "user": None, "title": "a", "labels": []}, "author metadata"),
+        ({"number": 1, "user": {"login": "Copilot"}, "title": None, "labels": []}, "title metadata"),
+        (
+            {"number": 1, "user": {"login": "Copilot"}, "title": "a", "labels": [{}]},
+            "malformed labels",
+        ),
+    ]
+    for pr, error_message in invalid_prs:
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot._fetch_paginated",
+            lambda token, path, pr=pr: [pr],
+        )
+        with pytest.raises(RuntimeError, match=error_message):
+            load_open_agent_pr_capacity(token="t", owner="o", repo="r")
+
+
+def test_ba_doc_path_allowlist_handles_diagrams_and_unsafe_paths() -> None:
+    assert _is_ba_doc_path("docs/diagrams/architecture.mmd")
+    assert not _is_ba_doc_path("docs/diagrams/architecture.txt")
+    assert not _is_ba_doc_path("docs/../README.md")
+    assert not _is_ba_doc_path("/docs/architecture.md")
+    assert not _is_ba_doc_path("README.md")
+
+
+def test_ba_docs_metadata_errors_and_empty_file_list_fail_closed(monkeypatch) -> None:
+    import pytest
+
+    open_pr = {
+        "number": 16,
+        "user": {"login": "Hardcoreprawn"},
+        "title": "BA docs",
+        "labels": [{"name": "agent-origin"}, {"name": "ba-docs-only"}],
+    }
+
+    def capacity_for(details: object, files: list[dict[str, object]]) -> AgentPrCapacity:
+        monkeypatch.setattr(
+            "scripts.backlog_autopilot._fetch_paginated",
+            lambda token, path: [open_pr] if path.endswith("/pulls?state=open") else files,
+        )
+        monkeypatch.setattr("scripts.backlog_autopilot._github_api", lambda **_kwargs: details)
+        return load_open_agent_pr_capacity(token="t", owner="o", repo="r")
+
+    for details, files, error_message in (
+        (None, [], "pull request details"),
+        ({}, [], "changed-file count"),
+        ({"changed_files": True}, [], "changed-file count"),
+        ({"changed_files": 2}, [{"filename": "docs/guide.md", "status": "modified"}], "mismatch"),
+        (
+            {"changed_files": 1},
+            [{"filename": "docs/guide.md", "previous_filename": 42, "status": "modified"}],
+            "malformed previous filename",
+        ),
+        ({"changed_files": 1}, [{"filename": "docs/guide.md"}], "file status"),
+    ):
+        with pytest.raises(RuntimeError, match=error_message):
+            capacity_for(details, files)
+
+    assert capacity_for({"changed_files": 0}, []) == AgentPrCapacity(work=1, ba_docs=0)
+
+
 def test_changed_file_api_error_propagates(monkeypatch) -> None:
     import pytest
+
+    def failing_api(**_kwargs: object) -> None:
+        raise RuntimeError("GitHub API error")
 
     def fake_fetch(token: str, path: str) -> list[dict[str, object]]:
         if path.endswith("/pulls?state=open"):
@@ -503,13 +617,66 @@ def test_changed_file_api_error_propagates(monkeypatch) -> None:
                     "user": {"login": "Hardcoreprawn"},
                     "title": "BA documentation",
                     "labels": [{"name": "agent-origin"}, {"name": "ba-docs-only"}],
-                    "changed_files": 1,
                 }
             ]
-        raise RuntimeError("GitHub API error")
+        return [{"filename": "docs/adr/0001-example.md"}]
 
     monkeypatch.setattr("scripts.backlog_autopilot._fetch_paginated", fake_fetch)
+    monkeypatch.setattr("scripts.backlog_autopilot._github_api", failing_api)
     with pytest.raises(RuntimeError, match="GitHub API error"):
+        load_open_agent_pr_capacity(token="t", owner="o", repo="r")
+
+
+def test_renamed_runtime_file_cannot_enter_ba_docs_lane(monkeypatch) -> None:
+    open_pr = {
+        "number": 14,
+        "user": {"login": "Hardcoreprawn"},
+        "title": "Rename runtime file into docs",
+        "labels": [{"name": "agent-origin"}, {"name": "ba-docs-only"}],
+        "changed_files": 1,
+    }
+
+    monkeypatch.setattr(
+        "scripts.backlog_autopilot._fetch_paginated",
+        lambda token, path: (
+            [open_pr]
+            if path.endswith("/pulls?state=open")
+            else [{"filename": "docs/tool.md", "previous_filename": "scripts/tool.py", "status": "renamed"}]
+        ),
+    )
+    monkeypatch.setattr(
+        "scripts.backlog_autopilot._github_api",
+        lambda **_kwargs: {"changed_files": 1},
+    )
+
+    capacity = load_open_agent_pr_capacity(token="t", owner="o", repo="r")
+
+    assert capacity == AgentPrCapacity(work=1, ba_docs=0)
+
+
+def test_renamed_file_without_previous_path_fails_closed(monkeypatch) -> None:
+    import pytest
+
+    open_pr = {
+        "number": 15,
+        "user": {"login": "Hardcoreprawn"},
+        "title": "Rename into docs",
+        "labels": [{"name": "agent-origin"}, {"name": "ba-docs-only"}],
+        "changed_files": 1,
+    }
+
+    monkeypatch.setattr(
+        "scripts.backlog_autopilot._fetch_paginated",
+        lambda token, path: (
+            [open_pr] if path.endswith("/pulls?state=open") else [{"filename": "docs/tool.md", "status": "renamed"}]
+        ),
+    )
+    monkeypatch.setattr(
+        "scripts.backlog_autopilot._github_api",
+        lambda **_kwargs: {"changed_files": 1},
+    )
+
+    with pytest.raises(RuntimeError, match="previous filename"):
         load_open_agent_pr_capacity(token="t", owner="o", repo="r")
 
 
