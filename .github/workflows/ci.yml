@@ -120,6 +120,8 @@ jobs:
         with:
           tofu_version: "1.13.2"
           tofu_wrapper: false
+      - name: Validate retained infrastructure activation guard
+        run: make test-retained-infra
       - name: Validate isolated bootstrap contracts
         run: make test-bootstrap
       - name: Validate isolated foundation contracts and all mock phases
@@ -267,7 +269,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Install Python dependencies

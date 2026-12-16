@@ -91,7 +91,7 @@ test-bootstrap: ## Validate bootstrap schema and mocked contracts; no Azure cred
 	@test ! -f infra/tofu/bootstrap/errored_test.tfstate || { echo "ERROR: bootstrap tests left errored_test.tfstate; inspect it before cleanup." >&2; exit 1; }
 	python3 -m scripts.test_foundation_grant_retention --tofu "$(TOFU)"
 
-.PHONY: test-foundation test-foundation-mutations scan-foundation
+.PHONY: test-foundation test-foundation-mutations scan-foundation test-retained-infra
 test-foundation: ## Validate isolated foundation raw contracts and mock plans; never Azure/backend access
 	$(TOFU) -chdir=infra/tofu/foundation fmt -check -recursive
 	$(TOFU) -chdir=infra/tofu/foundation init -backend=false -input=false -lockfile=readonly
@@ -100,6 +100,18 @@ test-foundation: ## Validate isolated foundation raw contracts and mock plans; n
 	@$(TOFU) -chdir=infra/tofu/foundation test -json -verbose > .validation/foundation/events.jsonl || { cat .validation/foundation/events.jsonl; exit 1; }
 	python3 -m scripts.foundation_native_plans .validation/foundation/events.jsonl .validation/foundation/plans
 	@test ! -f infra/tofu/foundation/errored_test.tfstate || { echo "ERROR: foundation native test left state; investigate." >&2; exit 1; }
+
+test-retained-infra: ## Prove direct root apply is blocked, using no Azure/backend access
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard fmt -check -recursive
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard init -backend=false -input=false
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard validate -no-color
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard test -no-color
+	@set -euo pipefail; \
+	if output="$$( $(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard apply -auto-approve -input=false -no-color 2>&1)"; then \
+		echo "ERROR: direct root apply was not blocked." >&2; exit 1; \
+	fi; \
+	grep -Fq "Cloud activation is blocked pending" <<< "$$output" || { printf '%s\n' "$$output" >&2; exit 1; }; \
+	printf '%s\n' "$$output"
 
 test-foundation-mutations: test-bootstrap test-foundation ## Prove native gates reject Blob/Cosmos source mutations, offline
 	python3 -m scripts.test_foundation_mutations --tofu "$(TOFU)"
