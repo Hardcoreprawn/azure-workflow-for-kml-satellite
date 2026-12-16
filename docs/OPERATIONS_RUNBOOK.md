@@ -962,6 +962,9 @@ prevent its installation; it does not establish in-memory fallback.
 At request time, `logger=treesight.security.rate_limit` warnings containing
 `Azure Table error` or `all retries exhausted` and `failing open` mean affected
 requests are allowed without throttling, not switched to in-memory enforcement.
+Other Table errors can escape without either warning: if `ratelimits` is missing,
+inserting a new counter can fail the request. Check Functions worker exception
+logs and verify that `ratelimits` exists in the configured storage account.
 Function readiness does not establish the active backend or shared cross-instance
 enforcement.
 The retired demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings
