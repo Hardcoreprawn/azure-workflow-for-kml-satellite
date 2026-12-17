@@ -56,6 +56,43 @@ def test_local_management_polling_tries_keys_in_headers_without_url_secret(monke
     assert all("key" not in url and "code=" not in url for url, _ in requests)
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_local_polling_restores_offloaded_inventory_or_fails_explicitly(monkeypatch, available):
+    from blueprints.pipeline._status import SummaryArtifactInventoryUnavailableError
+
+    ref = "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json"
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "runtimeStatus": "Completed",
+        "output": {
+            "instance_id": "run-1",
+            "status": "completed",
+            "details_refs": [{"field": "download_results", "container": "kml-output", "ref": ref, "count": 1}],
+            "artifacts": {"rawImageryPaths": []},
+        },
+    }
+    monkeypatch.setattr(management.httpx, "get", MagicMock(return_value=response))
+    storage = MagicMock()
+    if available:
+        storage.download_json.return_value = {
+            "field": "download_results",
+            "items": ["imagery/raw/aoi-0/scene-0.tif"],
+        }
+    else:
+        storage.download_json.side_effect = FileNotFoundError("inventory missing")
+    monkeypatch.setattr("treesight.storage.client.BlobStorageClient", MagicMock(return_value=storage))
+
+    url = "http://localhost/runtime/webhooks/durabletask/instances/run-1"
+    if available:
+        code, kind, payload = management.fetch_poll_status(url)
+        assert (code, kind) == (200, "status")
+        assert payload is not None
+        assert payload["output"]["artifacts"]["rawImageryPaths"] == ["imagery/raw/aoi-0/scene-0.tif"]
+    else:
+        with pytest.raises(SummaryArtifactInventoryUnavailableError):
+            management.fetch_poll_status(url)
+
+
 @pytest.mark.parametrize("host", ["localhost:7071", "127.0.0.1:7072"])
 def test_loopback_management_polling_discovers_keys_only_after_unauthorized(monkeypatch, host):
     service = MagicMock()

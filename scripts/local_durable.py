@@ -63,8 +63,9 @@ def fetch_poll_status(
         or payload["runtimeStatus"] not in statuses
     ):
         return 200, "invalid_status", None
-    from blueprints.pipeline._status import _reshape_output
+    from blueprints.pipeline._status import _reshape_output, _summary_artifacts
 
     if isinstance(payload.get("output"), dict):
-        payload = {**payload, "output": _reshape_output(payload["output"])}
+        output = {**_reshape_output(payload["output"]), "artifacts": _summary_artifacts(payload["output"])}
+        payload = {**payload, "output": output}
     return 200, "status", payload
