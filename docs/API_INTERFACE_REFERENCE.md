@@ -152,10 +152,12 @@ The [enrichment contract](ENRICHMENT_AOI_MODEL.md#polygon-model) owns topology
 and analytical semantics. Flat `exterior_coords`, `interior_coords` and per-AOI
 `coords` are not alternative geometry formats.
 
-Ingestion transports `per_aoi_geometries` through enrichment activities and
-finalization. A bbox cannot replace missing source geometry. This is a direct
-pre-live schema change: regenerate local claims/manifests and restart in-flight
-local orchestrations rather than mixing old and new activity payloads.
+Durable orchestration messages carry AOI claim references and bounded summaries,
+not `per_aoi_geometries`. Enrichment activities resolve geometry from Blob
+claims, and oversized activity results remain claim-checked until finalization.
+A bbox cannot replace missing source geometry. This is a direct pre-live schema
+change: regenerate local claims/manifests and restart in-flight local
+orchestrations rather than mixing old and new activity payloads.
 
 Monitoring creation requires `aoi_geometry.geometry` in this same canonical form,
 alongside `aoi_geometry.centroid`. Scheduled enrichment receives the complete
@@ -235,11 +237,10 @@ optional fields live in the implementation and
 
 | Activity | Input Contract | Output Contract |
 | --- | --- | --- |
-| `parse_kml` | BlobEvent fields | Feature dictionaries or offloaded `{ref, count}` |
-| `load_offloaded_features` | `ref` | Feature dictionaries |
-| `prepare_aoi` | `feature`, optional `buffer_m` | AOI dictionary |
-| `store_aoi_claims` | `instance_id`, `aois` | Claim references `{claim_id, ref, key}` |
+| `parse_kml` | BlobEvent fields | Feature dictionaries or per-feature refs `{feature_refs, count}` |
+| `prepare_aoi` | Inline `feature` or `feature_ref`, `instance_id`, `aoi_index`, optional `buffer_m` | AOI claim ref plus compact routing/telemetry fields |
 | `load_aoi_claim` | `aoi_ref` or `ref` | AOI dictionary |
+| `store_pipeline_summary_detail` | `instance_id`, artifact-path `field`, nonnegative `chunk_index`, nonempty bounded path strings, output container and run metadata prefix | `{field, container, ref, count}` for a run-owned path-inventory chunk |
 | `write_metadata` | AOI/claim, source, processing ID, timestamp, output container | Metadata and archive paths |
 | `acquire_imagery` | AOI/claim, provider and filters | Acquisition outcome |
 | `acquire_composite` | AOI/claim, filters, temporal count | Acquisition outcomes |

@@ -15,6 +15,7 @@ from treesight.security.rate_limit import get_client_ip, get_pipeline_limiter
 
 from . import bp
 from ._status import (
+    SummaryArtifactInventoryUnavailableError,
     _durable_status_payload,
     _fetch_instance_telemetry_hint,
     _needs_telemetry_recovery,
@@ -82,7 +83,10 @@ async def _build_orchestrator_status_response(
     telemetry_hint = None
     if _needs_telemetry_recovery(status):
         telemetry_hint = await asyncio.to_thread(_fetch_instance_telemetry_hint, instance_id)
-    result = _durable_status_payload(status, telemetry_hint=telemetry_hint)
+    try:
+        result = await asyncio.to_thread(_durable_status_payload, status, telemetry_hint=telemetry_hint)
+    except SummaryArtifactInventoryUnavailableError:
+        return error_response(503, "Run artifact inventory is temporarily unavailable. Please retry.", req=req)
     return func.HttpResponse(
         json.dumps(result, default=str),
         status_code=200,

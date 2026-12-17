@@ -1,8 +1,8 @@
 """Durable orchestrator: four-phase sequential pipeline with fan-out parallelism.
 
-Uses claim-check pattern to keep orchestrator history entries below 48 KiB
-regardless of AOI count.  AOI geometry is stored in blob storage after
-ingestion; subsequent phases receive only lightweight ``{ref, key}`` refs.
+Uses claim checks to keep AOI geometry and oversized activity results out of
+Durable messages. AOI references are bounded by the 500-feature input cap;
+the maximum-count enrichment activity payloads stay below DTS's 1 MiB limit.
 
 Each phase is a generator function that yields Durable Functions tasks
 and returns a result dict.  Phase implementations live in sibling
@@ -13,14 +13,23 @@ NOTE: Do NOT add ``from __future__ import annotations`` to this module.
 See blueprints/pipeline/__init__.py for details.
 """
 
+import json
 import logging
 from collections.abc import Generator
 from typing import Any, cast
 
 import azure.durable_functions as df
 
-from treesight.constants import DEFAULT_OUTPUT_CONTAINER
-from treesight.pipeline.orchestrator import build_pipeline_summary, derive_project_context
+from treesight.constants import (
+    DEFAULT_OUTPUT_CONTAINER,
+    DTS_MESSAGE_LIMIT_BYTES,
+    PIPELINE_SUMMARY_DETAIL_FANOUT,
+)
+from treesight.pipeline.orchestrator import (
+    build_pipeline_summary,
+    compact_pipeline_summary,
+    derive_project_context,
+)
 
 from . import worker_bp as bp
 from ._aggregation import _aggregate_aoi_results, _validate_aoi_results
@@ -72,7 +81,7 @@ def _progressive_pipeline(
     AOI independently.  Returns a list of per-AOI result dicts.
     """
     aoi_refs: list[dict[str, str]] = ing["aoi_refs"]
-    aoi_area_by_name: dict[str, float] = ing["aoi_area_by_name"]
+    aoi_area_by_key: dict[str, float] = ing["aoi_area_by_key"]
     total = len(aoi_refs)
 
     context.set_custom_status(
@@ -89,7 +98,7 @@ def _progressive_pipeline(
             "aoi_pipeline",
             input_={
                 "aoi_ref": ref,
-                "aoi_area_ha": aoi_area_by_name.get(ref["key"], 0.0),
+                "aoi_area_ha": aoi_area_by_key.get(ref["key"], 0.0),
                 "pipeline_input": inp,
                 "project_context": ctx,
             },
@@ -144,7 +153,7 @@ def _dispatch_acq_ful(
     if len(ing["aoi_refs"]) > 1:
         prog = yield from _progressive_pipeline(context, inp, ctx, ing, instance_id)
         return _aggregate_aoi_results(prog["aoi_results"], expected_refs=ing["aoi_refs"])
-    acq = yield from _phase_acquisition(context, inp, ing["aoi_refs"], ing["aoi_area_by_name"])
+    acq = yield from _phase_acquisition(context, inp, ing["aoi_refs"], ing["aoi_area_by_key"])
     ful = yield from _phase_fulfilment(context, inp, ctx, acq)
     return acq["acquisition"], ful["fulfilment"]
 
@@ -162,6 +171,35 @@ def _apply_enrichment_to_summary(summary: dict[str, Any], enrichment: dict[str, 
     for k in ("resource_usage", "estimated_cost_pence"):
         if enrichment.get(k) is not None:
             summary[k] = enrichment[k]
+
+
+def _store_summary_details(
+    context: df.DurableOrchestrationContext,
+    summary: dict[str, Any],
+    instance_id: str,
+    output_container: str,
+    project_context: dict[str, str],
+) -> _PhaseGen:
+    summary_prefix = (
+        f"metadata/{project_context['project_name']}/{project_context['timestamp']}/summary_details/{instance_id}"
+    )
+    bounded, chunks = compact_pipeline_summary(
+        summary,
+        output_container=output_container,
+        summary_prefix=summary_prefix,
+    )
+    refs: list[dict[str, Any]] = []
+    for offset in range(0, len(chunks), PIPELINE_SUMMARY_DETAIL_FANOUT):
+        batch = chunks[offset : offset + PIPELINE_SUMMARY_DETAIL_FANOUT]
+        tasks = [context.call_activity("store_pipeline_summary_detail", chunk) for chunk in batch]
+        refs.extend((yield context.task_all(tasks)))
+
+    if refs:
+        bounded = {**bounded, "details_refs": refs}
+    encoded = json.dumps(bounded, default=str, separators=(",", ":")).encode("utf-8")
+    if len(encoded) >= DTS_MESSAGE_LIMIT_BYTES:
+        raise ValueError(f"Pipeline summary output exceeds the {DTS_MESSAGE_LIMIT_BYTES}-byte DTS limit")
+    return bounded
 
 
 @bp.orchestration_trigger(context_name="context")
@@ -184,8 +222,7 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
             context,
             inp,
             ctx,
-            ing["all_coords"],
-            ing["per_aoi_geometries"],
+            ing["aoi_refs"],
             output_container,
         )
         summary = build_pipeline_summary(
@@ -197,6 +234,7 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
             fulfilment=ful_s,
         )
         _apply_enrichment_to_summary(summary, enrichment)
+        summary = yield from _store_summary_details(context, summary, instance_id, output_container, ctx)
         context.set_custom_status({"phase": "completed", "step": "done"})
         if user_id and tier != "demo" and inp.get("org_id"):
             yield from _safe_finalize_run(context, inp["org_id"], instance_id, "completed")

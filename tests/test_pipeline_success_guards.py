@@ -67,7 +67,7 @@ def test_dispatch_validates_out_of_order_winners_against_their_tasks(fault: str)
         tasks[1].result = RuntimeError("original child cause")
     context = MagicMock()
     context.call_sub_orchestrator.side_effect = tasks
-    generator = _dispatch_acq_ful(context, {}, {}, {"aoi_refs": refs, "aoi_area_by_name": {}}, "run")
+    generator = _dispatch_acq_ful(context, {}, {}, {"aoi_refs": refs, "aoi_area_by_key": {}}, "run")
     next(generator)
     if fault != "none":
         with pytest.raises(ValueError):

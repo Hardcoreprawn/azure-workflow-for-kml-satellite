@@ -53,22 +53,21 @@ CTX = {"project_name": "proj", "timestamp": "2024-01-01T00-00-00"}
 
 class TestPhaseIngestion:
     def test_offloaded_features_path(self):
-        """When parse_kml returns a claim-check ref, load_offloaded_features is used."""
+        """Offloaded feature refs are sent directly to AOI preparation."""
         context = MagicMock()
 
-        # Yields, in order: parse_kml, load_offloaded_features, prepare_aoi
-        # (task_all), store_aoi_claims, write_metadata (task_all).
+        # Yields: parse_kml, prepare_aoi task_all, then write_metadata task_all.
         responses = [
-            {"ref": "claims/kml-ref.json"},  # parse_kml — offloaded (dict, not list)
-            [{"feature_name": "A"}],  # load_offloaded_features
+            {"feature_refs": ["claims/kml-ref.json"], "count": 1},
             [
                 {
+                    "ref": "claims/aoi-0.json",
+                    "key": "A",
                     "feature_name": "A",
                     "area_ha": 1.0,
-                    "geometry": {"parts": [{"outer": [[0, 0], [1, 0], [1, 1], [0, 0]]}]},
+                    "centroid": [0.5, 0.5],
                 }
             ],
-            [{"ref": "claims/aoi-0.json", "key": "A"}],  # store_aoi_claims
             [{"status": "ok"}],  # write_metadata
         ]
 
@@ -77,6 +76,9 @@ class TestPhaseIngestion:
 
         assert result["ingestion"]["offloaded"] is True
         assert result["ingestion"]["feature_count"] == 1
+        preparation_call = next(call for call in context.call_activity.call_args_list if call.args[0] == "prepare_aoi")
+        assert preparation_call.args[1]["feature_ref"] == "claims/kml-ref.json"
+        assert "feature" not in preparation_call.args[1]
 
 
 class TestPhaseAcquisition:
@@ -85,7 +87,7 @@ class TestPhaseAcquisition:
         aoi_refs = [{"key": "A", "ref": "claims/aoi-0.json"}]
         # Yields: task_all(acq_tasks) then task_all(poll_tasks).
         responses = [
-            [[{"order_id": "ord-1", "aoi_feature_name": "A"}]],
+            [[{"order_id": "ord-1", "aoi_feature_name": "A", "aoi_key": "A"}]],
             [{"order_id": "ord-1", "state": "ready", "aoi_feature_name": "A", "is_terminal": True}],
         ]
 
@@ -123,11 +125,11 @@ class TestFulfilBatch:
 class TestFulfilDownloadAndPostProcess:
     def test_fulfil_download_returns_all_results(self):
         context = MagicMock()
-        download_results = [{"state": "completed", "aoi_feature_name": "A"}]
+        download_results = [{"state": "completed", "aoi_feature_name": "A", "aoi_key": "A"}]
 
         gen = _fulfil_download(
             context,
-            [{"order_id": "ord-1", "aoi_feature_name": "A"}],
+            [{"order_id": "ord-1", "aoi_feature_name": "A", "aoi_key": "A"}],
             {},
             CTX,
             {},
@@ -145,7 +147,7 @@ class TestFulfilDownloadAndPostProcess:
 
         gen = _fulfil_post_process(
             context,
-            [{"state": "completed", "aoi_feature_name": "A"}],
+            [{"state": "completed", "aoi_feature_name": "A", "aoi_key": "A"}],
             {},
             CTX,
             {"A": "claims/aoi-0.json"},
@@ -161,11 +163,11 @@ class TestPhaseFulfilment:
         """Covers the batch_ready branch plus the download/post-process glue."""
         context = MagicMock()
         batch_submit_result = [{"job_id": "j1", "task_id": "t1", "state": "completed"}]
-        download_results = [{"state": "completed", "aoi_feature_name": "B"}]
+        download_results = [{"state": "completed", "aoi_feature_name": "B", "aoi_key": "B"}]
         pp_results = [{"state": "completed", "clipped": True}]
 
         acq_result = {
-            "serverless_ready": [{"order_id": "ord-2", "aoi_feature_name": "B"}],
+            "serverless_ready": [{"order_id": "ord-2", "aoi_feature_name": "B", "aoi_key": "B"}],
             "batch_ready": [{"order_id": "ord-1", "aoi_feature_name": "A"}],
             "asset_urls": {},
             "order_meta": {},
@@ -184,18 +186,61 @@ class TestPhaseFulfilment:
 
 
 class TestPhaseEnrichment:
-    def test_no_coords_short_circuits(self):
+    def test_no_aoi_refs_short_circuits(self):
         context = MagicMock()
 
-        gen = _phase_enrichment(context, {}, CTX, [], [], "output")
+        gen = _phase_enrichment(context, {}, CTX, [], "output")
         result = _drain(gen, [])
 
         assert result == {}
 
+    def test_maximum_aoi_reference_fanout_fits_dts_message_limit(self):
+        import json
+
+        from treesight.constants import DTS_MESSAGE_LIMIT_BYTES, MAX_FEATURES_PER_KML
+
+        context = MagicMock()
+        context.instance_id = "00000000-0000-4000-8000-000000000000"
+        aoi_refs = [
+            {
+                "ref": f"claims/{context.instance_id}/aoi_{index}.json",
+                "key": f"aoi_{index}",
+                "area_ha": 1.7976931348623157e308,
+                "centroid": [179.99999999999997, -89.99999999999997],
+            }
+            for index in range(MAX_FEATURES_PER_KML)
+        ]
+        data_sources_and_imagery = [{"weather": {}}, {"imagery": []}]
+        per_aoi_results = [
+            {"aoi_index": index, "ref": f"claims/{context.instance_id}/enrichment_aoi_{index}.json"}
+            for index in range(MAX_FEATURES_PER_KML)
+        ]
+        context.task_all.side_effect = [data_sources_and_imagery, per_aoi_results]
+
+        gen = _phase_enrichment(context, {}, CTX, aoi_refs, "output")
+        _drain(gen, [data_sources_and_imagery, per_aoi_results, {"manifest_path": "manifest.json"}])
+
+        activity_payloads = [
+            call.args[2]
+            for call in context.call_activity_with_retry.call_args_list
+            if call.args[0] in {"enrich_data_sources", "enrich_imagery", "enrich_single_aoi", "enrich_finalize"}
+        ]
+        serialized_sizes = [
+            len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
+            for payload in activity_payloads
+        ]
+        assert len(aoi_refs) == MAX_FEATURES_PER_KML
+        assert len(activity_payloads) == MAX_FEATURES_PER_KML + 3
+        assert max(serialized_sizes) < DTS_MESSAGE_LIMIT_BYTES
+
     def test_full_drain_with_per_aoi_fanout(self):
         context = MagicMock()
+        context.instance_id = "run-1"
         data_sources_and_imagery = [{"weather": {}}, {"imagery": []}]
-        per_aoi_results = [{"aoi": "A"}, {"aoi": "B"}]
+        per_aoi_results = [
+            {"aoi_index": 0, "ref": "claims/run-1/enrichment_aoi_0.json"},
+            {"aoi_index": 1, "ref": "claims/run-1/enrichment_aoi_1.json"},
+        ]
         enrichment_manifest = {"manifest": True}
         context.task_all.side_effect = [data_sources_and_imagery, per_aoi_results]
 
@@ -203,13 +248,28 @@ class TestPhaseEnrichment:
             context,
             {},
             CTX,
-            [[0.0, 0.0]],
-            [{"name": "A"}, {"name": "B"}],
+            [{"ref": "claims/aoi/A.json", "key": "A"}, {"ref": "claims/aoi/B.json", "key": "B"}],
             "output",
         )
         result = _drain(gen, [data_sources_and_imagery, per_aoi_results, enrichment_manifest])
 
         assert result == enrichment_manifest
+        enrichment_calls = [
+            call for call in context.call_activity_with_retry.call_args_list if call.args[0] == "enrich_single_aoi"
+        ]
+        assert len(enrichment_calls) == 2
+        assert all(call.args[2]["instance_id"] == "run-1" for call in enrichment_calls)
+        parallel_calls = [
+            call
+            for call in context.call_activity_with_retry.call_args_list
+            if call.args[0] in {"enrich_data_sources", "enrich_imagery"}
+        ]
+        assert len(parallel_calls) == 2
+        assert all(call.args[2]["instance_id"] == "run-1" for call in parallel_calls)
+        assert context.call_activity_with_retry.call_args.args[2]["aoi_refs"] == [
+            {"ref": "claims/aoi/A.json", "key": "A"},
+            {"ref": "claims/aoi/B.json", "key": "B"},
+        ]
 
 
 class TestSafeFinalizeRun:

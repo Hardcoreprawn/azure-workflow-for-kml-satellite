@@ -115,7 +115,7 @@ def _build_order_lookups(
 
 def _split_batch_routing(
     ready: list[dict[str, Any]],
-    aoi_area_by_name: dict[str, float],
+    aoi_area_by_key: dict[str, float],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split ready outcomes into serverless vs Azure Batch tiers.
 
@@ -126,7 +126,7 @@ def _split_batch_routing(
     serverless: list[dict[str, Any]] = []
     batch: list[dict[str, Any]] = []
     for outcome in ready:
-        area = aoi_area_by_name.get(outcome.get("aoi_feature_name", ""), 0.0)
+        area = aoi_area_by_key.get(outcome.get("aoi_key", ""), 0.0)
         if needs_batch_fallback(area):
             batch.append(outcome)
         else:
@@ -142,6 +142,7 @@ def _acq_payload(
     """Build a single acquisition activity payload from a claim ref."""
     base: dict[str, Any] = {
         "aoi_ref": ref["ref"],
+        "aoi_key": ref["key"],
         "provider_name": inp.get("provider_name", DEFAULT_PROVIDER),
         "provider_config": inp.get("provider_config"),
         "imagery_filters": inp.get("imagery_filters"),
@@ -159,6 +160,7 @@ def _poll_payload(order: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         "order_id": order.get("order_id", ""),
         "scene_id": order.get("scene_id", ""),
         "aoi_feature_name": order.get("aoi_feature_name", ""),
+        "aoi_key": order["aoi_key"],
         "provider_name": inp.get("provider_name", DEFAULT_PROVIDER),
         "provider_config": inp.get("provider_config"),
         "overrides": inp,
@@ -179,7 +181,8 @@ def _download_payload(
     return {
         "outcome": outcome,
         "asset_url": asset_urls.get(oid, ""),
-        "aoi_ref": aoi_ref_lookup.get(outcome.get("aoi_feature_name", "")),
+        "aoi_ref": aoi_ref_lookup.get(outcome.get("aoi_key", "")),
+        "aoi_key": outcome["aoi_key"],
         "role": order_meta.get(oid, {}).get("role", ""),
         "collection": order_meta.get(oid, {}).get("collection", ""),
         "provider_name": inp.get("provider_name", DEFAULT_PROVIDER),
@@ -200,7 +203,8 @@ def _post_process_payload(
     """Build a single post_process_imagery activity payload."""
     return {
         "download_result": dl,
-        "aoi_ref": aoi_ref_lookup.get(dl.get("aoi_feature_name", "")),
+        "aoi_ref": aoi_ref_lookup.get(dl.get("aoi_key", "")),
+        "aoi_key": dl["aoi_key"],
         "project_name": ctx["project_name"],
         "timestamp": ctx["timestamp"],
         "target_crs": inp.get("target_crs", "EPSG:4326"),

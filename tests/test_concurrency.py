@@ -419,6 +419,31 @@ class TestSafeMode:
         with (
             patch("treesight.config.SAFE_MODE", False),
             patch(
+                "blueprints.pipeline.activities._load_enrichment_aoi_context",
+                return_value=(
+                    [],
+                    [
+                        {
+                            "geometry": {
+                                "parts": [
+                                    {
+                                        "outer": [
+                                            [0, 0],
+                                            [1, 0],
+                                            [1, 1],
+                                            [0, 1],
+                                            [0, 0],
+                                        ],
+                                        "inners": [],
+                                    }
+                                ],
+                                "crs": "EPSG:4326",
+                            }
+                        }
+                    ],
+                ),
+            ),
+            patch(
                 "treesight.pipeline.enrichment.enrich_data_sources",
                 return_value={"enriched": True},
             ),
@@ -427,7 +452,7 @@ class TestSafeMode:
                 {
                     "instance_id": "test-id",
                     "user_id": "u1",
-                    "coords": [],
+                    "aoi_refs": [{"ref": "claims/test/aoi_0.json"}],
                     "eudr_mode": False,
                 }
             )

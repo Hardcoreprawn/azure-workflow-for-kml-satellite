@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import subprocess
 from functools import partial
 from io import BytesIO
@@ -53,6 +54,43 @@ def test_local_management_polling_tries_keys_in_headers_without_url_secret(monke
     assert result[:2] == (200, "status")
     assert [headers["x-functions-key"] for _, headers in requests] == ["old-test-key", "current-test-key"]
     assert all("key" not in url and "code=" not in url for url, _ in requests)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_local_polling_restores_offloaded_inventory_or_fails_explicitly(monkeypatch, available):
+    from blueprints.pipeline._status import SummaryArtifactInventoryUnavailableError
+
+    ref = "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json"
+    response = MagicMock(status_code=200)
+    response.json.return_value = {
+        "runtimeStatus": "Completed",
+        "output": {
+            "instance_id": "run-1",
+            "status": "completed",
+            "details_refs": [{"field": "download_results", "container": "kml-output", "ref": ref, "count": 1}],
+            "artifacts": {"rawImageryPaths": []},
+        },
+    }
+    monkeypatch.setattr(management.httpx, "get", MagicMock(return_value=response))
+    storage = MagicMock()
+    if available:
+        storage.download_json.return_value = {
+            "field": "download_results",
+            "items": ["imagery/raw/aoi-0/scene-0.tif"],
+        }
+    else:
+        storage.download_json.side_effect = FileNotFoundError("inventory missing")
+    monkeypatch.setattr("treesight.storage.client.BlobStorageClient", MagicMock(return_value=storage))
+
+    url = "http://localhost/runtime/webhooks/durabletask/instances/run-1"
+    if available:
+        code, kind, payload = management.fetch_poll_status(url)
+        assert (code, kind) == (200, "status")
+        assert payload is not None
+        assert payload["output"]["artifacts"]["rawImageryPaths"] == ["imagery/raw/aoi-0/scene-0.tif"]
+    else:
+        with pytest.raises(SummaryArtifactInventoryUnavailableError):
+            management.fetch_poll_status(url)
 
 
 @pytest.mark.parametrize("host", ["localhost:7071", "127.0.0.1:7072"])
@@ -134,6 +172,33 @@ class TestBuildFuncHostEnv:
         overridden unconditionally, never a setdefault."""
         env = runner.build_func_host_env({"AzureWebJobsScriptRoot": "/home/site/wwwroot"})
         assert env["AzureWebJobsScriptRoot"] == str(runner.REPO_ROOT)
+
+    def test_pins_pwd_to_repo_root(self):
+        env = runner.build_func_host_env({"PWD": "/workspace"})
+        assert env["PWD"] == str(runner.REPO_ROOT)
+
+    def test_client_claim_hydration_uses_the_selected_azurite_connection(self, monkeypatch):
+        monkeypatch.setenv("AzureWebJobsStorage", "inherited-remote-storage")
+        monkeypatch.setattr(runner, "AZURITE_CONN_STR", "selected-azurite-connection")
+
+        runner.configure_local_client_storage()
+
+        assert os.environ[runner._AZURE_WEB_JOBS_STORAGE_KEY] == "selected-azurite-connection"
+
+    def test_host_start_requires_dts_connection_before_launch(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("DURABLE_TASK_SCHEDULER_CONNECTION_STRING", raising=False)
+        launch = MagicMock()
+        monkeypatch.setattr(runner.subprocess, "Popen", launch)
+
+        with pytest.raises(RuntimeError, match="DURABLE_TASK_SCHEDULER_CONNECTION_STRING"):
+            runner._start_role_host(
+                role="compute",
+                port=7071,
+                log_path=tmp_path / "host.log",
+                test_mode=True,
+            )
+
+        launch.assert_not_called()
 
     def test_forces_filesystem_secrets_storage(self):
         """The Functions host's blob-backed secrets repository resolves

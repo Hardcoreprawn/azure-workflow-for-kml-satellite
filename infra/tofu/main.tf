@@ -105,7 +105,10 @@ resource "azurerm_storage_management_policy" "main" {
     name    = "delete-offloaded-payloads-7d"
     enabled = true
     filters {
-      prefix_match = ["pipeline-payloads/payloads/"]
+      prefix_match = [
+        "pipeline-payloads/payloads/",
+        "pipeline-payloads/claims/",
+      ]
       blob_types   = ["blockBlob"]
     }
     actions {
@@ -953,10 +956,6 @@ resource "azapi_resource" "function_app" {
               value = "~4"
             },
             {
-              name  = "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type"
-              value = "AzureStorage"
-            },
-            {
               name  = "KEY_VAULT_URI"
               value = azurerm_key_vault.main.vault_uri
             },
@@ -1092,10 +1091,6 @@ resource "azapi_resource" "function_app_orch" {
             {
               name  = "FUNCTIONS_EXTENSION_VERSION"
               value = "~4"
-            },
-            {
-              name  = "AzureFunctionsJobHost__extensions__durableTask__storageProvider__type"
-              value = "AzureStorage"
             },
             {
               name  = "PIPELINE_ROLE"

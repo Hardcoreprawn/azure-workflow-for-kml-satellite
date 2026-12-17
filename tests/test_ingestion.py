@@ -541,9 +541,9 @@ class TestDuplicateFeatureNames:
             {"ref": "claims/inst/0.json", "key": "Block A"},
             {"ref": "claims/inst/1.json", "key": "Block A"},
         ]
-        aoi_area_by_name: dict[str, float] = {"Block A": 10.0}
+        aoi_area_by_key: dict[str, float] = {"aoi_0": 10.0}
 
-        gen = _phase_acquisition(ctx, {}, aoi_refs, aoi_area_by_name)
+        gen = _phase_acquisition(ctx, {}, aoi_refs, aoi_area_by_key)
         gen.send(None)  # first yield: acquisition task_all
 
         with pytest.raises(ValueError, match="Duplicate AOI key"):

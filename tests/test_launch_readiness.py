@@ -107,7 +107,7 @@ class TestEudrLaunchDocs:
         assert "check_order_status" in readme and "Durable timers" in readme
         assert "Both currently register HTTP" not in readme
         assert "Diagnostics currently allow\nanonymous" not in readme
-        assert "AzureStorage" in readme and "Microsoft.Web" in readme
+        assert "azureManaged" in readme and "Microsoft.Web" in readme
         assert "ADR 0008" in readme
 
     def test_release_evidence_separates_implemented_proposed_and_manual(self) -> None:

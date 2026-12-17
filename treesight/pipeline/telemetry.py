@@ -40,7 +40,7 @@ def build_stats_document(
     user_id: str,
     tier: str,
     aoi_count: int,
-    aoi_area_by_name: dict[str, float],
+    aoi_area_by_key: dict[str, float],
     aoi_centroids: list[list[float]],
     image_count: int,
     batch_used: bool,
@@ -61,7 +61,7 @@ def build_stats_document(
         Subscription tier (e.g. ``"free"``, ``"pro"``).
     aoi_count:
         Number of AOIs in the submission.
-    aoi_area_by_name:
+    aoi_area_by_key:
         Mapping of AOI name → area in hectares (from ingestion phase).
     aoi_centroids:
         List of ``[lon, lat]`` centroid pairs for spread calculation.
@@ -82,8 +82,8 @@ def build_stats_document(
     completed_at = completed_at or now
 
     total_area_km2: float | None = None
-    if aoi_area_by_name:
-        total_ha = sum(aoi_area_by_name.values())
+    if aoi_area_by_key:
+        total_ha = sum(aoi_area_by_key.values())
         total_area_km2 = round(total_ha / 100.0, 4)
 
     spread = _max_spread_km(aoi_centroids)
@@ -148,6 +148,11 @@ def _extract_enrichment_set(enrichment: dict[str, Any]) -> list[str]:
     manifest = enrichment.get("manifest_path") or enrichment.get("manifest")
     if not manifest:
         return []
+    precomputed = enrichment.get("enrichment_set")
+    if precomputed is not None:
+        if not isinstance(precomputed, list) or not all(isinstance(item, str) for item in precomputed):
+            raise ValueError("enrichment_set must be a list of strings")
+        return precomputed
     types = [
         label
         for label, keys in _ENRICHMENT_SET_CANDIDATES.items()
@@ -155,3 +160,19 @@ def _extract_enrichment_set(enrichment: dict[str, Any]) -> list[str]:
     ]
     # Always record that enrichment ran if manifest is present
     return types or ["enrichment"]
+
+
+def compact_enrichment_result(enrichment: dict[str, Any]) -> dict[str, Any]:
+    """Keep only durable summary fields; the complete result lives in its manifest blob."""
+    manifest_path = enrichment.get("manifest_path")
+    if not isinstance(manifest_path, str) or not manifest_path:
+        raise ValueError("enrichment result requires a manifest_path")
+
+    compact = {
+        "manifest_path": manifest_path,
+        "enrichment_set": _extract_enrichment_set(enrichment),
+    }
+    for key in ("enrichment_duration_seconds", "resource_usage", "estimated_cost_pence"):
+        if key in enrichment:
+            compact[key] = enrichment[key]
+    return compact

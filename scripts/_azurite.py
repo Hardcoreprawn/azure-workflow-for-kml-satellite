@@ -30,9 +30,9 @@ AZURITE_ACCOUNT_KEY: Final[str] = (
 # Single source of truth for blob endpoint host. Keep deterministic behavior:
 # use explicit AZURITE_BLOB_HOST when set, else loopback default.
 AZURITE_BLOB_HOST: Final[str] = os.environ.get("AZURITE_BLOB_HOST", "127.0.0.1")
-AZURITE_BLOB_PORT: Final[int] = 10000
-AZURITE_QUEUE_PORT: Final[int] = 10001
-AZURITE_TABLE_PORT: Final[int] = 10002
+AZURITE_BLOB_PORT: Final[int] = int(os.environ.get("AZURITE_BLOB_PORT", "10000"))
+AZURITE_QUEUE_PORT: Final[int] = int(os.environ.get("AZURITE_QUEUE_PORT", "10001"))
+AZURITE_TABLE_PORT: Final[int] = int(os.environ.get("AZURITE_TABLE_PORT", "10002"))
 
 AZURITE_BLOB_BASE: Final[str] = f"http://{AZURITE_BLOB_HOST}:{AZURITE_BLOB_PORT}/{AZURITE_ACCOUNT_NAME}"
 

@@ -69,6 +69,15 @@ services:
       retries: 40
       start_period: 30s
 
+  durable-task-scheduler:
+    image: mcr.microsoft.com/dts/dts-emulator@sha256:93fe4f40eb49b965e334f26dbafdead4edc1ae15f53f7f8d26a7bc7d1b39e621
+    environment:
+      DTS_TASK_HUB_NAMES: DurableFunctionsHub
+    ports:
+      - target: 8080
+        published: "0"
+        host_ip: 127.0.0.1
+
   # One-off gate runner used by `make ci-local` / scripts/ci_local.sh (#1086).
   # Runs the integration suite inside the published dev image against the
   # azurite service above, reusing its --skipApiVersionCheck/--loose config and
@@ -117,10 +126,13 @@ services:
         condition: service_healthy
       init-storage:
         condition: service_completed_successfully
+      durable-task-scheduler:
+        condition: service_started
     environment:
       AzureWebJobsStorage: >-  # pragma: allowlist secret
         DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1
       AzureWebJobsFeatureFlags: EnableWorkerIndexing
+      DURABLE_TASK_SCHEDULER_CONNECTION_STRING: "Endpoint=http://durable-task-scheduler:8080;TaskHub=DurableFunctionsHub;Authentication=None"
       FUNCTIONS_WORKER_RUNTIME: python
       WEBSITE_HOSTNAME: "localhost:80"
       # Pass-through, unset by default: real Planetary Computer imagery,
@@ -186,11 +198,14 @@ services:
         condition: service_healthy
       init-storage:
         condition: service_completed_successfully
+      durable-task-scheduler:
+        condition: service_started
     environment:
       AzureFunctionsWebHost__hostid: canopex-local-admission
       AzureWebJobsStorage: >-  # pragma: allowlist secret
         DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;QueueEndpoint=http://azurite:10001/devstoreaccount1;TableEndpoint=http://azurite:10002/devstoreaccount1
       AzureWebJobsFeatureFlags: EnableWorkerIndexing
+      DURABLE_TASK_SCHEDULER_CONNECTION_STRING: "Endpoint=http://durable-task-scheduler:8080;TaskHub=DurableFunctionsHub;Authentication=None"
       FUNCTIONS_WORKER_RUNTIME: python
       WEBSITE_HOSTNAME: "localhost:80"
       # Pass-through, unset by default — mirrors func's CANOPEX_TEST_MODE
