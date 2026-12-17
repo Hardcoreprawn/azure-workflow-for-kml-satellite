@@ -334,6 +334,10 @@ def _query_logs_workspace(workspace_id: str, query: str) -> list[dict[str, Any]]
 
 def _durable_status_payload(status: Any, *, telemetry_hint: dict[str, Any] | None = None) -> dict[str, Any]:
     runtime_status, custom_status = _normalize_runtime_status_payload(status, telemetry_hint=telemetry_hint)
+    output = _parse_status_output(status.output)
+    shaped_output = _reshape_output(output) if status.output else None
+    if shaped_output is not None and isinstance(output, dict):
+        shaped_output["artifacts"] = _summary_artifacts(output)
     return {
         "instanceId": status.instance_id,
         "name": status.name,
@@ -341,7 +345,7 @@ def _durable_status_payload(status: Any, *, telemetry_hint: dict[str, Any] | Non
         "createdTime": str(status.created_time),
         "lastUpdatedTime": str(status.last_updated_time),
         "customStatus": custom_status,
-        "output": _reshape_output(status.output) if status.output else None,
+        "output": shaped_output,
     }
 
 
@@ -420,17 +424,18 @@ def _summary_artifacts(output: dict[str, Any]) -> dict[str, Any]:
     return artifacts
 
 
-def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
-    """Reshape PipelineSummary to the diagnostics contract.
-
-    The Durable Functions SDK sometimes returns output as a JSON string
-    instead of a parsed dict — handle both cases.
-    """
+def _parse_status_output(output: Any) -> Any:
     if isinstance(output, str):
         try:
-            output = json.loads(output)
+            return json.loads(output)
         except (json.JSONDecodeError, TypeError):
-            return {"status": "unknown", "message": output}
+            return output
+    return output
+
+
+def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
+    """Purely reshape PipelineSummary to the diagnostics contract."""
+    output = _parse_status_output(output)
     if not isinstance(output, dict):
         return {"status": "unknown", "message": str(output)}
     result = {
@@ -446,7 +451,7 @@ def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
         "downloadsFailed": output.get("downloads_failed", 0),
         "postProcessCompleted": output.get("post_process_completed", 0),
         "postProcessFailed": output.get("post_process_failed", 0),
-        "artifacts": _summary_artifacts(output),
+        "artifacts": output.get("artifacts", {}),
     }
     if output.get("enrichment_manifest"):
         result["enrichmentManifest"] = output["enrichment_manifest"]

@@ -359,7 +359,9 @@ class TestBuildPipelineSummary:
         assert chunks == []
 
     def test_status_reshape_restores_artifact_paths_from_summary_claims(self, monkeypatch):
-        from blueprints.pipeline._status import _reshape_output
+        from types import SimpleNamespace
+
+        from blueprints.pipeline._status import _durable_status_payload, _reshape_output
 
         claims = {
             "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json": {
@@ -383,36 +385,93 @@ class TestBuildPipelineSummary:
         storage.download_json.side_effect = load_inventory
         monkeypatch.setattr("treesight.storage.client.BlobStorageClient", MagicMock(return_value=storage))
 
-        output = _reshape_output(
-            {
-                "instance_id": "run-1",
-                "status": "completed",
-                "details_container": "kml-output",
-                "details_refs": [
-                    {"field": field, "container": "kml-output", "ref": ref, "count": 1}
-                    for field, ref in (
-                        (
-                            "metadata_results",
-                            "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json",
-                        ),
-                        (
-                            "download_results",
-                            "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
-                        ),
-                        (
-                            "post_process_results",
-                            "metadata/farm/20261216T000000Z/summary_details/run-1/post_process_results_0.json",
-                        ),
-                    )
-                ],
-            }
+        raw_output = {
+            "instance_id": "run-1",
+            "status": "completed",
+            "details_refs": [
+                {"field": field, "container": "kml-output", "ref": ref, "count": 1}
+                for field, ref in (
+                    (
+                        "metadata_results",
+                        "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json",
+                    ),
+                    (
+                        "download_results",
+                        "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
+                    ),
+                    (
+                        "post_process_results",
+                        "metadata/farm/20261216T000000Z/summary_details/run-1/post_process_results_0.json",
+                    ),
+                )
+            ],
+            "artifacts": {"metadataPaths": [], "rawImageryPaths": [], "clippedImageryPaths": []},
+        }
+        pure_output = _reshape_output(raw_output)
+        assert pure_output["artifacts"] == {
+            "metadataPaths": [],
+            "rawImageryPaths": [],
+            "clippedImageryPaths": [],
+        }
+        storage.download_json.assert_not_called()
+
+        status = SimpleNamespace(
+            instance_id="run-1",
+            name="treesight_orchestrator",
+            runtime_status=SimpleNamespace(value="Completed"),
+            created_time=datetime.now(UTC),
+            last_updated_time=datetime.now(UTC),
+            custom_status=None,
+            output=raw_output,
         )
+        payload = _durable_status_payload(status)
+        output = payload["output"]
 
         assert output["artifacts"] == {
             "metadataPaths": ["metadata/aoi-0.json"],
             "rawImageryPaths": ["imagery/raw/aoi-0/scene-0.tif"],
             "clippedImageryPaths": ["imagery/framed/aoi-0/scene-0.tif"],
         }
+
+    @pytest.mark.parametrize(("raw_output", "expected_status"), [("{}", ""), ("null", "unknown")])
+    def test_status_preserves_decoded_empty_json_output(self, raw_output, expected_status):
+        from types import SimpleNamespace
+
+        from blueprints.pipeline._status import _durable_status_payload
+
+        status = SimpleNamespace(
+            instance_id="run-1",
+            name="treesight_orchestrator",
+            runtime_status=SimpleNamespace(value="Completed"),
+            created_time=datetime.now(UTC),
+            last_updated_time=datetime.now(UTC),
+            custom_status=None,
+            output=raw_output,
+        )
+
+        output = _durable_status_payload(status)["output"]
+
+        assert isinstance(output, dict)
+        assert output["status"] == expected_status
+
+    @pytest.mark.parametrize("refs", [None, {}])
+    def test_status_rejects_malformed_falsey_inventory_references(self, refs):
+        from types import SimpleNamespace
+
+        from blueprints.pipeline._status import _durable_status_payload
+
+        status = SimpleNamespace(
+            instance_id="run-1",
+            name="treesight_orchestrator",
+            runtime_status=SimpleNamespace(value="Completed"),
+            created_time=datetime.now(UTC),
+            last_updated_time=datetime.now(UTC),
+            custom_status=None,
+            output={"instance_id": "run-1", "details_refs": refs},
+        )
+
+        with pytest.raises(ValueError, match="detail references must be a list"):
+            _durable_status_payload(status)
 
 
 class TestParseHistoryLimit:

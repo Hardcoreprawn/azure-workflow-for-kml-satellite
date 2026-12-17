@@ -184,7 +184,29 @@ def test_export_and_timelapse_requests_share_origin_authorization(endpoint, allo
         body=b"",
     )
     client = MagicMock()
-    client.get_status = AsyncMock(return_value=SimpleNamespace(output={"enrichment_manifest": "manifest.json"}))
+    client.get_status = AsyncMock(
+        return_value=SimpleNamespace(
+            output={
+                "instance_id": "run",
+                "enrichment_manifest": "manifest.json",
+                "details_refs": [
+                    {
+                        "field": "download_results",
+                        "container": "kml-output",
+                        "ref": "metadata/farm/20261216T000000Z/summary_details/run/download_results_0.json",
+                        "count": 1,
+                    }
+                ],
+                "artifacts": {"metadataPaths": [], "rawImageryPaths": [], "clippedImageryPaths": []},
+            }
+        )
+    )
+
+    def download_manifest(_container, path):
+        if path != "manifest.json":
+            raise OSError("summary inventory expired")
+        return enrichment_manifest
+
     with (
         patch("blueprints._helpers._resolve_bearer_claims", return_value={"tid": "tenant", "oid": "peer"}),
         patch("blueprints._helpers._resolve_active_org", return_value=org),
@@ -194,13 +216,14 @@ def test_export_and_timelapse_requests_share_origin_authorization(endpoint, allo
         ),
         patch("treesight.storage.client.BlobStorageClient") as storage,
     ):
-        storage.return_value.download_json.return_value = enrichment_manifest
+        storage.return_value.download_json.side_effect = download_manifest
         route = timelapse_data if endpoint == "timelapse" else export_data
         handler = route.build().get_user_function().__wrapped__
         response = asyncio.run(handler(req, client))
     assert response.status_code == (200 if allowed else 404)
     if allowed:
         assert len(response.get_body()) > 0
+        storage.return_value.download_json.assert_called_once_with("kml-output", "manifest.json")
     else:
         client.get_status.assert_not_awaited()
         storage.assert_not_called()

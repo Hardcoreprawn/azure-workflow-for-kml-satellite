@@ -206,6 +206,102 @@ class TestAnalysisSubmissionRoutes:
         ):
             yield
 
+    @pytest.mark.parametrize("endpoint", ["status", "history"])
+    def test_summary_inventory_io_does_not_block_event_loop(self, endpoint):
+        import threading
+        from contextlib import ExitStack
+
+        now = datetime.now(UTC)
+        inventory_started = threading.Event()
+        event_loop_progressed = threading.Event()
+        status = _FakeDurableStatus(
+            "run-1",
+            runtime_status="Completed",
+            created_time=now,
+            last_updated_time=now,
+            output={
+                "instance_id": "run-1",
+                "status": "completed",
+                "details_refs": [
+                    {
+                        "field": "download_results",
+                        "container": "kml-output",
+                        "ref": "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
+                        "count": 1,
+                    }
+                ],
+                "artifacts": {"metadataPaths": [], "rawImageryPaths": [], "clippedImageryPaths": []},
+            },
+        )
+        client = _HistoryDurableClient({"run-1": status})
+
+        def wait_for_event_loop(_container, _ref):
+            inventory_started.set()
+            if not event_loop_progressed.wait(timeout=1):
+                raise TimeoutError("inventory I/O blocked the event loop")
+            return {"field": "download_results", "items": ["imagery/raw/scene.tif"]}
+
+        storage = MagicMock()
+        storage.download_json.side_effect = wait_for_event_loop
+
+        if endpoint == "status":
+            from blueprints.pipeline.diagnostics import _build_orchestrator_status_response
+
+            req = func.HttpRequest(
+                method="GET",
+                url="/api/orchestrator/run-1",
+                headers={},
+                params={},
+                route_params={"instance_id": "run-1"},
+                body=b"",
+            )
+
+            async def make_request():
+                return await _build_orchestrator_status_response(req, client)
+
+            endpoint_patches = (patch("treesight.security.rate_limit.pipeline_limiter.is_allowed", return_value=True),)
+        else:
+            from blueprints.pipeline.history import _build_analysis_history_response
+
+            record = {
+                "submission_id": "run-1",
+                "instance_id": "run-1",
+                "user_id": "user-123",
+                "org_id": "org-123",
+                "submitted_at": now.isoformat(),
+                "status": "completed",
+            }
+            req = _make_req("/api/analysis/history", body={}, method="GET")
+
+            async def make_request():
+                return await _build_analysis_history_response(req, client, "user-123", active_org=_ORG_123)
+
+            endpoint_patches = (
+                patch("blueprints.pipeline.history._cosmos_mod.cosmos_available", return_value=True),
+                patch("blueprints.pipeline.history._cosmos_mod.query_items", return_value=[record]),
+            )
+
+        async def run_with_heartbeat():
+            async def heartbeat():
+                await asyncio.to_thread(inventory_started.wait, 1)
+                await asyncio.sleep(0)
+                event_loop_progressed.set()
+
+            heartbeat_task = asyncio.create_task(heartbeat())
+            await asyncio.sleep(0)
+            response = await make_request()
+            await heartbeat_task
+            return response
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("treesight.storage.client.BlobStorageClient", return_value=storage))
+            for endpoint_patch in endpoint_patches:
+                stack.enter_context(endpoint_patch)
+            response = asyncio.run(run_with_heartbeat())
+
+        assert response.status_code == 200
+        assert event_loop_progressed.is_set()
+
     def test_pipeline_declares_production_named_analysis_route(self):
         source = (PIPELINE_PKG / "submission.py").read_text()
         assert 'route="analysis/submit"' in source

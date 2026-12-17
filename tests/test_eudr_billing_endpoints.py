@@ -623,12 +623,29 @@ class TestEudrSummaryExport:
             ]
         }
         mock_status = MagicMock()
-        mock_status.output = {"enrichment_manifest": "enrichment/p/t/timelapse_payload.json"}
+        mock_status.output = {
+            "instance_id": "inst-001",
+            "enrichment_manifest": "enrichment/p/t/timelapse_payload.json",
+            "details_refs": [
+                {
+                    "field": "download_results",
+                    "container": "kml-output",
+                    "ref": "metadata/farm/20261216T000000Z/summary_details/inst-001/download_results_0.json",
+                    "count": 1,
+                }
+            ],
+            "artifacts": {"metadataPaths": [], "rawImageryPaths": [], "clippedImageryPaths": []},
+        }
         client = AsyncMock()
         client.get_status = AsyncMock(return_value=mock_status)
 
+        def download_manifest(_container, path):
+            if path != "enrichment/p/t/timelapse_payload.json":
+                raise OSError("summary inventory expired")
+            return fake_manifest
+
         with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
-            mock_storage_cls.return_value.download_json.return_value = fake_manifest
+            mock_storage_cls.return_value.download_json.side_effect = download_manifest
             req = make_test_request(url="/api/eudr/summary-export")
             resp = asyncio.run(_eudr_summary_export(req, client))
 
@@ -638,6 +655,10 @@ class TestEudrSummaryExport:
         assert "run_id" in body  # header present
         assert "Parcel Alpha" in body
         assert "no_signal_detected" in body
+        mock_storage_cls.return_value.download_json.assert_called_once_with(
+            "kml-output",
+            "enrichment/p/t/timelapse_payload.json",
+        )
 
     @_REQUIRE_AUTH
     @patch(

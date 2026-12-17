@@ -318,7 +318,11 @@ async def _build_analysis_history_entry(
                 telemetry_hint = None
                 if _needs_telemetry_recovery(status):
                     telemetry_hint = await asyncio.to_thread(_fetch_instance_telemetry_hint, instance_id)
-                status_payload = _durable_status_payload(status, telemetry_hint=telemetry_hint)
+                status_payload = await asyncio.to_thread(
+                    _durable_status_payload,
+                    status,
+                    telemetry_hint=telemetry_hint,
+                )
         except SummaryArtifactInventoryUnavailableError:
             raise
         except Exception:

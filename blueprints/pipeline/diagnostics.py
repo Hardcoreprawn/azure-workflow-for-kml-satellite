@@ -84,7 +84,7 @@ async def _build_orchestrator_status_response(
     if _needs_telemetry_recovery(status):
         telemetry_hint = await asyncio.to_thread(_fetch_instance_telemetry_hint, instance_id)
     try:
-        result = _durable_status_payload(status, telemetry_hint=telemetry_hint)
+        result = await asyncio.to_thread(_durable_status_payload, status, telemetry_hint=telemetry_hint)
     except SummaryArtifactInventoryUnavailableError:
         return error_response(503, "Run artifact inventory is temporarily unavailable. Please retry.", req=req)
     return func.HttpResponse(
