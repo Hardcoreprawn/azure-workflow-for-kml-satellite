@@ -14,6 +14,44 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.dev"])
+def test_application_images_build_native_wheel(recipe: str) -> None:
+    source = (ROOT / recipe).read_text()
+    assert "COPY rust/ /build/rust/" in source, f"{recipe} must copy the native crate into a wheel builder"
+    assert "uv build --wheel --out-dir /wheels /build/rust" in source, (
+        f"{recipe} must build the treesight_rs wheel for the runtime interpreter"
+    )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "interpreter"), [("Dockerfile", "--system"), ("Dockerfile.dev", "--python /opt/venv")]
+)
+def test_application_images_install_native_wheel(recipe: str, interpreter: str) -> None:
+    source = (ROOT / recipe).read_text()
+    assert "COPY --from=rust-build /wheels/ /tmp/wheels/" in source, (
+        f"{recipe} must copy the built native wheel into its runtime stage"
+    )
+    assert f"uv pip install {interpreter} /tmp/wheels/*.whl" in source, (
+        f"{recipe} must install treesight_rs into the application interpreter"
+    )
+
+
+@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.dev"])
+def test_application_images_verify_native_import(recipe: str) -> None:
+    source = (ROOT / recipe).read_text()
+    assert 'python -c "import treesight_rs"' in source, (
+        f"{recipe} must fail its runtime build when treesight_rs cannot be imported"
+    )
+
+
+def test_setup_preserves_installed_native_wheel() -> None:
+    source = (ROOT / "Makefile").read_text()
+    setup = source.split("\nsetup:", 1)[1].split("\n\n", 1)[0]
+    assert "uv sync --all-extras --inexact" in setup, (
+        "make setup must use --inexact so sync does not prune the installed treesight_rs wheel"
+    )
+
+
 def test_editor_starts_without_application_services_and_owns_shutdown() -> None:
     config = json.loads((ROOT / ".devcontainer/devcontainer.json").read_text())
     assert config["shutdownAction"] == "stopCompose"
@@ -147,7 +185,8 @@ def docker_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "from pathlib import Path\n"
         "Path(os.environ['UV_API_ENV_LOG']).write_text(json.dumps({\n"
         "    name: os.environ.get(name) for name in (\n"
-        "        'VERIFY_COMPUTE_BASE', 'VERIFY_ORCH_BASE', 'VERIFY_WEB_BASE', 'VERIFY_LOCAL_CIAM_TOKEN_URL'\n"
+        "        'VERIFY_COMPUTE_BASE', 'VERIFY_ORCH_BASE', 'VERIFY_WEB_BASE', 'VERIFY_LOCAL_CIAM_TOKEN_URL',\n"
+        "        'LOCAL_CIAM_PORT'\n"
         "    )\n"
         "}))\n"
         "sys.exit(int(os.environ.get('UV_API_EXIT', '0')))\n"
@@ -159,6 +198,7 @@ def docker_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("COMPOSE_PROJECT_NAME", "lifecycle-test")
     monkeypatch.delenv("CANOPEX_DEVCONTAINER", raising=False)
     monkeypatch.delenv("DEV_WORKSPACE", raising=False)
+    monkeypatch.delenv("LOCAL_CIAM_PORT", raising=False)
     return log
 
 
@@ -457,7 +497,32 @@ def test_api_verifier_starts_relay_and_uses_reachable_urls(
     assert admission_environments[-1]["REQUIRE_AUTH"] == normal["REQUIRE_AUTH"]
     assert admission_environments[-1]["CIAM_AUTHORITY"] == normal["CIAM_AUTHORITY"]
     uv_environment = json.loads(Path(os.environ["UV_API_ENV_LOG"]).read_text())
-    assert tuple(uv_environment.values()) == expected_hosts
+    assert (
+        tuple(
+            uv_environment[name]
+            for name in ("VERIFY_COMPUTE_BASE", "VERIFY_ORCH_BASE", "VERIFY_WEB_BASE", "VERIFY_LOCAL_CIAM_TOKEN_URL")
+        )
+        == expected_hosts
+    )
+    assert uv_environment["LOCAL_CIAM_PORT"] == ("0" if in_devcontainer else "7073")
+
+
+def test_api_verifier_respects_custom_host_issuer_port(
+    docker_environment: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_CIAM_PORT", "17073")
+
+    result = run_stack("api-verifier")
+
+    assert result.returncode == 0, result.stderr
+    environment = json.loads(Path(os.environ["UV_API_ENV_LOG"]).read_text())
+    assert environment["LOCAL_CIAM_PORT"] == "17073"
+    assert environment["VERIFY_LOCAL_CIAM_TOKEN_URL"] == "http://localhost:17073/tokens"
+
+
+def test_api_verifier_issuer_port_remains_loopback_only() -> None:
+    overlay = yaml.safe_load((ROOT / "docker-compose.api-verifier.yml").read_text())
+    assert overlay["services"]["local-ciam"]["ports"] == ["127.0.0.1:${LOCAL_CIAM_PORT:-7073}:8080"]
 
 
 def test_api_verifier_overlay_authenticates_only_orchestrator() -> None:

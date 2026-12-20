@@ -51,6 +51,28 @@ class TestIsNoise:
 
 
 class TestRunApiCheck:
+    def test_signed_out_submission_requires_exact_permission_denial(self) -> None:
+        check = next(check for check in API_CHECKS if check.path == "/api/analysis/submit")
+        payload = {"error": "Run not found or you do not have permission to modify it"}
+        with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(403, json=payload))) as client:
+            result = run_api_check(client, "http://func", "http://web", check)
+        assert result.ok
+
+    def test_signed_out_submission_rejects_generic_forbidden_response(self) -> None:
+        check = next(check for check in API_CHECKS if check.path == "/api/analysis/submit")
+        with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(403, json={}))) as client:
+            result = run_api_check(client, "http://func", "http://web", check)
+        assert not result.ok
+
+    def test_signed_out_submission_rejects_non_json_forbidden_response(self) -> None:
+        check = next(check for check in API_CHECKS if check.path == "/api/analysis/submit")
+        with httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(403, text="Forbidden"))
+        ) as client:
+            result = run_api_check(client, "http://func", "http://web", check)
+        assert not result.ok
+        assert "unexpected permission-denial payload" in result.detail
+
     def _client(self, status_code: int) -> httpx.Client:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(status_code)

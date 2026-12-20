@@ -221,6 +221,16 @@ Never kill unrelated port owners to make startup succeed.
    locked dependencies once, retaining the baked Rust extension; warm starts do
    not reinstall dependencies. Do not run Git,
    dependency installation, or tests as root against the workspace.
+- Both `Dockerfile` and `Dockerfile.dev` build `treesight_rs` in a throwaway
+   builder using the final image's `BASE_IMAGE` and system CPython 3.12, then
+   install the wheel and verify its import in the final runtime. Build these
+   images explicitly for `linux/amd64` today; ARM support is deferred. Do not
+   copy laptop-built binaries, compile on application startup, or use
+   `target-cpu=native`. The Rust toolchain stays in the builder, and the
+   orchestrator image remains native-free. `make setup` uses
+   `uv sync --all-extras --inexact` to retain an already installed wheel; it
+   does not build or install a missing extension. Native tests require that
+   wheel in the active interpreter and fail rather than skip when it is absent.
 - `DEV_WORKSPACE` is the host checkout path supplied by VS Code, not the
    container's `/workspace` path. Sibling bind mounts use that value. The editor
    reaches siblings through Compose DNS (`azurite`, `func`, `orch`, `web`). The
@@ -441,6 +451,18 @@ removes the issuer and restores normal `orch`/relay configuration on exit. This
 proves local JWT discovery, signature,
 audience, authorization, and artifact behavior; it does not prove deployed CIAM
 configuration, cloud identity, or production-provider behavior.
+
+The issuer is published on loopback only. Host runs default to port 7073;
+use `LOCAL_CIAM_PORT=17073 make verify-local-api` if that port is occupied.
+Devcontainer runs default to an automatically allocated host port and reach
+the issuer through Compose DNS, so a fixed host-port collision cannot block
+the journey. No unrelated port owner is stopped.
+
+The signed-out browser smoke checks the exact local admission permission
+denial, not request-shape validation without an authorized identity. EUDR
+usage is shown as unavailable when no account exists, without making an
+unauthorized usage request or inventing a parcel allowance. Signed-owner
+submission and artifact access remain separate authenticated checks.
 
 After owner completion, the API-only gate re-reads the separate organization's
 history and fails if `runs` or `activeRun` contains the submitted owner run,

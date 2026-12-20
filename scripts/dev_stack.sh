@@ -26,6 +26,13 @@ case "$action" in
     prepare|up|build|rebuild|storage|down|clean|status|logs|config|api-verifier) ;;
     *) echo "Usage: bash scripts/dev_stack.sh {prepare|up|build|rebuild|storage|down|clean|status|logs|config|api-verifier}" >&2; exit 2 ;;
 esac
+if [[ "$action" == "api-verifier" ]]; then
+    if [[ "${CANOPEX_DEVCONTAINER:-}" == "1" ]]; then
+        export LOCAL_CIAM_PORT="${LOCAL_CIAM_PORT:-0}"
+    else
+        export LOCAL_CIAM_PORT="${LOCAL_CIAM_PORT:-7073}"
+    fi
+fi
 if [[ "$action" == "config" ]]; then
     exec "${compose[@]}" config --quiet
 fi
@@ -178,7 +185,7 @@ case "$action" in
             verifier_compute_base="http://localhost:7071"
             verifier_orch_base="http://localhost:7072"
             verifier_web_base="http://localhost:4280"
-            verifier_token_url="http://localhost:7073/tokens"
+            verifier_token_url="http://localhost:${LOCAL_CIAM_PORT}/tokens"
         fi
         VERIFY_COMPUTE_BASE="$verifier_compute_base" \
             VERIFY_ORCH_BASE="$verifier_orch_base" \

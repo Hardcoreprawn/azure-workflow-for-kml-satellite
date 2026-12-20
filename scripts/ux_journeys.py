@@ -65,6 +65,7 @@ class ApiCheck:
     path: str
     expect_status: int
     base: str = "func"  # "func" or "web"
+    expect_error: str | None = None
 
 
 @dataclass
@@ -159,12 +160,13 @@ API_CHECKS: tuple[ApiCheck, ...] = (
     ApiCheck("Functions health", "GET", "/api/health", 200),
     ApiCheck("Functions readiness", "GET", "/api/readiness", 200),
     ApiCheck("API config served", "GET", "/api-config.json", 200, base="web"),
-    # REQUIRE_AUTH is unset in docker-compose.yml's func environment (local
-    # dev convenience, mirrors the frontend's auth bypass) so check_auth()
-    # doesn't reject anonymous callers here — the request reaches JSON body
-    # parsing and fails there instead. In a real environment (REQUIRE_AUTH=1
-    # or real CIAM) the same anonymous call gets 401 before this point.
-    ApiCheck("analysis/submit validates request shape", "POST", "/api/analysis/submit", 400),
+    ApiCheck(
+        "analysis/submit denies signed-out requests",
+        "POST",
+        "/api/analysis/submit",
+        403,
+        expect_error="Run not found or you do not have permission to modify it",
+    ),
     ApiCheck("admin/functions rejects anonymous", "GET", "/admin/functions", 401),
 )
 
@@ -276,7 +278,15 @@ def run_api_check(client: httpx.Client, func_base: str, web_base: str, check: Ap
     except httpx.HTTPError as exc:
         return ApiResult(check=check, detail=f"request error: {exc}", ok=False)
     ok = response.status_code == check.expect_status
-    return ApiResult(check=check, detail=f"{response.status_code} (expected {check.expect_status})", ok=ok)
+    detail = f"{response.status_code} (expected {check.expect_status})"
+    if ok and check.expect_error is not None:
+        try:
+            ok = response.json() == {"error": check.expect_error}
+        except ValueError:
+            ok = False
+        if not ok:
+            detail += "; unexpected permission-denial payload"
+    return ApiResult(check=check, detail=detail, ok=ok)
 
 
 def print_report(
