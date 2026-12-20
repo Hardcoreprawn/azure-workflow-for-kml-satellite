@@ -1,22 +1,81 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "cases": [
     {
-      "caseId": "rep-001-single-upload",
+      "caseId": "rep-001-sample-kml",
       "inputPath": "../sample.kml",
       "container": "kml-input",
+      "profile": "normal",
       "expectedStatus": "Succeeded"
     },
     {
-      "caseId": "rep-002-repeat-upload",
-      "inputPath": "../sample.kml",
+      "caseId": "rep-002-adjacent-polygons",
+      "inputPath": "../adjacent_polygons.kml",
       "container": "kml-input",
+      "profile": "multi-aoi",
       "expectedStatus": "Succeeded"
     },
     {
-      "caseId": "rep-003-alt-container",
-      "inputPath": "../sample.kml",
-      "container": "rep-alt-kml-input",
+      "caseId": "rep-003-five-polygons",
+      "inputPath": "../five_polygons.kml",
+      "container": "kml-input",
+      "profile": "multi-aoi",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-004-vineyard-multi-feature",
+      "inputPath": "../vineyard_multi_feature.kml",
+      "container": "kml-input",
+      "profile": "multi-aoi",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-005-polygon-with-hole",
+      "inputPath": "../polygon_with_hole.kml",
+      "container": "kml-input",
+      "profile": "with-holes",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-006-multipolygon-placemark",
+      "inputPath": "../multi_polygon.kml",
+      "container": "kml-input",
+      "profile": "multipart",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-007-many-parcels-kml",
+      "inputPath": "../medium_50.kml",
+      "container": "kml-input",
+      "profile": "many-ordinary-parcel",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-008-many-parcels-kmz",
+      "inputPath": "../medium_50.kmz",
+      "container": "kml-input",
+      "profile": "many-ordinary-parcel",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-009-portfolio-kml",
+      "inputPath": "../monster_200.kml",
+      "container": "kml-input",
+      "profile": "many-ordinary-parcel",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-010-portfolio-kmz",
+      "inputPath": "../monster_200.kmz",
+      "container": "kml-input",
+      "profile": "many-ordinary-parcel",
+      "expectedStatus": "Succeeded"
+    },
+    {
+      "caseId": "rep-011-high-vertex-kml",
+      "inputPath": "../high_vertex_2048.kml",
+      "container": "kml-input",
+      "profile": "high-vertex",
       "expectedStatus": "Succeeded"
     }
   ]

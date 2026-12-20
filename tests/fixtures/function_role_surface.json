@@ -116,13 +116,6 @@
         "type": "activityTrigger"
       }
     ],
-    "load_offloaded_features": [
-      {
-        "direction": "IN",
-        "name": "payload",
-        "type": "activityTrigger"
-      }
-    ],
     "monitoring_scheduler": [
       {
         "direction": "IN",
@@ -185,14 +178,14 @@
         "type": "activityTrigger"
       }
     ],
-    "store_aoi_claims": [
+    "submit_batch_fulfilment": [
       {
         "direction": "IN",
         "name": "payload",
         "type": "activityTrigger"
       }
     ],
-    "submit_batch_fulfilment": [
+    "store_pipeline_summary_detail": [
       {
         "direction": "IN",
         "name": "payload",

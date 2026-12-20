@@ -120,6 +120,12 @@ jobs:
         with:
           tofu_version: "1.13.2"
           tofu_wrapper: false
+      - name: Validate retained root with locked providers
+        run: |
+          tofu -chdir=infra/tofu init -backend=false -input=false -lockfile=readonly
+          tofu -chdir=infra/tofu validate -no-color
+      - name: Validate retained infrastructure activation guard
+        run: make test-retained-infra
       - name: Validate isolated bootstrap contracts
         run: make test-bootstrap
       - name: Validate isolated foundation contracts and all mock phases
@@ -142,7 +148,6 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     env:
       AzureWebJobsStorage: "UseDevelopmentStorage=true"
-      DEMO_VALET_TOKEN_SECRET: "ci-test-secret"  # pragma: allowlist secret
       CIAM_AUTHORITY: "https://canopex.ciamlogin.com"
       CIAM_TENANT_ID: "ci-test-tenant"
       CIAM_API_AUDIENCE: "api://ci-test-audience"
@@ -172,6 +177,9 @@ jobs:
           jq --version
       # Canonical test command lives in the Makefile (matches local `make test`).
       - run: make test
+      # Node is already provided by the digest-pinned dev image for pyright.
+      - name: Website JavaScript tests
+        run: make test-js
       # Changed-lines coverage is shared with local `make check`.
       - name: Changed-lines coverage (required gate)
         if: github.event_name == 'pull_request'
@@ -267,7 +275,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - name: Install Python dependencies
@@ -283,9 +291,9 @@ jobs:
         if: failure()
         run: cat .e2e-local-func-host.log || true
 
-      - name: Tear down Azurite
+      - name: Tear down DTS emulator and Azurite
         if: always()
-        run: docker compose --project-name canopex-pipeline-e2e down -v --remove-orphans
+        run: docker compose --file docker-compose.dts-e2e.yml --project-name canopex-pipeline-e2e down -v --remove-orphans
 
   build:
     name: Build Docker image

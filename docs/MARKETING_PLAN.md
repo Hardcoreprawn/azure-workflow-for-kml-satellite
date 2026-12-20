@@ -1,5 +1,16 @@
 # Canopex — Go-to-Market & Marketing Plan
 
+> **Historical proposal — superseded as launch policy (reviewed 2026-12-16):**
+> The original 2026-04-02 plan is retained as research and launch-copy history,
+> not an implementation backlog. Its conservation launch, trial/tier pricing
+> and readiness claims are not current policy. See [Roadmap — Direction](ROADMAP.md#direction)
+> for the EUDR-first product and per-org commercial direction,
+> [EUDR User Journeys](EUDR_USER_JOURNEYS.md#current-implementation-inventory)
+> for the current capability inventory, and
+> [Operations Runbook — Workflow Evidence](OPERATIONS_RUNBOOK.md#workflow-evidence)
+> for release proof. No marketing claim below certifies legal compliance or
+> a measured turnaround time.
+
 **Date:** 2 April 2026
 **Status:** Draft — actionable plan
 **Brand transition:** Complete — all user-facing references now use Canopex

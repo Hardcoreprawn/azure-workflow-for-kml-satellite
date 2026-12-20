@@ -1,6 +1,6 @@
 .PHONY: help setup dev-up dev-down dev-init \
        dev-all dev-all-stub dev-logs dev-status dev-build dev-rebuild \
-	test-upload ux-smoke test-fast test test-js test-int test-int-live test-int-stripe test-pipeline-local real-acquisition-check blueprint-parity-check verify-local verify-local-api lint fmt check smoke clean prune-branches \
+	test-upload ux-smoke test-fast test test-js test-int test-int-live test-int-stripe test-pipeline-local corpus-check real-acquisition-check blueprint-parity-check verify-local verify-local-api lint fmt check smoke clean prune-branches \
 	sast scan scan-iac scan-fs scan-image lint-actions build-rust ci-local
 
 .PHONY: test-pipeline-local-clean test-bootstrap scan-bootstrap
@@ -91,7 +91,7 @@ test-bootstrap: ## Validate bootstrap schema and mocked contracts; no Azure cred
 	@test ! -f infra/tofu/bootstrap/errored_test.tfstate || { echo "ERROR: bootstrap tests left errored_test.tfstate; inspect it before cleanup." >&2; exit 1; }
 	python3 -m scripts.test_foundation_grant_retention --tofu "$(TOFU)"
 
-.PHONY: test-foundation test-foundation-mutations scan-foundation
+.PHONY: test-foundation test-foundation-mutations scan-foundation test-retained-infra
 test-foundation: ## Validate isolated foundation raw contracts and mock plans; never Azure/backend access
 	$(TOFU) -chdir=infra/tofu/foundation fmt -check -recursive
 	$(TOFU) -chdir=infra/tofu/foundation init -backend=false -input=false -lockfile=readonly
@@ -100,6 +100,18 @@ test-foundation: ## Validate isolated foundation raw contracts and mock plans; n
 	@$(TOFU) -chdir=infra/tofu/foundation test -json -verbose > .validation/foundation/events.jsonl || { cat .validation/foundation/events.jsonl; exit 1; }
 	python3 -m scripts.foundation_native_plans .validation/foundation/events.jsonl .validation/foundation/plans
 	@test ! -f infra/tofu/foundation/errored_test.tfstate || { echo "ERROR: foundation native test left state; investigate." >&2; exit 1; }
+
+test-retained-infra: ## Prove direct root apply is blocked, using no Azure/backend access
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard fmt -check -recursive
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard init -backend=false -input=false
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard validate -no-color
+	$(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard test -no-color
+	@set -euo pipefail; \
+	if output="$$( $(TOFU) -chdir=infra/tofu/modules/cloud_activation_guard apply -auto-approve -input=false -no-color 2>&1)"; then \
+		echo "ERROR: direct root apply was not blocked." >&2; exit 1; \
+	fi; \
+	grep -Fq "Cloud activation is blocked pending" <<< "$$output" || { printf '%s\n' "$$output" >&2; exit 1; }; \
+	printf '%s\n' "$$output"
 
 test-foundation-mutations: test-bootstrap test-foundation ## Prove native gates reject Blob/Cosmos source mutations, offline
 	python3 -m scripts.test_foundation_mutations --tofu "$(TOFU)"
@@ -129,10 +141,10 @@ test-int-stripe: ## Run external Stripe integration tests (requires STRIPE_API_K
 
 test-pipeline-local-clean: ## Reset the disposable pipeline project, then run the local gate
 	rm -f .e2e-local-result.json
-	docker compose --project-name "$(PIPELINE_COMPOSE_PROJECT)" down --volumes --remove-orphans
+	docker compose --file docker-compose.dts-e2e.yml --project-name "$(PIPELINE_COMPOSE_PROJECT)" down --volumes --remove-orphans
 	$(MAKE) test-pipeline-local
 
-test-pipeline-local: ## Unattended local/CI pipeline e2e gate with managed Azurite lifecycle — no live Azure environment required (#1215)
+test-pipeline-local: ## Unattended local/CI pipeline e2e gate with managed Azurite and DTS emulator — no live Azure environment required (#1215)
 	rm -f .e2e-local-result.json
 	@command -v func >/dev/null 2>&1 || { echo "ERROR: func not found. Run: bash scripts/setup_func_tools.sh"; exit 1; }
 	@set -euo pipefail; \
@@ -141,25 +153,35 @@ test-pipeline-local: ## Unattended local/CI pipeline e2e gate with managed Azuri
 	cleanup() { \
 		result=$$?; trap - EXIT; \
 		if [[ "$$attached" == 1 ]]; then docker network disconnect "$${project}_default" "$$(hostname)" || result=1; fi; \
-		docker compose --project-name "$$project" down --volumes --remove-orphans || result=1; \
+		docker compose --file docker-compose.dts-e2e.yml --project-name "$$project" down --volumes --remove-orphans || result=1; \
 		exit "$$result"; \
 	}; \
 	trap cleanup EXIT; \
-	docker compose --project-name "$$project" up -d --wait --wait-timeout 60 azurite; \
+	docker compose --file docker-compose.dts-e2e.yml --project-name "$$project" up -d --wait --wait-timeout 60; \
 	if [[ -f /.dockerenv ]]; then \
 		docker network connect "$${project}_default" "$$(hostname)"; attached=1; \
-		host=azurite; \
+		host=azurite; blob_port=10000; queue_port=10001; table_port=10002; \
+		scheduler_endpoint=http://durable-task-scheduler:8080; \
 	else \
 		host=127.0.0.1; \
+		blob_port="$$(docker compose --file docker-compose.dts-e2e.yml --project-name "$$project" port azurite 10000 | sed 's/.*://')"; \
+		queue_port="$$(docker compose --file docker-compose.dts-e2e.yml --project-name "$$project" port azurite 10001 | sed 's/.*://')"; \
+		table_port="$$(docker compose --file docker-compose.dts-e2e.yml --project-name "$$project" port azurite 10002 | sed 's/.*://')"; \
+		scheduler_port="$$(docker compose --file docker-compose.dts-e2e.yml --project-name "$$project" port durable-task-scheduler 8080 | sed 's/.*://')"; \
+		scheduler_endpoint="http://127.0.0.1:$$scheduler_port"; \
 	fi; \
-	echo "Using Azurite endpoint $$host in Compose project $$project"; \
-	AZURITE_BLOB_HOST="$$host" uv run python scripts/init_storage.py; \
-	AZURITE_BLOB_HOST="$$host" uv run python scripts/e2e_local.py
+	echo "Using Azurite endpoint $$host and DTS endpoint $$scheduler_endpoint in Compose project $$project"; \
+	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" uv run python scripts/init_storage.py; \
+	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" DURABLE_TASK_SCHEDULER_CONNECTION_STRING="Endpoint=$$scheduler_endpoint;TaskHub=DurableFunctionsHub;Authentication=None" uv run python scripts/e2e_local.py; \
+	AZURITE_BLOB_HOST="$$host" AZURITE_BLOB_PORT="$$blob_port" AZURITE_QUEUE_PORT="$$queue_port" AZURITE_TABLE_PORT="$$table_port" DURABLE_TASK_SCHEDULER_CONNECTION_STRING="Endpoint=$$scheduler_endpoint;TaskHub=DurableFunctionsHub;Authentication=None" uv run python scripts/dts_emulator_probe.py
 
 real-acquisition-check: ## Run real-world EUDR fixtures against the REAL Planetary Computer provider for manual review (#1379) — not a CI gate
 	@command -v func >/dev/null 2>&1 || { echo "ERROR: func not found. Run: bash scripts/setup_func_tools.sh"; exit 1; }
-	AZURITE_BLOB_HOST=$(AZURITE_BLOB_HOST) uv run python scripts/init_storage.py
-	AZURITE_BLOB_HOST=$(AZURITE_BLOB_HOST) uv run python scripts/real_acquisition_runner.py
+	bash scripts/local_dts_env.sh bash -c 'uv run python scripts/init_storage.py && uv run python scripts/real_acquisition_runner.py'
+
+corpus-check: ## Run the offline AOI corpus against the standard local Azurite and DTS emulators
+	@command -v func >/dev/null 2>&1 || { echo "ERROR: func not found. Run: bash scripts/setup_func_tools.sh"; exit 1; }
+	bash scripts/local_dts_env.sh bash -c 'uv run python scripts/init_storage.py && uv run python scripts/corpus_runner.py'
 
 blueprint-parity-check: ## Verify fail-closed worker/admission route matrix (needs both local hosts)
 	uv run python scripts/validate_blueprint_parity.py

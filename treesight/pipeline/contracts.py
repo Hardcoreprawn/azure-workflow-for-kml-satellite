@@ -48,11 +48,17 @@ def ensure_list_of_dicts(
 
 
 def ensure_parse_kml_output(value: Any) -> list[dict[str, Any]] | dict[str, Any]:
-    """Validate parse_kml's bifurcated output (inline list or offloaded ref dict)."""
+    """Validate inline features or per-feature claim refs from parse_kml."""
     if isinstance(value, list):
         return ensure_list_of_dicts(value, name="parse_kml")
     if isinstance(value, dict):
-        out = ensure_dict_with_keys(value, name="parse_kml", required=("ref",))
-        ensure_nonempty_str_field(out["ref"], name="parse_kml", field="ref")
+        out = ensure_dict_with_keys(value, name="parse_kml", required=("feature_refs", "count"))
+        refs = out["feature_refs"]
+        if not isinstance(refs, list):
+            raise TypeError("parse_kml activity output feature_refs must be a list")
+        for index, ref in enumerate(refs):
+            ensure_nonempty_str_field(ref, name="parse_kml", field="feature_refs", index=index)
+        if type(out["count"]) is not int or out["count"] != len(refs):
+            raise ValueError("parse_kml activity output count must match feature_refs")
         return out
-    raise TypeError("parse_kml activity output must be list[dict] or dict with required keys: ref")
+    raise TypeError("parse_kml activity output must be list[dict] or dict with feature_refs and count")

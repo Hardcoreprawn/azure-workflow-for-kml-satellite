@@ -48,9 +48,24 @@ select a hosting implementation.
 the 2026-10-28 owner selection of native Container Apps Functions with Durable
 Task Scheduler and sleeping heavy workers. DTS Consumption is approved as the
 DEV design only, not for production or as cloud-spend authorization. The offline
-bootstrap/state-and-identity slice #1625 merged in #1626; current runtime still uses
-AzureStorage. API/bundle/region verification, production SKU, budget and deployed
-wake-up evidence remain gates. No deployment freeze is lifted.
+bootstrap/state-and-identity slice #1625 merged in #1626. The application now
+selects `azureManaged` in `host.json`; checked-in host infrastructure still
+describes Microsoft.Web Function Apps and does not provision DTS. API/bundle/region
+verification, production SKU, budget and deployed wake-up evidence remain gates.
+No deployment freeze is lifted.
+
+Owner decision, 2026-12-16:
+[ADR 0009](adr/0009-unified-bounded-kml-ingestion.md) defines one authenticated,
+bounded KML/KMZ ingestion pipeline for small submissions and eventual large
+portfolios. The target replaces browser-direct SAS uploads with application
+admission, private staging, bounded validation, whole-file acceptance and bounded
+execution using existing Blob/Cosmos/Durable responsibilities. Larger workloads
+change worker capacity and batching, not geometry, ownership or accounting
+semantics. This is accepted direction, not implemented streaming or demonstrated
+portfolio capacity. #1726 links the delivery slices; #1683 retains viable
+deny-default Storage caller access after the host migration. #1719 supplies the
+offline ACL/activation baseline, not connectivity proof. No cloud activation,
+larger launch limits or separate large-customer processing path is approved.
 
 The owner also accepted governance-owned application namespaces/vaults and scoped
 foundation authority (#1628), followed by the bounded Blob/CMK/audit core (#1627).
@@ -107,6 +122,14 @@ as a second coordinator. See the data model for authoritative records, partition
 keys, fallbacks and single-document transaction limits. Serverless request-based
 billing does not eliminate storage charges or prove total idle cost is zero.
 
+Current KML ingestion downloads the whole source, decompresses KMZ into memory,
+validates a full XML tree and tries Fiona/GDAL before an lxml fallback. The
+activity checks the feature limit after parsing. Configured byte/feature/archive
+limits are not proof of bounded-memory streaming, polygon-complexity limits or
+large-portfolio capacity. The current-runtime diagram above intentionally retains
+the SAS path until its tested replacement ships; the accepted replacement is in
+ADR 0009, not a second supported production pipeline.
+
 ## Pipeline and Verification
 
 Submission `202` means authoritative Cosmos history plus ticket/source persistence,
@@ -124,6 +147,15 @@ of polygon parts, each containing one `outer` ring and zero or more `inners`.
 One polygon-bearing KML Placemark remains one Feature/AOI even when it has
 multiple parts. Holes subtract from geodesic area and contribute boundary length;
 parts, holes and islands survive claim-check and Durable JSON boundaries.
+Large feature and AOI geometry remains in Blob claim-checks through ingestion,
+AOI preparation and enrichment; Durable messages carry references and compact
+routing metadata rather than full geometry.
+Pipeline phase rows are validated to compute the final status but are not
+copied into the Durable completion output. Only the established metadata, raw
+imagery and clipped imagery path lists are returned. Large lists are stored as
+bounded path-only JSON under the run's `kml-output/metadata/` artifact prefix;
+status/history shaping resolves those references before returning the existing
+artifact contract.
 See the [polygon contract](ENRICHMENT_AOI_MODEL.md#polygon-model).
 
 NDVI uses pixel-centre inclusion in the raster CRS, intersected with spectral

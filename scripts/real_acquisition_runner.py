@@ -12,11 +12,15 @@ run), and issue #1379 requires a human-reviewed sign-off, not a CI gate.
 
 Prerequisite
 ------------
-Azurite and a disposable Cosmos emulator must already be running, with
+Azurite, the DTS emulator and a disposable Cosmos emulator must already be running, with
 ``orgs``, ``users`` and ``runs`` containers from ``scripts/cosmos_init``.
 Set ``COSMOS_ENDPOINT`` to HTTP localhost/loopback or the Docker alias
 ``cosmos``, ``COSMOS_KEY`` to the emulator key and ``COSMOS_DATABASE_NAME``
 to its database. Never point this synthetic runner at live data.
+For a standalone runner, start only its local dependencies with
+``docker compose up -d azurite cosmos durable-task-scheduler init-storage``;
+do not start the sibling ``func``/``orch`` hosts because the runner owns its
+Functions host lifecycle. ``make real-acquisition-check`` supplies the selected local endpoints.
 This script manages its
 own ``func start`` lifecycle, same as ``corpus_runner.py`` — you do **not**
 need a separate running func host, and it must NOT be run against a
@@ -25,7 +29,7 @@ docker-compose ``func`` container already listening on the same port.
 Usage
 -----
     # Run every fixture in tests/fixtures/eudr_scenarios/:
-    uv run python scripts/real_acquisition_runner.py
+    make real-acquisition-check
 
     # Run a specific scenario:
     uv run python scripts/real_acquisition_runner.py \\

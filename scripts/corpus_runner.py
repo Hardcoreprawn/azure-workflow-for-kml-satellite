@@ -7,14 +7,16 @@ huge polygon counts, multi-feature files, etc.).
 
 Prerequisite
 ------------
-Azurite must be running (``make dev-up``, or a sibling ``azurite`` service in CI).
-The corpus runner manages its own ``func start`` lifecycle — you do **not** need
-a separate running func host.
+Azurite and the DTS emulator must be running in one Compose project. For a
+standalone runner, start only its local dependencies with
+``docker compose up -d azurite durable-task-scheduler init-storage``; do not
+start the sibling ``func``/``orch`` hosts because this runner owns its Functions
+host lifecycle. ``make corpus-check`` supplies the selected local endpoints.
 
 Usage
 -----
     # Run the full corpus and fail on any drift:
-    uv run python scripts/corpus_runner.py
+    make corpus-check
 
     # Run only specific fixtures:
     uv run python scripts/corpus_runner.py tests/fixtures/sample.kml tests/fixtures/concave_polygon.kml

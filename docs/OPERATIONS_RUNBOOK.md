@@ -298,7 +298,30 @@ label after host shutdown. GPU execution requires its own hardware validation.
 ### Real-Acquisition Proof Artifacts
 
 The on-demand `scripts/real_acquisition_runner.py` requires the `dev` extra
-(including `pypdf`), Azurite and a **disposable local Cosmos emulator**.
+(including `pypdf`), Azurite, the pinned Durable Task Scheduler emulator and a
+**disposable local Cosmos emulator**. The offline AOI corpus runner also needs
+Azurite and the DTS emulator. For standalone host runs, start emulator services
+without the sibling Functions containers, which use the same local ports:
+
+```bash
+# Corpus: use the same COMPOSE_PROJECT_NAME for startup and the runner target.
+docker compose up -d azurite durable-task-scheduler init-storage
+make corpus-check
+
+# Real acquisition additionally requires the disposable Cosmos emulator.
+docker compose up -d azurite cosmos durable-task-scheduler init-storage
+make real-acquisition-check
+```
+
+The Make targets discover the selected Compose project's loopback ports (or
+temporarily attach the workspace container to its network), pass the required
+`DURABLE_TASK_SCHEDULER_CONNECTION_STRING` and Azurite endpoints to both the
+initializer and Functions host, and remove only a network attachment they made.
+Direct `func start` runner invocations must provide that scheduler connection
+explicitly; missing configuration fails before a host process starts. These
+emulator tests do not establish cloud task-hub persistence or production
+connectivity.
+
 Initialise `orgs` (`/org_id`), `users` (`/user_id`) and `runs` (`/user_id`)
 using `scripts/cosmos_init/01-create-containers.csh`. Set `COSMOS_ENDPOINT`
 to `http://cosmos:8081` inside the isolated Docker network (alias `cosmos`),
@@ -346,16 +369,67 @@ human review is still required before signing off #1379.
 
 ### Reset Mode (pipeline reset in progress)
 
-The checked-in deploy workflow has a release-safety `preflight` gate. This
-describes configuration, not verified live repository-variable or cloud state:
+The checked-in deploy workflow has a release-safety `preflight` gate, and the
+root OpenTofu configuration has a separate non-variable-gated activation
+precondition. This describes configuration, not verified live repository-variable
+or cloud state:
 
 - **Production is frozen.** Any `prd` target fails immediately at `preflight`.
    Removing this guard requires owner approval and current release evidence,
    including authenticated/authorized diagnostics and the acceptance gate in #708.
 - **Auto dev deploys are paused.** While the repo variable `DEPLOY_PAUSED=true`,
-  a merge to `main` (CI success → `workflow_run`) will not deploy into the
-  torn-down dev environment. Set `DEPLOY_PAUSED=false` to resume, or deploy
-  deliberately via `workflow_dispatch`.
+  a merge to `main` (CI success → `workflow_run`) skips the deploy workflow for
+  the torn-down dev environment. Setting `DEPLOY_PAUSED=false` or using
+  `workflow_dispatch` passes only this pause check; the #1717
+  connectivity-proof guard still fails before build. Direct root `tofu apply`
+  is also blocked by the root precondition. Cloud deployment remains blocked
+  until a separate owner-reviewed change approves viable caller routes and live
+  proof.
+
+### Retained legacy infrastructure security boundary (#1717)
+
+The retained root OpenTofu template now defaults its Storage and Key Vault
+network ACLs to deny, with no IP/subnet allow rules. Storage retains the
+provider's prior effective `AzureServices` platform-default bypass; this
+explicit value preserves that baseline, not a new caller allowlist. Key Vault
+uses `None`. The Storage bypass is not proof that the browser, runtime, deployer
+or other required callers can connect. This is intentionally an offline
+security baseline, not a viable connected deployment configuration. Public
+endpoint ACLs without approved caller routes will block hosted access,
+including browser uploads and the runtime's Storage/CMK dependencies. CORS,
+SAS, RBAC and local/Azurite success do not establish network reachability.
+
+The Function App settings no longer override the Python Durable provider with
+`AzureStorage`; `host.json` selects `azureManaged`. The OpenTofu root does not
+provision a DTS scheduler or set `DURABLE_TASK_SCHEDULER_CONNECTION_STRING`, so
+this is not a cloud-ready provider configuration. Do not apply or deploy it:
+the #1717 guards remain in force, and no cloud connection or runtime behavior
+has been tested. The Table-backed rate limiter and required Azure Storage
+consumers remain separate. The root retains Blob read/write/delete diagnostics,
+adds Queue and Table read/write/delete diagnostics, and sends Key Vault
+`AuditEvent` records to the existing Log Analytics workspace. Queue operations
+also have legacy Storage Analytics request logging enabled for read/write/delete
+with ten-day retention because Trivy `AZU-0057` checks that service-level
+configuration; modern diagnostic settings alone do not satisfy that rule.
+These settings add log ingestion/storage cost within the existing daily
+Log Analytics quota. The repository proves configuration only, not log delivery.
+Revisit the service inventory before retiring any binding; this change does not
+provision a File service or claim that File is unused.
+
+An unconditional precondition in the root-called activation module blocks an
+unmodified root `tofu apply` independently of the workflow gate. Its native
+OpenTofu plan test expects this failure, and the test target also asserts that a
+direct native `tofu apply` fails with the guard message. These controls use no
+Azure credentials or remote backend. The existing automatic-dev pause and
+production freeze also remain in force. There is no repository-variable or
+workflow-input override: remove the blocker only in a separately owner-reviewed
+change after approving viable browser, runtime, operator and service caller
+paths and collecting live allowed/denied access and audit-delivery evidence.
+Do not apply or deploy this offline baseline to Azure; it deliberately has no
+approved cloud caller configuration. The task-local DTS/Azurite pipeline gate
+does not prove live caller reachability or log delivery. This only provides
+offline coverage for #1683, #1684 and #1685; those issues remain open for viable
+caller paths and live network/log-delivery evidence.
 
 Local validation loop (no Azure):
 
@@ -478,9 +552,9 @@ with its authority, tenant, audience, and `REQUIRE_AUTH=true`, then run
 control and a member of a distinct organization for the wrong-org control. Keep
 tokens out of command arguments, logs, and committed files.
 
-Manual dev deployment remains possible; do not interpret the production freeze
-as disabling every cloud deployment. Confirm `DEPLOY_PAUSED` and target state
-before deploying. Guard removal is a reviewed change, not a routine reset command.
+Manual dev deployment is currently blocked by #1717 at both workflow preflight
+and root OpenTofu; do not bypass the guard by invoking `tofu apply` directly.
+Guard removal is a reviewed change, not a routine reset command.
 
 The 2026-09-16 audit found a stale, non-writable image-owned Python environment
 (#1521). A workspace-owned environment synchronized with
@@ -498,8 +572,77 @@ not effective RBAC, network reachability or cloud readiness.
 
 The owner selected native Functions with DTS, sleeping heavy workers, and DTS
 Consumption for DEV only. No production SKU, cloud budget or trial is authorized.
-The existing application still uses AzureStorage; do not combine this bootstrap
-with an ad hoc backend/hosting migration.
+The Python Functions host now selects the Azure Managed Durable Task Scheduler
+provider in `host.json`; `AzureWebJobsStorage` remains necessary for the Functions
+host, application Blob Storage and payload claim-checks. The app-owned
+`TableRateLimiter` remains a separate storage consumer. Do not remove those
+requirements or treat the bootstrap as authorization for cloud deployment or
+workflow cutover.
+
+The local, offline acceptance path uses the digest-pinned DTS emulator and
+Azurite in `docker-compose.dts-e2e.yml`; attach the Functions host to that
+task-scoped network for validation. The canonical local/CI golden-journey
+target is `make test-pipeline-local`: it starts both emulators, attaches the
+Functions host to the task-scoped network when running in a container (or uses
+the dynamically published loopback ports on a host), initializes Azurite, and
+runs `scripts/e2e_local.py` and `scripts/dts_emulator_probe.py` with the same
+emulator endpoints. The probe requires the fixture to report a pending timer
+before restarting the Functions host, then verifies external-event delivery
+and timer completion after restart. The standard `make dev-all` stack also
+starts DTS and passes the scheduler connection to both Functions hosts. The
+verified local stack used Functions Core Tools 4.17.0, runtime
+4.1055.300.26527, Durable extension 3.12.3, extension bundle 4.35.0, and the
+image digests pinned in the Compose file. The canonical sample produced two AOIs
+and 14 completed downloads. The separate probe completed after receiving an
+external event and firing its timer following a Functions host restart.
+
+Durable Task Scheduler documents a 1 MiB limit for orchestrator/activity inputs
+and outputs and a 3.9 MiB work-item completion limit. The emulator reproduced
+large geometry lifecycle behavior on the final branch: a 1,680,298-byte KML with
+60,000 ring vertices completed as one AOI. Its feature, AOI, data-source, and
+imagery claims were 1,785,665, 1,785,919, 1,808,359, and 1,843,739 bytes,
+respectively; Durable messages carried references rather than those payloads.
+These are local emulator results, not cloud persistence evidence.
+
+The final pipeline summary validates full phase results to compute status, then
+returns only aggregate fields and the established metadata, raw-imagery and
+clipped-imagery path lists. It does not serialize imagery outcome rows or
+per-AOI summary rows. If the output exceeds the 48 KiB activity-history
+threshold, only those path strings are written in bounded JSON chunks under
+`kml-output/metadata/<project>/<timestamp>/summary_details/<instance_id>/`.
+The Durable output carries validated `{container, ref, field, count}` references
+and remains below the 1 MiB DTS limit. Status and history resolve the path
+inventory before returning the existing artifact contract; missing or
+unavailable inventory is logged and returns HTTP 503 rather than partial
+success.
+
+The checked-in seven-day deletion rule applies only to
+`pipeline-payloads/payloads/` and `pipeline-payloads/claims/`. Summary path
+inventories are co-located with the run's retained metadata artifacts in
+`kml-output/metadata/`, which has no deletion rule; the separate raw-imagery
+rule only moves `kml-output/imagery/raw/` to cool storage after 180 days.
+Inventory therefore follows the existing run-artifact lifetime rather than
+the temporary-claim expiry. The emulator does not execute or prove cloud
+lifecycle behavior. Do not enable native Durable Functions payload offloading:
+Microsoft currently documents that feature for .NET isolated Durable Functions,
+not Python Durable Functions. Keep Durable history payloads small and retain
+business evidence in application Blob Storage, not in orchestration history.
+
+The emulator keeps its state in memory. The host-restart probe therefore shows
+only that a restarted Functions host can resume an orchestration while the same
+emulator process remains alive. It does not prove scheduler restart persistence,
+cloud retention/autopurge, availability, scale-from-zero, or production
+connectivity, identity, quota or billing behavior. These remain separate
+operational gates for an explicitly authorized cloud trial. Durable Functions
+does not support migration between storage providers; this pre-launch local
+change has no live Azure Storage history to migrate and configures no fallback.
+If live history exists at rollout, treat it as a new task-hub/application
+decision rather than implying migration.
+
+References: [Durable Task Scheduler](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler),
+[local emulator](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/develop-with-durable-task-scheduler#durable-task-scheduler-emulator),
+[payload limits and large-payload support](https://learn.microsoft.com/en-us/azure/durable-task/scheduler/durable-task-scheduler-large-payloads),
+and [provider migration limitations](https://learn.microsoft.com/en-us/azure/durable-task/common/durable-task-storage-providers).
 
 Before cloud bootstrap, approve encrypted custody of its own local state,
 subscription/region, recovery and network policy, operator scopes and the
@@ -784,6 +927,7 @@ overrides. See [the evaluator](../treesight/security/rollout.py) and
 
 ### Workflow Evidence
 
+**Implemented checks (checked-in wiring, not a successful deployment):**
 [deploy.yml](../.github/workflows/deploy.yml) checks host health/readiness and
 calls `/api/internal-smoke` on the allowed API-facing hostname. The latter is a
 static response check, not a pipeline transaction. The nonproduction
@@ -791,11 +935,27 @@ static response check, not a pipeline transaction. The nonproduction
 the keyed Durable management endpoint for `Completed`, printing output counts.
 It does not validate artifact existence or a signed-in user journey.
 
+**Proposed release gate (not wired into deploy):**
 [e2e_smoke_gate.py](../scripts/e2e_smoke_gate.py) is a separate tool, not invoked
 by the inspected deploy workflow. Its capabilities must not be credited to CI
 merely because the script exists. The complete authenticated production journey
 and artifact gate remains tracked by
 [#708](https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/708).
+
+**Manual evidence (required before owner acceptance):** Record the target
+environment, reviewed commit/image identities, actual authenticated admission,
+completion and authorized artifact retrieval, plus failures and rollback limits,
+in the [#1013 release ledger](https://github.com/Hardcoreprawn/azure-workflow-for-kml-satellite/issues/1013).
+Do not substitute local signed-identity tests, synthetic artifacts or a script's
+existence for deployed CIAM/business-transaction evidence. This documentation
+does not execute those checks, lift `DEPLOY_PAUSED` or authorize a deployment.
+
+**Stage completion is not production readiness.** The roadmap's completed Stage
+2E records delivery status, not satisfaction of the outstanding #1013/#708
+release gates. The application remains local-only; `host.json` now selects
+`azureManaged`, while checked-in host infrastructure still describes Microsoft.Web
+Function Apps and does not provision DTS. The approved target is recorded in
+[ADR 0008](adr/0008-supported-azure-hosting-and-deployment-ownership.md).
 
 For a failure, preserve the workflow evidence, identify the run, correlate stage
 exceptions, and verify referenced blobs and storage access. A health response or
@@ -905,8 +1065,30 @@ Operational checks:
    Without those settings, APIs fall back to Durable history + stale-run
    classification only.
 
-If startup evidence is missing, query for `logger=function_app` first to confirm
-the startup logging installer ran before config validation and replay-store setup.
+In both entrypoints, source ordering places configured logging before config
+validation and rate-limiter setup; it does not emit an unconditional startup-success
+record. Inspect Functions host/worker diagnostics for config-validation failures,
+`logger=function_app` for limiter-setup warnings in either deployed app
+(`function_app_orch` when imported directly), and
+`logger=treesight.security.rate_limit` for Table-creation warnings.
+Absence of warnings is not proof of healthy startup: use readiness checks,
+registered-function evidence and an authenticated journey.
+Both Function Apps attempt Table-backed rate-limiter setup only when a storage
+connection string or account name is configured; without either setting, the
+default limiters remain in memory. An exception escaping setup is logged by the
+entrypoint, but sequential limiter installation can leave mixed backends.
+A Table-creation warning is caught inside the Table-backed limiter and does not
+prevent its installation; it does not establish in-memory fallback.
+At request time, `logger=treesight.security.rate_limit` warnings containing
+`Azure Table error` or `all retries exhausted` and `failing open` mean affected
+requests are allowed without throttling, not switched to in-memory enforcement.
+Other Table errors can escape without either warning: if `ratelimits` is missing,
+inserting a new counter can fail the request. Check Functions worker exception
+logs and verify that `ratelimits` exists in the configured storage account.
+Function readiness does not establish the active backend or shared cross-instance
+enforcement.
+The retired demo valet-token replay store and its `DEMO_VALET_TOKEN_*` settings
+have been removed. This does not change host/Durable storage or its permissions.
 
 ## Troubleshoot Common Failures
 

@@ -2,7 +2,7 @@
 
 Usage:
   uv run python scripts/simulate_upload.py                      # uses tests/fixtures/sample.kml
-  uv run python scripts/simulate_upload.py path/to/custom.kml   # custom KML file
+  uv run python scripts/simulate_upload.py path/to/custom.kmz   # custom KML or KMZ file
   uv run python scripts/simulate_upload.py --container demo-input  # custom container
 """
 
@@ -27,6 +27,15 @@ FUNC_BASE = "http://localhost:7072"
 DEFAULT_KML = "tests/fixtures/sample.kml"
 DEFAULT_CONTAINER = "kml-input"
 DEFAULT_EVENT_GRID_FUNCTION_NAME = "blob_trigger"
+KML_CONTENT_TYPE = "application/vnd.google-earth.kml+xml"
+KMZ_CONTENT_TYPE = "application/vnd.google-earth.kmz"
+
+
+def input_content_type(file_name: str) -> str:
+    """Return the KML or KMZ media type for an uploaded filename."""
+    if Path(file_name).suffix.lower() == ".kmz":
+        return KMZ_CONTENT_TYPE
+    return KML_CONTENT_TYPE
 
 
 def upload_kml(kml_path: Path, container: str) -> tuple[str, str, int]:
@@ -44,7 +53,7 @@ def upload_kml(kml_path: Path, container: str) -> tuple[str, str, int]:
     blob_client.upload_blob(
         kml_bytes,
         overwrite=True,
-        content_settings=ContentSettings(content_type="application/vnd.google-earth.kml+xml"),
+        content_settings=ContentSettings(content_type=input_content_type(kml_path.name)),
     )
     blob_url = f"{AZURITE_BLOB_BASE}/{container}/{blob_name}"
     print(f"  Uploaded {kml_path} -> {blob_url} ({len(kml_bytes)} bytes)")
@@ -70,7 +79,7 @@ def fire_event_grid(
         "clientRequestId": str(uuid.uuid4()),
         "requestId": str(uuid.uuid4()),
         "url": blob_url,
-        "contentType": "application/vnd.google-earth.kml+xml",
+        "contentType": input_content_type(blob_name),
         "contentLength": content_length,
         "blobType": "BlockBlob",
     }
@@ -172,7 +181,7 @@ def check_func_host() -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Upload KML to Azurite and trigger the pipeline")
+    parser = argparse.ArgumentParser(description="Upload KML/KMZ to Azurite and trigger the pipeline")
     parser.add_argument("kml_file", nargs="?", default=DEFAULT_KML, help="Path to KML file")
     parser.add_argument("--container", default=DEFAULT_CONTAINER, help="Target blob container")
     parser.add_argument("--no-poll", action="store_true", help="Skip orchestrator polling")

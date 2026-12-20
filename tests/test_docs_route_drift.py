@@ -8,6 +8,8 @@ trigger routes registered in the Azure Functions app.
 from __future__ import annotations
 
 import ast
+import copy
+import functools
 import json
 import os
 import re
@@ -20,15 +22,81 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 import yaml
+from jsonschema import FormatChecker, ValidationError
+from jsonschema import validate as validate_json_schema
 
 ROOT = Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
 REFERENCE = ROOT / "docs" / "API_INTERFACE_REFERENCE.md"
 OPENAPI = ROOT / "docs" / "openapi.yaml"
 
+PUBLIC_HTTP_ROUTES = frozenset(
+    {
+        "analysis/history",
+        "analysis/notes",
+        "analysis/override",
+        "analysis/submit",
+        "analysis/{instance_id}/parcel/{aoi_index}/review",
+        "analysis/{instance_id}/review",
+        "billing/checkout",
+        "billing/interest",
+        "billing/pool-status",
+        "billing/portal",
+        "billing/status",
+        "billing/webhook",
+        "catalogue",
+        "catalogue/aoi/{aoiName}",
+        "catalogue/run/{runId}",
+        "catalogue/{entryId}",
+        "contact-form",
+        "contract",
+        "convert-coordinates",
+        "eudr-assessment",
+        "eudr/billing",
+        "eudr/subscribe",
+        "eudr/summary-export",
+        "eudr/usage",
+        "export/{instance_id}/{format}",
+        "health",
+        "monitoring",
+        "monitoring/{monitor_id}",
+        "orchestrator/{instance_id}",
+        "org",
+        "org/invite",
+        "org/invites",
+        "org/invites/{email}/revoke",
+        "org/invites/{token}/accept",
+        "org/members",
+        "org/members/{member_id}",
+        "readiness",
+        "timelapse-analysis",
+        "timelapse-analysis-load/{instance_id}",
+        "timelapse-analysis-save",
+        "timelapse-data/{instance_id}",
+        "upload/status/{submission_id}",
+        "upload/token",
+        "user",
+        "user/profile",
+    }
+)
+OPERATIONAL_HTTP_ROUTES = {
+    "billing/emulation": ({"POST", "OPTIONS"}, "bearer plus tier-emulation allowlist"),
+    "health/deep": ({"GET", "OPTIONS"}, "unauthenticated operational health probe"),
+    "internal-health": ({"GET", "OPTIONS"}, "unauthenticated browser warm-up probe"),
+    "internal-smoke": ({"GET", "OPTIONS"}, "host-allowlisted deployment smoke probe"),
+    "ops/dashboard": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
+    "ops/users": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
+    "ops/users/lookup": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
+    "ops/users/{user_id}/role": ({"POST"}, "OPS_DASHBOARD_KEY bearer"),
+}
+ANONYMOUS_APPLICATION_ROUTES = frozenset({"contact-form", "contract", "health", "readiness"})
+STRIPE_SIGNATURE_ROUTES = frozenset({"billing/webhook"})
+HTTP_OPERATION_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
 
-def _live_routes() -> set[str]:
-    """Public documentation describes admission, indexed in a fresh process."""
+
+@functools.lru_cache(maxsize=1)
+def _live_http_bindings() -> list[dict[str, object]]:
+    """Return admission HTTP bindings indexed in a fresh process."""
     result = subprocess.run(
         [sys.executable, "-m", "scripts.index_function_surface", "function_app_orch"],
         cwd=ROOT,
@@ -39,12 +107,12 @@ def _live_routes() -> set[str]:
         check=True,
     )
     surface = json.loads(result.stdout.splitlines()[-1])
-    return {
-        f"/api/{binding['route']}"
-        for bindings in surface.values()
-        for binding in bindings
-        if binding["type"] == "httpTrigger"
-    }
+    return [binding for bindings in surface.values() for binding in bindings if binding["type"] == "httpTrigger"]
+
+
+def _live_routes() -> set[str]:
+    """Return live HTTP routes with the API prefix."""
+    return {f"/api/{binding['route']}" for binding in _live_http_bindings()}
 
 
 def _reference_routes() -> set[str]:
@@ -119,6 +187,417 @@ def test_openapi_routes_exist_in_live_code():
     openapi = {_normalise(r) for r in _openapi_routes()}
     missing = openapi - live
     assert not missing, f"openapi.yaml references routes not found in live code: {sorted(missing)}"
+
+
+def test_openapi_covers_declared_public_operations() -> None:
+    _assert_openapi_public_contract(_live_http_bindings(), yaml.safe_load(OPENAPI.read_text()))
+
+
+def _inline_schema_refs(spec: dict, schema: dict) -> dict:
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        assert ref.startswith("#/"), f"Only local OpenAPI schema references are expected, got {ref}"
+        target = spec
+        for segment in ref[2:].split("/"):
+            target = target[segment.replace("~1", "/").replace("~0", "~")]
+        return _inline_schema_refs(spec, target)
+    return {
+        key: (
+            _inline_schema_refs(spec, value)
+            if isinstance(value, dict)
+            else [_inline_schema_refs(spec, item) if isinstance(item, dict) else item for item in value]
+            if isinstance(value, list)
+            else value
+        )
+        for key, value in schema.items()
+    }
+
+
+def test_openapi_rejects_missing_registered_method() -> None:
+    bindings = _live_http_bindings()
+    spec = yaml.safe_load(OPENAPI.read_text())
+    mutated = copy.deepcopy(spec)
+    del mutated["paths"]["/org"]["patch"]
+    with pytest.raises(AssertionError, match="OpenAPI methods"):
+        _assert_openapi_public_contract(bindings, mutated)
+
+
+def test_openapi_rejects_wrong_stripe_authentication_scheme() -> None:
+    bindings = _live_http_bindings()
+    spec = yaml.safe_load(OPENAPI.read_text())
+    mutated = copy.deepcopy(spec)
+    mutated["paths"]["/billing/webhook"]["post"]["security"] = [{"bearerAuth": []}]
+    with pytest.raises(AssertionError, match="application auth"):
+        _assert_openapi_public_contract(bindings, mutated)
+
+
+def test_openapi_rejects_publishing_an_operational_route() -> None:
+    bindings = _live_http_bindings()
+    spec = yaml.safe_load(OPENAPI.read_text())
+    mutated = copy.deepcopy(spec)
+    mutated["paths"]["/ops/dashboard"] = {"get": {"responses": {"200": {"description": "ops"}}}}
+    with pytest.raises(AssertionError, match="Non-public or unclassified"):
+        _assert_openapi_public_contract(bindings, mutated)
+
+
+def _assert_openapi_public_contract(bindings: list[dict[str, object]], spec: dict) -> None:
+    live_routes = {str(binding["route"]) for binding in bindings}
+    classified_routes = PUBLIC_HTTP_ROUTES | OPERATIONAL_HTTP_ROUTES.keys()
+    unclassified = live_routes - classified_routes
+    stale = classified_routes - live_routes
+    assert not unclassified, f"Live routes need an explicit audience classification: {sorted(unclassified)}"
+    assert not stale, f"Route inventory references routes not found in live code: {sorted(stale)}"
+
+    for route, (expected_methods, guard) in OPERATIONAL_HTTP_ROUTES.items():
+        registered = [binding for binding in bindings if _normalise(str(binding["route"])) == _normalise(route)]
+        actual_methods = {str(method) for binding in registered for method in binding.get("methods", [])}
+        assert actual_methods == expected_methods, (
+            f"Operational route /{route} methods drifted from its inventory ({guard}): "
+            f"expected {sorted(expected_methods)}, got {sorted(actual_methods)}"
+        )
+        assert all(binding.get("authLevel") == "ANONYMOUS" for binding in registered), (
+            f"Operational route /{route} platform auth changed; review its application guard explicitly"
+        )
+
+    paths = spec.get("paths", {})
+    documented_routes = {_normalise(path.lstrip("/")) for path in paths}
+    expected_routes = {_normalise(route) for route in PUBLIC_HTTP_ROUTES}
+    missing = expected_routes - documented_routes
+    unexpected = documented_routes - expected_routes
+    assert not missing, f"Customer integration routes missing from openapi.yaml: {sorted(missing)}"
+    assert not unexpected, f"Non-public or unclassified routes documented in openapi.yaml: {sorted(unexpected)}"
+
+    for route in PUBLIC_HTTP_ROUTES:
+        expected_methods = {
+            str(method).lower()
+            for binding in bindings
+            if _normalise(str(binding["route"])) == _normalise(route)
+            for method in binding.get("methods", [])
+            if method != "OPTIONS"
+        }
+        documented_methods = {method for method in paths[f"/{route}"] if method in HTTP_OPERATION_METHODS}
+        assert documented_methods == expected_methods, (
+            f"OpenAPI methods for /{route} must match registered customer operations "
+            f"(excluding CORS OPTIONS): expected {sorted(expected_methods)}, got {sorted(documented_methods)}"
+        )
+        for method in expected_methods:
+            operation = paths[f"/{route}"][method]
+            if route in ANONYMOUS_APPLICATION_ROUTES:
+                expected_security = []
+            elif route in STRIPE_SIGNATURE_ROUTES:
+                expected_security = [{"stripeWebhook": []}]
+            else:
+                expected_security = [{"bearerAuth": []}]
+            actual_security = operation.get("security", spec.get("security", []))
+            assert actual_security == expected_security, (
+                f"OpenAPI application auth for {method.upper()} /{route} must be "
+                f"{expected_security}, got {actual_security}"
+            )
+
+
+def test_health_probe_response_matches_openapi_schema() -> None:
+    from blueprints.health import health
+    from tests.conftest import make_test_request
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    response_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    )
+    response = health(make_test_request(url="/api/health", auth_header=None, principal_user_id=None))
+    assert response.status_code == 200
+    validate_json_schema(json.loads(response.get_body()), response_schema)
+
+
+def test_eudr_billing_payload_matches_openapi_schema() -> None:
+    from unittest.mock import patch
+
+    from blueprints.eudr import eudr_billing_status
+    from tests.conftest import make_test_request
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    response_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/eudr/billing"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+    )
+    expected = {
+        "plan": "none",
+        "subscribed": False,
+        "assessments_used": 0,
+        "trial_remaining": 0,
+        "period_parcels_used": 0,
+        "included_parcels": 50,
+        "overage_parcels": 0,
+    }
+    with (
+        patch.dict(os.environ, {"REQUIRE_AUTH": ""}),
+        patch("blueprints._helpers._resolve_active_org", return_value=None),
+        patch("treesight.security.orgs.get_user_org", return_value=None),
+        patch("treesight.security.eudr_billing.get_eudr_billing_status", return_value=expected),
+    ):
+        response = eudr_billing_status(
+            make_test_request(
+                url="/api/eudr/billing",
+                auth_header=None,
+                principal_user_id="test-user",
+            )
+        )
+    assert response.status_code == 200
+    validate_json_schema(json.loads(response.get_body()), response_schema)
+
+
+def test_user_profile_openapi_contract_matches_live_request_response_and_auth() -> None:
+    from unittest.mock import patch
+
+    from blueprints.account import update_profile_endpoint
+    from tests.conftest import make_test_request
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    operation = spec["paths"]["/user/profile"]["patch"]
+    request_schema = _inline_schema_refs(spec, operation["requestBody"]["content"]["application/json"]["schema"])
+    response_schema = _inline_schema_refs(
+        spec,
+        operation["responses"]["200"]["content"]["application/json"]["schema"],
+    )
+    bad_request_response = _inline_schema_refs(spec, operation["responses"]["400"])
+    error_schema = bad_request_response["content"]["application/json"]["schema"]
+    request_body = {"display_name": "Parcel reviewer"}
+    validate_json_schema(request_body, request_schema)
+
+    with (
+        patch.dict(os.environ, {"REQUIRE_AUTH": ""}),
+        patch("blueprints._helpers._resolve_active_org", return_value=None),
+        patch(
+            "treesight.security.users.update_user_profile",
+            return_value={"user_id": "test-user", "display_name": "Parcel reviewer"},
+        ),
+    ):
+        response = update_profile_endpoint(
+            make_test_request(
+                url="/api/user/profile",
+                method="PATCH",
+                body=request_body,
+                auth_header=None,
+                principal_user_id="test-user",
+            )
+        )
+    assert response.status_code == 200
+    validate_json_schema(json.loads(response.get_body()), response_schema)
+
+    invalid_body = {"display_name": "   "}
+    with pytest.raises(ValidationError):
+        validate_json_schema(invalid_body, request_schema)
+    invalid_response = update_profile_endpoint(
+        make_test_request(
+            url="/api/user/profile",
+            method="PATCH",
+            body=invalid_body,
+            auth_header=None,
+            principal_user_id="test-user",
+        )
+    )
+    assert invalid_response.status_code == 400
+    validate_json_schema(json.loads(invalid_response.get_body()), error_schema)
+
+    with patch.dict(os.environ, {"REQUIRE_AUTH": "1"}):
+        unauthorized = update_profile_endpoint(
+            make_test_request(
+                url="/api/user/profile",
+                method="PATCH",
+                body=request_body,
+                auth_header=None,
+                principal_user_id=None,
+            )
+        )
+    assert unauthorized.status_code == 401
+    unauthorized_response = _inline_schema_refs(spec, operation["responses"]["401"])
+    unauthorized_schema = unauthorized_response["content"]["application/json"]["schema"]
+    validate_json_schema(json.loads(unauthorized.get_body()), unauthorized_schema)
+
+
+def test_export_openapi_schemas_accept_actual_geojson_and_dds_payloads() -> None:
+    from treesight.exports.eudr import _build_eudr_dds
+    from treesight.exports.geojson import _build_geojson
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    export = spec["paths"]["/export/{instance_id}/{format}"]["get"]["responses"]["200"]["content"]
+    geojson_schema = _inline_schema_refs(spec, export["application/geo+json"]["schema"])
+    dds_schema = _inline_schema_refs(spec, export["application/json"]["schema"])
+    manifest = {
+        "geometry": {
+            "parts": [{"outer": [[0, 0], [1, 0], [1, 1], [0, 0]]}],
+        },
+        "frame_plan": [],
+    }
+
+    validate_json_schema(_build_geojson(manifest), geojson_schema)
+    validate_json_schema(_build_eudr_dds(manifest), dds_schema)
+
+
+def test_partial_enrichment_and_pool_payloads_match_openapi_formats() -> None:
+    from unittest.mock import patch
+
+    from treesight.billing.accounting import get_pool_status
+    from treesight.pipeline.enrichment.mosaic import _coords_to_bbox
+    from treesight.pipeline.enrichment.weather import fetch_weather
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    weather_response = SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {
+            "daily": {
+                "time": ["2026-12-01"],
+                "temperature_2m_mean": [None],
+                "precipitation_sum": [0.0],
+            }
+        },
+    )
+    with (
+        patch("treesight.pipeline.enrichment.weather.is_test_mode_enabled", return_value=False),
+        patch("treesight.pipeline.enrichment.weather.httpx.get", return_value=weather_response),
+    ):
+        weather_daily = fetch_weather(52.0, -0.5, "2026-12-01", "2026-12-01")
+    manifest = {
+        "bbox": _coords_to_bbox([[-0.5, 52.0], [-0.4, 52.1]]),
+        "weather_daily": weather_daily,
+        "ndvi_stats": [None, {"mean": 0.4}],
+        "ndvi_raster_paths": [None, "ndvi/frame-2.tif"],
+    }
+    validate_json_schema(
+        manifest,
+        _inline_schema_refs(spec, {"$ref": "#/components/schemas/EnrichmentManifest"}),
+        format_checker=FormatChecker(),
+    )
+
+    with (
+        patch("treesight.security.orgs.get_org", return_value={"members": []}),
+        patch(
+            "treesight.billing.accounting._now",
+            return_value=datetime(2026, 12, 16, 12, tzinfo=UTC),
+        ),
+    ):
+        pool_snapshot = get_pool_status("org-test")
+    validate_json_schema(
+        pool_snapshot,
+        spec["components"]["schemas"]["PoolSnapshot"],
+        format_checker=FormatChecker(),
+    )
+
+
+def test_analysis_openapi_accepts_timestamps_and_year_only_eudr_observations() -> None:
+    from treesight.analysis.prompts import build_eudr_prompt, build_timelapse_prompt
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    timelapse_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/timelapse-analysis"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    eudr_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/eudr-assessment"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    timestamp_request = {
+        "context": {
+            "date_range_start": "2024-01-01T00:00:00Z",
+            "date_range_end": "2024-12-31T23:59:59Z",
+            "ndvi_timeseries": [{"date": "2024-06-15T10:30:00Z", "mean": 0.6}],
+        }
+    }
+    year_only_eudr_request = {"context": {"ndvi_timeseries": [{"year": 2024, "mean": 0.6}]}}
+
+    validate_json_schema(timestamp_request, timelapse_schema, format_checker=FormatChecker())
+    validate_json_schema(year_only_eudr_request, eudr_schema, format_checker=FormatChecker())
+    assert build_timelapse_prompt(timestamp_request["context"])[0]
+    assert build_eudr_prompt(year_only_eudr_request["context"])[0] is not None
+
+
+def test_analysis_openapi_accepts_null_monthly_weather_measurements() -> None:
+    from treesight.analysis.prompts import build_timelapse_prompt
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/timelapse-analysis"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    request = {
+        "context": {
+            "ndvi_timeseries": [{"date": "2024-06-15", "mean": 0.6}],
+            "weather_timeseries": [{"month_index": 0, "temperature": None, "precipitation": None}],
+        }
+    }
+
+    validate_json_schema(request, schema, format_checker=FormatChecker())
+    assert build_timelapse_prompt(request["context"])[0]
+
+
+def test_coordinate_plot_openapi_matches_handler_alternatives() -> None:
+    from treesight.eudr.plots import validate_plot
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    request_schema = _inline_schema_refs(
+        spec,
+        spec["paths"]["/convert-coordinates"]["post"]["requestBody"]["content"]["application/json"]["schema"],
+    )
+    plots = [
+        {"coordinates": [[0, 0], [1, 0], [0, 1]]},
+        {"lon": 1, "lat": 2},
+        {"coordinates": [[0, 0], [1, 0], [0, 1]], "lon": 1, "lat": 2},
+    ]
+
+    for index, plot in enumerate(plots):
+        assert isinstance(validate_plot(index, plot), dict)
+        validate_json_schema({"plots": [plot]}, request_schema)
+
+    invalid_plot = {"lon": 181, "lat": 2}
+    assert isinstance(validate_plot(0, invalid_plot), str)
+    with pytest.raises(ValidationError):
+        validate_json_schema({"plots": [invalid_plot]}, request_schema)
+
+
+def test_timelapse_openapi_types_producer_built_v2_multi_parcel_response() -> None:
+    from treesight.models.geometry import PolygonGeometry
+    from treesight.pipeline.enrichment.runner import run_enrichment
+
+    spec = yaml.safe_load(OPENAPI.read_text())
+    response_schema_ref = spec["paths"]["/timelapse-data/{instance_id}"]["get"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]
+    assert response_schema_ref == {"$ref": "#/components/schemas/EnrichmentManifest"}
+    schema = _inline_schema_refs(spec, response_schema_ref)
+
+    rings = (
+        [[0, 0], [0.01, 0], [0.01, 0.01], [0, 0.01], [0, 0]],
+        [[0.02, 0], [0.03, 0], [0.03, 0.01], [0.02, 0.01], [0.02, 0]],
+    )
+    aoi_entries = [
+        {
+            "name": name,
+            "area_ha": 1.0,
+            "geometry": PolygonGeometry(parts=[{"outer": ring}]).model_dump(mode="json"),
+        }
+        for name, ring in zip(("North", "South"), rings, strict=True)
+    ]
+    producer_manifest = run_enrichment(
+        coords=[point for ring in rings for point in ring],
+        project_name="Multi parcel contract test",
+        timestamp="2026-12-16T00:00:00+00:00",
+        output_container="results",
+        storage=None,
+        per_aoi_geometries=aoi_entries,
+        date_start="2100-01-01",
+        date_end="2100-01-01",
+    )
+
+    validate_json_schema(producer_manifest, schema, format_checker=FormatChecker())
+    assert {"schema_version", "run", "summary", "per_aoi_enrichment"} <= set(schema["properties"])
+    assert len(producer_manifest["per_aoi_enrichment"]) == 2
+    parcel_schema = schema["properties"]["per_aoi_enrichment"]["items"]
+    assert {"aoi_index", "name", "area_ha", "geometry", "bbox", "center"} <= set(parcel_schema["properties"])
+
+    invalid_manifest = copy.deepcopy(producer_manifest)
+    invalid_manifest["per_aoi_enrichment"][0]["area_ha"] = "not-a-number"
+    with pytest.raises(ValidationError):
+        validate_json_schema(invalid_manifest, schema, format_checker=FormatChecker())
 
 
 @pytest.mark.parametrize("status", ["502", "503"])

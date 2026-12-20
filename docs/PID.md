@@ -1,5 +1,12 @@
 # Project Initiation Document (PID)
 
+> **Current-direction pointer:** This dated requirements document is not a
+> shipped-feature inventory. [The roadmap](ROADMAP.md#direction) governs current
+> direction: `/eudr/` launches first; the satellite pipeline is shared infrastructure.
+> Conservation is mothballed until EUDR reaches revenue; other verticals are deferred.
+> Use the [runbook](OPERATIONS_RUNBOOK.md#workflow-evidence) for release evidence,
+> not historical requirements or stage completion.
+
 ## Canopex — Multi-Tenant SaaS Platform for KML-Based Satellite Imagery Acquisition, Analysis, and Monitoring
 
 | Field | Detail |
@@ -126,6 +133,14 @@ The system is designed to serve diverse land-management use cases: precision agr
 ---
 
 ## 4. Scope
+
+> **Requirements scope (reviewed 2026-12-16):** Retain these v1/v2 requirements
+> as product intent, not current delivery mandates or a shipped-feature inventory.
+> [Roadmap — Direction](ROADMAP.md#direction) governs the EUDR-first launch;
+> conservation is mothballed and other verticals are deferred. Current ownership,
+> authentication and interfaces belong to the [data model](DATA_MODEL.md) and
+> [API reference](API_INTERFACE_REFERENCE.md), not the historical tenant/SWA/SAS
+> proposals below.
 
 ### 4.1 In Scope
 
@@ -369,6 +384,17 @@ The system is designed to serve diverse land-management use cases: precision agr
 ---
 
 ## 7. Solution Architecture
+
+> **Historical architecture proposals (reviewed 2026-12-16):**
+> The diagrams and compute decisions below preserve requirements history, not
+> the current runtime contract. Use the [Architecture Overview](ARCHITECTURE_OVERVIEW.md)
+> and its owning contracts. [ADR 0008](adr/0008-supported-azure-hosting-and-deployment-ownership.md)
+> retains the accepted native Functions + DTS hosting direction, reaffirmed by
+> the owner on 2026-12-16; runtime migration and cloud cost, wake-up and availability
+> proof are not implied. [ADR 0009](adr/0009-unified-bounded-kml-ingestion.md)
+> governs the accepted, not-yet-implemented bounded KML/KMZ target. Historical
+> repair/partial-input language below does not override its whole-file acceptance
+> or the [polygon contract](ENRICHMENT_AOI_MODEL.md#polygon-model).
 
 ### 7.1 High-Level Architecture
 

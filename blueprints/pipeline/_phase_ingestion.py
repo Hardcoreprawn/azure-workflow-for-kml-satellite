@@ -22,8 +22,6 @@ from treesight.pipeline.contracts import (
     ensure_parse_kml_output,
 )
 
-from ._payloads import _collect_enrichment_coords, _collect_per_aoi_geometries
-
 _PhaseGen = Generator[Any, Any, dict[str, Any]]
 _KML_DOCTYPE_USER_MESSAGE = (
     "We couldn't process this KML because it contains a DOCTYPE/DTD declaration, "
@@ -59,59 +57,53 @@ def _phase_ingestion(
 
     features = ensure_parse_kml_output(parse_result)
 
-    if isinstance(features, list):
-        feature_list = features
-        offloaded = False
-    else:
-        loaded = ensure_list_of_dicts(
-            (yield context.call_activity("load_offloaded_features", features)),
-            name="load_offloaded_features",
-        )
-        feature_list = loaded
-        offloaded = True
+    feature_count = len(features) if isinstance(features, list) else features["count"]
+    offloaded = not isinstance(features, list)
 
     # Gate: enforce tier's aoi_limit before expensive fan-out
     from treesight.pipeline.ingestion import enforce_aoi_limit
 
-    enforce_aoi_limit(feature_count=len(feature_list), tier=inp.get("tier"))
+    enforce_aoi_limit(feature_count=feature_count, tier=inp.get("tier"))
 
     # Fan-out: prepare AOIs
-    context.set_custom_status({"phase": "ingestion", "step": "preparing_aois", "features": len(feature_list)})
+    context.set_custom_status({"phase": "ingestion", "step": "preparing_aois", "features": feature_count})
+    feature_inputs = (
+        [{"feature": feature} for feature in features]
+        if isinstance(features, list)
+        else [{"feature_ref": ref} for ref in features["feature_refs"]]
+    )
     aoi_tasks = [
-        context.call_activity("prepare_aoi", {"feature": f, "buffer_m": inp.get("buffer_m")}) for f in feature_list
+        context.call_activity(
+            "prepare_aoi",
+            {
+                **feature_input,
+                "buffer_m": inp.get("buffer_m"),
+                "instance_id": instance_id,
+                "aoi_index": index,
+            },
+        )
+        for index, feature_input in enumerate(feature_inputs)
     ]
-    aois = ensure_list_of_dicts((yield context.task_all(aoi_tasks)), name="prepare_aoi")
-
-    # Claim-check: extract enrichment coords before offloading AOIs
-    all_coords = _collect_enrichment_coords(aois)
-    per_aoi_geometries = _collect_per_aoi_geometries(aois)
+    aoi_refs = ensure_list_of_dicts(
+        (yield context.task_all(aoi_tasks)),
+        name="prepare_aoi",
+        required_item_keys=("ref", "key", "area_ha", "centroid"),
+    )
+    for index, ref in enumerate(aoi_refs):
+        ensure_nonempty_str_field(ref["ref"], name="prepare_aoi", field="ref", index=index)
+        ensure_nonempty_str_field(ref["key"], name="prepare_aoi", field="key", index=index)
 
     # Extract area_ha per AOI for batch routing (before claim-check offload)
-    aoi_area_by_name: dict[str, float] = {a.get("feature_name", ""): a.get("area_ha", 0.0) for a in aois}
+    aoi_area_by_key: dict[str, float] = {a["key"]: a.get("area_ha", 0.0) for a in aoi_refs}
 
     # Extract centroids for pipeline telemetry spread calculation (#400).
     # [0.0, 0.0] is treesight.geo.centroid's placeholder for a missing/empty
     # polygon (see blueprints/monitoring.py's identical check) -- including it
     # would wildly inflate max_spread_km with a fake distance to Null Island.
     aoi_centroids: list[list[float]] = [
-        a["centroid"] for a in aois if a.get("centroid") and len(a["centroid"]) == 2 and a["centroid"] != [0.0, 0.0]
+        a["centroid"] for a in aoi_refs if a.get("centroid") and len(a["centroid"]) == 2 and a["centroid"] != [0.0, 0.0]
     ]
 
-    # Claim-check: store full AOI dicts in blob storage, get lightweight refs
-    context.set_custom_status({"phase": "ingestion", "step": "storing_claims", "aois": len(aois)})
-    aoi_refs = ensure_list_of_dicts(
-        (
-            yield context.call_activity(
-                "store_aoi_claims",
-                {"instance_id": instance_id, "aois": aois},
-            )
-        ),
-        name="store_aoi_claims",
-        required_item_keys=("ref", "key"),
-    )
-    for index, ref in enumerate(aoi_refs):
-        ensure_nonempty_str_field(ref["ref"], name="store_aoi_claims", field="ref", index=index)
-        ensure_nonempty_str_field(ref["key"], name="store_aoi_claims", field="key", index=index)
     # Fan-out: write metadata (activities retrieve AOI from claim check)
     meta_tasks = [
         context.call_activity(
@@ -135,7 +127,7 @@ def _phase_ingestion(
 
     return {
         "ingestion": {
-            "feature_count": len(feature_list),
+            "feature_count": feature_count,
             "offloaded": offloaded,
             "aoi_refs": aoi_refs,
             "aoi_count": len(aoi_refs),
@@ -143,8 +135,6 @@ def _phase_ingestion(
             "metadata_count": len(metadata_results),
         },
         "aoi_refs": aoi_refs,
-        "all_coords": all_coords,
-        "per_aoi_geometries": per_aoi_geometries,
-        "aoi_area_by_name": aoi_area_by_name,
+        "aoi_area_by_key": aoi_area_by_key,
         "aoi_centroids": aoi_centroids,
     }

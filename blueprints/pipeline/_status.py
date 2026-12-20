@@ -9,6 +9,7 @@ import logging
 import re
 import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 from typing import Any
 
 from treesight.config import MAX_JOB_DURATION_MINUTES
@@ -36,9 +37,7 @@ _PHASE_RANK = {
 }
 _HISTORY_PHASE_HINTS = {
     "parse_kml": ("ingestion", "parsing_kml"),
-    "load_offloaded_features": ("ingestion", "parsing_kml"),
     "prepare_aoi": ("ingestion", "preparing_aois"),
-    "store_aoi_claims": ("ingestion", "storing_claims"),
     "write_metadata": ("ingestion", "writing_metadata"),
     "acquire_composite": ("acquisition", "searching"),
     "acquire_imagery": ("acquisition", "searching"),
@@ -53,6 +52,15 @@ _HISTORY_PHASE_HINTS = {
     "enrich_single_aoi_step": ("enrichment", "per_aoi"),
     "enrich_finalize": ("enrichment", "finalizing"),
 }
+_SUMMARY_ARTIFACT_FIELDS = {
+    "metadata_results": "metadataPaths",
+    "download_results": "rawImageryPaths",
+    "post_process_results": "clippedImageryPaths",
+}
+
+
+class SummaryArtifactInventoryUnavailableError(RuntimeError):
+    """Raised when a completed run's artifact-path inventory cannot be loaded."""
 
 
 def _coerce_custom_status(custom_status: Any) -> dict[str, Any] | None:
@@ -326,6 +334,10 @@ def _query_logs_workspace(workspace_id: str, query: str) -> list[dict[str, Any]]
 
 def _durable_status_payload(status: Any, *, telemetry_hint: dict[str, Any] | None = None) -> dict[str, Any]:
     runtime_status, custom_status = _normalize_runtime_status_payload(status, telemetry_hint=telemetry_hint)
+    output = _parse_status_output(status.output)
+    shaped_output = _reshape_output(output) if status.output else None
+    if shaped_output is not None and isinstance(output, dict):
+        shaped_output["artifacts"] = _summary_artifacts(output)
     return {
         "instanceId": status.instance_id,
         "name": status.name,
@@ -333,21 +345,97 @@ def _durable_status_payload(status: Any, *, telemetry_hint: dict[str, Any] | Non
         "createdTime": str(status.created_time),
         "lastUpdatedTime": str(status.last_updated_time),
         "customStatus": custom_status,
-        "output": _reshape_output(status.output) if status.output else None,
+        "output": shaped_output,
     }
 
 
-def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
-    """Reshape PipelineSummary to the diagnostics contract.
+def _append_claimed_artifacts(
+    artifacts: dict[str, Any],
+    detail_ref: Any,
+    storage: Any,
+    instance_id: str,
+) -> None:
+    if not isinstance(detail_ref, dict):
+        raise ValueError("Pipeline summary detail reference must be an object")
+    field = detail_ref.get("field")
+    if field not in _SUMMARY_ARTIFACT_FIELDS:
+        raise ValueError("Pipeline summary detail reference has an unknown field")
+    ref = detail_ref.get("ref")
+    container = detail_ref.get("container")
+    count = detail_ref.get("count")
+    parts = PurePosixPath(ref).parts if isinstance(ref, str) else ()
+    if (
+        not isinstance(ref, str)
+        or not ref
+        or not isinstance(container, str)
+        or not container
+        or type(count) is not int
+        or count < 0
+        or len(parts) < 6
+        or parts[0] != "metadata"
+        or parts[-3] != "summary_details"
+        or parts[-2] != instance_id
+        or not parts[-1].startswith(f"{field}_")
+        or not parts[-1].endswith(".json")
+    ):
+        raise ValueError("Pipeline summary detail reference is invalid")
 
-    The Durable Functions SDK sometimes returns output as a JSON string
-    instead of a parsed dict — handle both cases.
-    """
+    claim = storage.download_json(container, ref)
+    if not isinstance(claim, dict) or claim.get("field") != field or not isinstance(claim.get("items"), list):
+        raise ValueError("Pipeline summary artifact inventory does not match its reference")
+    items = claim["items"]
+    if len(items) != count:
+        raise ValueError("Pipeline summary artifact inventory count does not match its reference")
+    if not all(isinstance(path, str) and path for path in items):
+        raise ValueError("Pipeline summary artifact inventory contains an invalid path")
+    artifacts[_SUMMARY_ARTIFACT_FIELDS[field]].extend(items)
+
+
+def _summary_artifacts(output: dict[str, Any]) -> dict[str, Any]:
+    if "details_refs" not in output:
+        return output.get("artifacts", {})
+    refs = output["details_refs"]
+    if not isinstance(refs, list):
+        raise ValueError("Pipeline summary detail references must be a list")
+    existing = output.get("artifacts") or {}
+    if not isinstance(existing, dict):
+        raise ValueError("Pipeline summary artifacts must be an object")
+    artifacts = dict(existing)
+    for artifacts_key in _SUMMARY_ARTIFACT_FIELDS.values():
+        artifacts[artifacts_key] = list(artifacts.get(artifacts_key) or [])
+
+    instance_id = output.get("instance_id")
+    if not isinstance(instance_id, str) or not _VALID_INSTANCE_ID_RE.fullmatch(instance_id):
+        raise SummaryArtifactInventoryUnavailableError("Pipeline summary artifact inventory has no valid run ID")
+
+    from treesight.storage.client import BlobStorageClient
+
+    storage = BlobStorageClient()
+    try:
+        for detail_ref in refs:
+            _append_claimed_artifacts(artifacts, detail_ref, storage, instance_id)
+    except Exception as exc:
+        logger.warning(
+            "Run artifact inventory unavailable for instance=%s",
+            instance_id,
+            exc_info=True,
+        )
+        raise SummaryArtifactInventoryUnavailableError("Run artifact inventory is unavailable") from exc
+    return artifacts
+
+
+def _parse_status_output(output: Any) -> Any:
     if isinstance(output, str):
         try:
-            output = json.loads(output)
+            return json.loads(output)
         except (json.JSONDecodeError, TypeError):
-            return {"status": "unknown", "message": output}
+            return output
+    return output
+
+
+def _reshape_output(output: dict[str, Any] | str) -> dict[str, Any]:
+    """Purely reshape PipelineSummary to the diagnostics contract."""
+    output = _parse_status_output(output)
     if not isinstance(output, dict):
         return {"status": "unknown", "message": str(output)}
     result = {

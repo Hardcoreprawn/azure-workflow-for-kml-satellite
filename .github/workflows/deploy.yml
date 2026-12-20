@@ -82,7 +82,8 @@ jobs:
   #   • Auto dev deploys (main CI success) are skipped while the repo
   #     variable DEPLOY_PAUSED=true, so a merge to main does not push
   #     into a torn-down dev environment (clean skip, no failed run).
-  # Lift by removing the prd guard and setting DEPLOY_PAUSED=false.
+  # The pause variable only skips automatic dev runs. The following connectivity
+  # proof guard blocks all deployment until a separate owner-reviewed change.
   preflight:
     name: Release-safety gate
     runs-on: ubuntu-latest
@@ -107,19 +108,26 @@ jobs:
       - name: Block production deploys (reset freeze)
         if: ${{ inputs.environment == 'prd' }}
         run: |
-          echo "::error::Production deploys are frozen during the pipeline reset. Lift the freeze in .github/workflows/deploy.yml (preflight job) when ready to ship to prd."
+          echo "::error::Production deploys are frozen during the pipeline reset. Lifting this freeze alone does not permit deployment; the connectivity-proof guard also requires a separate owner-reviewed change."
           exit 1
 
       - name: Evaluate deploy gate
         id: gate
         run: |
           if [ "${{ github.event_name }}" = "workflow_run" ] && [ "${{ vars.DEPLOY_PAUSED }}" = "true" ]; then
-            echo "::notice::Auto dev deploy is paused (DEPLOY_PAUSED=true) during the pipeline reset. Skipping deploy. Set DEPLOY_PAUSED=false to resume, or deploy manually via workflow_dispatch."
+            echo "::notice::Auto dev deploy is skipped while DEPLOY_PAUSED=true. Unpausing or using workflow_dispatch only passes this pause check; the connectivity-proof guard still blocks cloud deployment."
             echo "proceed=false" >> "$GITHUB_OUTPUT"
           else
             echo "Release-safety gate passed for env '${DEPLOY_ENV}' (trigger ${{ github.event_name }})." >> "$GITHUB_STEP_SUMMARY"
             echo "proceed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Block cloud deployment pending caller connectivity proof
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        run: |
+          echo "::error::Cloud deployment is blocked pending approved caller connectivity and live proof."
+          echo "There is no variable override for this guard. Replace it only in an owner-reviewed change after viable caller routes and live allow/deny evidence are approved."
+          exit 1
 
   # ── 1. Build & push container to GHCR ──────────────────────
   # When promoting an existing image (image_tag input set), this job
@@ -320,7 +328,7 @@ jobs:
 
       - name: Upload Trivy image SARIF
         if: ${{ always() && inputs.image_tag == '' && hashFiles('trivy-image.sarif') != '' }}
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: trivy-image.sarif
           category: trivy-image

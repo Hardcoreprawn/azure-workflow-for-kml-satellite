@@ -128,6 +128,21 @@ class TestBuildPipelineSummary:
         assert result["status"] == "completed"
         assert result["feature_count"] == 2
         assert result["imagery_ready"] == 2
+        assert result["artifacts"] == {
+            "metadataPaths": ["meta-0.json", "meta-1.json"],
+            "rawImageryPaths": ["raw/0.tif", "raw/1.tif"],
+            "clippedImageryPaths": ["clip/0.tif", "clip/1.tif"],
+        }
+        assert (
+            not {
+                "metadata_results",
+                "imagery_outcomes",
+                "download_results",
+                "post_process_results",
+                "per_aoi_summaries",
+            }
+            & result.keys()
+        )
 
     def test_partial_summary(self):
         result = build_pipeline_summary(
@@ -154,6 +169,309 @@ class TestBuildPipelineSummary:
             },
         )
         assert result["status"] == "partial_imagery"
+
+    def test_maximum_pipeline_summary_is_chunked_below_dts_payload_limit(self):
+        from treesight.constants import DTS_MESSAGE_LIMIT_BYTES, PAYLOAD_OFFLOAD_THRESHOLD_BYTES
+        from treesight.pipeline.orchestrator import compact_pipeline_summary
+
+        aoi_count = 500
+        assets_per_aoi = 7
+        result_count = aoi_count * assets_per_aoi
+        metadata_results = [
+            {"metadata_path": f"metadata/run/aoi-{index}.json", "kml_archive_path": f"source/run/aoi-{index}.kmz"}
+            for index in range(aoi_count)
+        ]
+        imagery_outcomes = [
+            {
+                "state": "ready",
+                "order_id": f"order-{index}",
+                "scene_id": f"scene-{index}",
+                "provider": "stub",
+                "aoi_feature_name": f"aoi-{index // assets_per_aoi}",
+                "poll_count": 1,
+                "elapsed_seconds": 0.1,
+                "error": "",
+                "cloud_cover_pct": 0.0,
+                "acquisition_date": "2026-01-01",
+                "spatial_resolution_m": 10.0,
+                "asset_url": "https://example.test/a.tif",
+                "role": "data",
+                "collection": "s2",
+            }
+            for index in range(result_count)
+        ]
+        download_results = [
+            {
+                "order_id": f"order-{index}",
+                "scene_id": f"scene-{index}",
+                "provider": "stub",
+                "aoi_feature_name": f"aoi-{index // assets_per_aoi}",
+                "blob_path": f"imagery/raw/run/aoi-{index // assets_per_aoi}/scene-{index}.tif",
+                "adapter_blob_path": "",
+                "container": "kml-output",
+                "size_bytes": 1024,
+                "content_type": "image/tiff",
+                "download_duration_seconds": 0.1,
+                "retry_count": 0,
+                "state": "completed",
+                "error": "",
+            }
+            for index in range(result_count)
+        ]
+        post_process_results = [
+            {
+                "order_id": f"order-{index}",
+                "source_blob_path": download_results[index]["blob_path"],
+                "clipped_blob_path": f"imagery/framed/run/aoi-{index // assets_per_aoi}/scene-{index}.tif",
+                "container": "kml-output",
+                "clipped": True,
+                "reprojected": False,
+                "source_crs": "EPSG:4326",
+                "target_crs": "EPSG:4326",
+                "source_size_bytes": 1024,
+                "output_size_bytes": 1024,
+                "processing_duration_seconds": 0.1,
+                "state": "completed",
+                "error": "",
+                "clip_error": "",
+            }
+            for index in range(result_count)
+        ]
+        summary = build_pipeline_summary(
+            instance_id="run-500",
+            blob_name="maximum.kml",
+            blob_url="",
+            ingestion={
+                "feature_count": aoi_count,
+                "aoi_count": aoi_count,
+                "metadata_count": aoi_count,
+                "metadata_results": metadata_results,
+            },
+            acquisition={"ready_count": result_count, "imagery_outcomes": imagery_outcomes},
+            fulfilment={
+                "downloads_completed": result_count,
+                "downloads_succeeded": result_count,
+                "download_results": download_results,
+                "pp_completed": result_count,
+                "pp_clipped": result_count,
+                "post_process_results": post_process_results,
+            },
+        )
+        internal_details_size = len(
+            json.dumps(
+                {
+                    "metadata_results": metadata_results,
+                    "imagery_outcomes": imagery_outcomes,
+                    "download_results": download_results,
+                    "post_process_results": post_process_results,
+                    "per_aoi_summaries": [{"feature_name": f"aoi-{i}"} for i in range(aoi_count)],
+                },
+                separators=(",", ":"),
+                default=str,
+            ).encode()
+        )
+        assert internal_details_size >= DTS_MESSAGE_LIMIT_BYTES
+
+        bounded, chunks = compact_pipeline_summary(
+            summary,
+            output_container="kml-output",
+            summary_prefix="metadata/maximum/20261216T000000Z/summary_details/run-500",
+        )
+
+        assert bounded["status"] == "completed"
+        assert set(bounded["artifacts"]) == {"metadataPaths", "rawImageryPaths", "clippedImageryPaths"}
+        assert not any(bounded["artifacts"].values())
+        assert (
+            not {
+                "metadata_results",
+                "imagery_outcomes",
+                "download_results",
+                "post_process_results",
+                "per_aoi_summaries",
+            }
+            & bounded.keys()
+        )
+        assert chunks
+
+        refs = [
+            {
+                "field": chunk["field"],
+                "container": "kml-output",
+                "ref": (
+                    "metadata/maximum/20261216T000000Z/summary_details/run-500/"
+                    f"{chunk['field']}_{chunk['chunk_index']}.json"
+                ),
+                "count": len(chunk["items"]),
+            }
+            for chunk in chunks
+        ]
+        bounded_with_refs = {**bounded, "details_refs": refs}
+        assert len(json.dumps(bounded_with_refs, separators=(",", ":"), default=str).encode()) < DTS_MESSAGE_LIMIT_BYTES
+
+        restored = {"metadata_results": [], "download_results": [], "post_process_results": []}
+        for chunk in chunks:
+            activity_input = {
+                "instance_id": "run-500",
+                "output_container": "kml-output",
+                "summary_prefix": "metadata/maximum/20261216T000000Z/summary_details/run-500",
+                **chunk,
+            }
+            assert len(json.dumps(activity_input, separators=(",", ":"), default=str).encode()) < (
+                PAYLOAD_OFFLOAD_THRESHOLD_BYTES
+            )
+            assert all(isinstance(item, str) for item in chunk["items"])
+            restored[chunk["field"]].extend(chunk["items"])
+        for field, expected in (
+            ("metadata_results", summary["artifacts"]["metadataPaths"]),
+            ("download_results", summary["artifacts"]["rawImageryPaths"]),
+            ("post_process_results", summary["artifacts"]["clippedImageryPaths"]),
+        ):
+            assert restored[field] == expected
+
+    def test_summary_rejects_a_detail_item_larger_than_one_activity_message(self):
+        from treesight.constants import PAYLOAD_OFFLOAD_THRESHOLD_BYTES
+        from treesight.pipeline.orchestrator import compact_pipeline_summary
+
+        summary = {
+            "instance_id": "run-500",
+            "status": "partial_imagery",
+            "artifacts": {
+                "metadataPaths": ["x" * PAYLOAD_OFFLOAD_THRESHOLD_BYTES],
+                "rawImageryPaths": [],
+                "clippedImageryPaths": [],
+            },
+        }
+
+        with pytest.raises(ValueError, match="artifact path exceeds"):
+            compact_pipeline_summary(summary)
+
+    def test_small_summary_stays_inline(self):
+        from treesight.pipeline.orchestrator import compact_pipeline_summary
+
+        summary = {
+            "status": "completed",
+            "artifacts": {"metadataPaths": [], "rawImageryPaths": ["raw.tif"], "clippedImageryPaths": []},
+        }
+
+        bounded, chunks = compact_pipeline_summary(summary)
+
+        assert bounded == summary
+        assert chunks == []
+
+    def test_status_reshape_restores_artifact_paths_from_summary_claims(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from blueprints.pipeline._status import _durable_status_payload, _reshape_output
+
+        claims = {
+            "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json": {
+                "field": "metadata_results",
+                "items": ["metadata/aoi-0.json"],
+            },
+            "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json": {
+                "field": "download_results",
+                "items": ["imagery/raw/aoi-0/scene-0.tif"],
+            },
+            "metadata/farm/20261216T000000Z/summary_details/run-1/post_process_results_0.json": {
+                "field": "post_process_results",
+                "items": ["imagery/framed/aoi-0/scene-0.tif"],
+            },
+        }
+
+        def load_inventory(_container, ref):
+            return claims[ref]
+
+        storage = MagicMock()
+        storage.download_json.side_effect = load_inventory
+        monkeypatch.setattr("treesight.storage.client.BlobStorageClient", MagicMock(return_value=storage))
+
+        raw_output = {
+            "instance_id": "run-1",
+            "status": "completed",
+            "details_refs": [
+                {"field": field, "container": "kml-output", "ref": ref, "count": 1}
+                for field, ref in (
+                    (
+                        "metadata_results",
+                        "metadata/farm/20261216T000000Z/summary_details/run-1/metadata_results_0.json",
+                    ),
+                    (
+                        "download_results",
+                        "metadata/farm/20261216T000000Z/summary_details/run-1/download_results_0.json",
+                    ),
+                    (
+                        "post_process_results",
+                        "metadata/farm/20261216T000000Z/summary_details/run-1/post_process_results_0.json",
+                    ),
+                )
+            ],
+            "artifacts": {"metadataPaths": [], "rawImageryPaths": [], "clippedImageryPaths": []},
+        }
+        pure_output = _reshape_output(raw_output)
+        assert pure_output["artifacts"] == {
+            "metadataPaths": [],
+            "rawImageryPaths": [],
+            "clippedImageryPaths": [],
+        }
+        storage.download_json.assert_not_called()
+
+        status = SimpleNamespace(
+            instance_id="run-1",
+            name="treesight_orchestrator",
+            runtime_status=SimpleNamespace(value="Completed"),
+            created_time=datetime.now(UTC),
+            last_updated_time=datetime.now(UTC),
+            custom_status=None,
+            output=raw_output,
+        )
+        payload = _durable_status_payload(status)
+        output = payload["output"]
+
+        assert output["artifacts"] == {
+            "metadataPaths": ["metadata/aoi-0.json"],
+            "rawImageryPaths": ["imagery/raw/aoi-0/scene-0.tif"],
+            "clippedImageryPaths": ["imagery/framed/aoi-0/scene-0.tif"],
+        }
+
+    @pytest.mark.parametrize(("raw_output", "expected_status"), [("{}", ""), ("null", "unknown")])
+    def test_status_preserves_decoded_empty_json_output(self, raw_output, expected_status):
+        from types import SimpleNamespace
+
+        from blueprints.pipeline._status import _durable_status_payload
+
+        status = SimpleNamespace(
+            instance_id="run-1",
+            name="treesight_orchestrator",
+            runtime_status=SimpleNamespace(value="Completed"),
+            created_time=datetime.now(UTC),
+            last_updated_time=datetime.now(UTC),
+            custom_status=None,
+            output=raw_output,
+        )
+
+        output = _durable_status_payload(status)["output"]
+
+        assert isinstance(output, dict)
+        assert output["status"] == expected_status
+
+    @pytest.mark.parametrize("refs", [None, {}])
+    def test_status_rejects_malformed_falsey_inventory_references(self, refs):
+        from types import SimpleNamespace
+
+        from blueprints.pipeline._status import _durable_status_payload
+
+        status = SimpleNamespace(
+            instance_id="run-1",
+            name="treesight_orchestrator",
+            runtime_status=SimpleNamespace(value="Completed"),
+            created_time=datetime.now(UTC),
+            last_updated_time=datetime.now(UTC),
+            custom_status=None,
+            output={"instance_id": "run-1", "details_refs": refs},
+        )
+
+        with pytest.raises(ValueError, match="detail references must be a list"):
+            _durable_status_payload(status)
 
 
 class TestParseHistoryLimit:
@@ -277,6 +595,7 @@ class TestAcqPayload:
         inp = {"provider_name": "pc", "temporal_count": 4}
         p = _acq_payload(ref, inp, composite=True)
         assert p["aoi_ref"] == "claims/inst/aoi_0.json"
+        assert p["aoi_key"] == "aoi_a"
         assert p["temporal_count"] == 4
 
     def test_non_composite_omits_temporal_count(self):
@@ -289,22 +608,23 @@ class TestAcqPayload:
 
 class TestPollPayload:
     def test_builds_from_order(self):
-        order = {"order_id": "o1", "scene_id": "s1", "aoi_feature_name": "farm"}
+        order = {"order_id": "o1", "scene_id": "s1", "aoi_feature_name": "farm", "aoi_key": "aoi_0"}
         inp = {"provider_name": "pc"}
         p = _poll_payload(order, inp)
         assert p["order_id"] == "o1"
         assert p["aoi_feature_name"] == "farm"
+        assert p["aoi_key"] == "aoi_0"
         assert p["overrides"] == inp
 
 
 class TestDownloadPayload:
     def test_includes_aoi_ref(self):
-        outcome = {"order_id": "o1", "aoi_feature_name": "farm"}
+        outcome = {"order_id": "o1", "aoi_feature_name": "farm", "aoi_key": "aoi_0"}
         inp = {}
         ctx = {"project_name": "proj", "timestamp": "20260402T000000Z"}
         asset_urls = {"o1": "https://example.com/img.tif"}
         order_meta = {"o1": {"role": "visual", "collection": "naip"}}
-        aoi_ref_lookup = {"farm": "claims/inst/farm.json"}
+        aoi_ref_lookup = {"aoi_0": "claims/inst/farm.json"}
         p = _download_payload(outcome, inp, ctx, asset_urls, order_meta, aoi_ref_lookup, "output")
         assert p["aoi_ref"] == "claims/inst/farm.json"
         assert p["asset_url"] == "https://example.com/img.tif"
@@ -313,10 +633,10 @@ class TestDownloadPayload:
 
 class TestPostProcessPayload:
     def test_includes_aoi_ref_and_defaults(self):
-        dl = {"aoi_feature_name": "farm"}
+        dl = {"aoi_feature_name": "farm", "aoi_key": "aoi_0"}
         inp = {}
         ctx = {"project_name": "proj", "timestamp": "20260402T000000Z"}
-        aoi_ref_lookup = {"farm": "claims/inst/farm.json"}
+        aoi_ref_lookup = {"aoi_0": "claims/inst/farm.json"}
         p = _post_process_payload(dl, inp, ctx, aoi_ref_lookup, "output")
         assert p["aoi_ref"] == "claims/inst/farm.json"
         assert p["enable_clipping"] is True
@@ -374,103 +694,6 @@ class TestMaxFeaturesConstant:
         from treesight.constants import MAX_FEATURES_PER_KML
 
         assert MAX_FEATURES_PER_KML == 500
-
-
-class TestGroupPerAoi:
-    def test_groups_by_feature_name(self):
-        from treesight.pipeline.orchestrator import _group_per_aoi
-
-        acquisition = {
-            "imagery_outcomes": [
-                {"aoi_feature_name": "farm_a", "state": "ready"},
-                {"aoi_feature_name": "farm_a", "state": "ready"},
-                {"aoi_feature_name": "farm_b", "state": "failed"},
-            ]
-        }
-        fulfilment = {
-            "download_results": [
-                {"aoi_feature_name": "farm_a", "state": "completed"},
-                {"aoi_feature_name": "farm_b", "state": "failed"},
-            ],
-            "post_process_results": [
-                {"aoi_feature_name": "farm_a", "clipped_blob_path": "x.tif"},
-            ],
-        }
-
-        result = _group_per_aoi(acquisition, fulfilment)
-        assert len(result) == 2
-        a = next(r for r in result if r.feature_name == "farm_a")
-        b = next(r for r in result if r.feature_name == "farm_b")
-        assert a.imagery_ready == 2
-        assert a.downloads_succeeded == 1
-        assert a.post_process_completed == 1
-        assert b.imagery_failed == 1
-        assert b.downloads_failed == 1
-
-    def test_empty_inputs(self):
-        from treesight.pipeline.orchestrator import _group_per_aoi
-
-        result = _group_per_aoi({}, {})
-        assert result == []
-
-
-class TestAoiSummaryModel:
-    def test_defaults(self):
-        from treesight.models.outcomes import AoiSummary
-
-        s = AoiSummary(feature_name="test")
-        assert s.feature_name == "test"
-        assert s.imagery_ready == 0
-
-    def test_roundtrip(self):
-        from treesight.models.outcomes import AoiSummary
-
-        s = AoiSummary(feature_name="field", imagery_ready=3, downloads_succeeded=2)
-        d = s.model_dump()
-        assert d["feature_name"] == "field"
-        assert d["imagery_ready"] == 3
-
-
-class TestPipelineSummaryPerAoi:
-    def test_includes_per_aoi(self):
-        from treesight.pipeline.orchestrator import build_pipeline_summary
-
-        result = build_pipeline_summary(
-            instance_id="inst-1",
-            blob_name="test.kml",
-            blob_url="https://example.com/test.kml",
-            ingestion={"feature_count": 2, "aoi_count": 2},
-            acquisition={
-                "ready_count": 2,
-                "failed_count": 0,
-                "imagery_outcomes": [
-                    {"aoi_feature_name": "a", "state": "ready"},
-                    {"aoi_feature_name": "b", "state": "ready"},
-                ],
-            },
-            fulfilment={
-                "downloads_completed": 2,
-                "downloads_succeeded": 2,
-                "downloads_failed": 0,
-                "download_results": [
-                    {"aoi_feature_name": "a", "state": "completed"},
-                    {"aoi_feature_name": "b", "state": "completed"},
-                ],
-                "pp_completed": 2,
-                "pp_clipped": 2,
-                "pp_reprojected": 2,
-                "pp_failed": 0,
-                "post_process_results": [
-                    {"aoi_feature_name": "a", "clipped_blob_path": "x.tif"},
-                    {"aoi_feature_name": "b", "clipped_blob_path": "y.tif"},
-                ],
-            },
-        )
-
-        assert "per_aoi_summaries" in result
-        assert len(result["per_aoi_summaries"]) == 2
-        names = {s["feature_name"] for s in result["per_aoi_summaries"]}
-        assert names == {"a", "b"}
 
 
 # ---------------------------------------------------------------------------
@@ -620,9 +843,9 @@ class TestAcquisitionActivityRetry:
 
         inp = {"composite_search": True}
         aoi_refs = [{"ref": "blob://aoi/1", "key": "aoi-1"}]
-        aoi_area_by_name = {"aoi-1": 10.0}
+        aoi_area_by_key = {"aoi-1": 10.0}
 
-        gen = _phase_acquisition(ctx, inp, aoi_refs, aoi_area_by_name)
+        gen = _phase_acquisition(ctx, inp, aoi_refs, aoi_area_by_key)
         # First yield: task_all for acquisition batch
         gen.send(None)
 
@@ -648,9 +871,9 @@ class TestAcquisitionActivityRetry:
 
         inp = {"composite_search": False}
         aoi_refs = [{"ref": "blob://aoi/1", "key": "aoi-1"}]
-        aoi_area_by_name = {"aoi-1": 10.0}
+        aoi_area_by_key = {"aoi-1": 10.0}
 
-        gen = _phase_acquisition(ctx, inp, aoi_refs, aoi_area_by_name)
+        gen = _phase_acquisition(ctx, inp, aoi_refs, aoi_area_by_key)
         gen.send(None)
 
         activity_name = ctx.call_activity_with_retry.call_args[0][0]
@@ -670,22 +893,23 @@ class TestAcquisitionActivityRetry:
         ctx.call_activity_with_retry.return_value = "acq_sentinel"
         # First yield: acquisition batch. Second yield: poll status check (terminal).
         ctx.task_all.side_effect = [
-            [{"order_id": "o1"}],  # acquisition
+            [{"order_id": "o1", "aoi_key": "aoi-1"}],  # acquisition
             [{"state": "ready", "order_id": "o1", "is_terminal": True}],  # polling
         ]
 
         inp = {"composite_search": False}
         aoi_refs = [{"ref": "blob://aoi/1", "key": "aoi-1"}]
-        aoi_area_by_name = {"aoi-1": 10.0}
+        aoi_area_by_key = {"aoi-1": 10.0}
 
-        gen = _phase_acquisition(ctx, inp, aoi_refs, aoi_area_by_name)
+        gen = _phase_acquisition(ctx, inp, aoi_refs, aoi_area_by_key)
         gen.send(None)  # acquisition yield
         with contextlib.suppress(StopIteration):
-            gen.send([{"order_id": "o1"}])  # poll yield
+            gen.send([{"order_id": "o1", "aoi_key": "aoi-1"}])  # poll yield
 
         # check_order_status should be called with retry
         poll_calls = [c for c in ctx.call_activity_with_retry.call_args_list if c[0][0] == "check_order_status"]
         assert len(poll_calls) >= 1
+        assert poll_calls[0].args[2]["aoi_key"] == "aoi-1"
         retry_opts = poll_calls[0][0][1]
         assert retry_opts.first_retry_interval_in_milliseconds == ACTIVITY_RETRY_FIRST_INTERVAL_MS
         assert retry_opts.max_number_of_attempts == ACTIVITY_RETRY_MAX_ATTEMPTS
@@ -809,8 +1033,7 @@ class TestEnrichmentParallelFanOut:
             ctx,
             inp={"eudr_mode": False},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[[10.0, 20.0]],
-            per_aoi_geometries=[],
+            aoi_refs=[{"ref": "claims/aoi/1.json", "key": "a"}],
             output_container="out",
         )
         # First yield: task_all for data_sources + imagery
@@ -849,18 +1072,17 @@ class TestEnrichmentParallelFanOut:
         ctx.task_all.side_effect = [parallel_sentinel, per_aoi_sentinel]
         ctx.call_activity_with_retry.return_value = finalize_sentinel
 
-        aois = [
-            {"name": "a", "coords": [[1, 2]]},
-            {"name": "b", "coords": [[3, 4]]},
-            {"name": "c", "coords": [[5, 6]]},
+        aoi_refs = [
+            {"ref": "claims/aoi/a.json", "key": "a"},
+            {"ref": "claims/aoi/b.json", "key": "b"},
+            {"ref": "claims/aoi/c.json", "key": "c"},
         ]
 
         gen = _phase_enrichment(
             ctx,
             inp={"eudr_mode": False},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[[10.0, 20.0]],
-            per_aoi_geometries=aois,
+            aoi_refs=aoi_refs,
             output_container="out",
         )
 
@@ -885,14 +1107,13 @@ class TestEnrichmentParallelFanOut:
         ctx.task_all.return_value = parallel_sentinel
         ctx.call_activity_with_retry.return_value = finalize_sentinel
 
-        aois = [{"name": "solo", "coords": [[1, 2]], "area_ha": 10}]
+        aoi_refs = [{"ref": "claims/aoi/solo.json", "key": "solo"}]
 
         gen = _phase_enrichment(
             ctx,
             inp={"eudr_mode": False},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[[10.0, 20.0]],
-            per_aoi_geometries=aois,
+            aoi_refs=aoi_refs,
             output_container="out",
         )
 
@@ -903,7 +1124,7 @@ class TestEnrichmentParallelFanOut:
         activity_names = [call.args[0] for call in ctx.call_activity_with_retry.call_args_list]
         assert "enrich_single_aoi" not in activity_names
         finalize_payload = ctx.call_activity_with_retry.call_args_list[-1].args[2]
-        assert finalize_payload["per_aoi_geometries"] == aois
+        assert finalize_payload["aoi_refs"] == aoi_refs
 
     def test_enrichment_reports_substep_status(self):
         """Orchestrator should set customStatus with enrichment sub-steps."""
@@ -918,8 +1139,7 @@ class TestEnrichmentParallelFanOut:
             ctx,
             inp={},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[[10.0, 20.0]],
-            per_aoi_geometries=[],
+            aoi_refs=[{"ref": "claims/aoi/1.json", "key": "a"}],
             output_container="out",
         )
         gen.send(None)
@@ -930,8 +1150,8 @@ class TestEnrichmentParallelFanOut:
         assert first_status["phase"] == "enrichment"
         assert first_status["step"] == "data_sources_and_imagery"
 
-    def test_enrichment_skipped_when_no_coords(self):
-        """Enrichment should return empty dict when all_coords is empty."""
+    def test_enrichment_skipped_when_no_aoi_refs(self):
+        """Enrichment should return empty dict when there are no AOI claims."""
         from unittest.mock import MagicMock
 
         from blueprints.pipeline.orchestrator import _phase_enrichment
@@ -942,8 +1162,7 @@ class TestEnrichmentParallelFanOut:
             ctx,
             inp={},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[],
-            per_aoi_geometries=[],
+            aoi_refs=[],
             output_container="out",
         )
         try:
@@ -1165,7 +1384,7 @@ class TestProgressivePipeline:
                 {"name": "A", "coords": [[0, 0]], "area_ha": 10, "cluster": 0},
                 {"name": "B", "coords": [[1, 1]], "area_ha": 20, "cluster": 0},
             ],
-            "aoi_area_by_name": {"A": 10.0, "B": 20.0},
+            "aoi_area_by_key": {"A": 10.0, "B": 20.0},
         }
 
         gen = _progressive_pipeline(ctx, inp, project_ctx, ing, "test-inst")
@@ -1187,7 +1406,7 @@ class TestProgressivePipeline:
         ing = {
             "aoi_refs": [{"ref": "blob://1", "key": "A"}, {"ref": "blob://2", "key": "B"}],
             "per_aoi_geometries": [{"name": "A", "coords": [[0, 0]], "cluster": 0}],
-            "aoi_area_by_name": {"A": 10.0, "B": 20.0},
+            "aoi_area_by_key": {"A": 10.0, "B": 20.0},
         }
 
         gen = _progressive_pipeline(
@@ -1215,7 +1434,7 @@ class TestProgressivePipeline:
         ing = {
             "aoi_refs": [{"ref": "blob://1", "key": "A"}],
             "per_aoi_geometries": [{"name": "A", "coords": [[0, 0]], "cluster": 0}],
-            "aoi_area_by_name": {"A": 10.0},
+            "aoi_area_by_key": {"A": 10.0},
         }
 
         gen = _progressive_pipeline(
@@ -1247,7 +1466,7 @@ class TestProgressivePipeline:
         ing = {
             "aoi_refs": [{"ref": "blob://1", "key": "A"}],
             "per_aoi_geometries": [{"name": "A", "coords": [[0, 0]], "cluster": 0}],
-            "aoi_area_by_name": {"A": 10.0},
+            "aoi_area_by_key": {"A": 10.0},
         }
 
         gen = _progressive_pipeline(ctx, {}, {"project_name": "t", "timestamp": "ts"}, ing, "p")
@@ -1264,10 +1483,10 @@ class TestAoiPollOrderRetry:
         from blueprints.pipeline.aoi_orchestrator import _aoi_acquire
 
         ctx = MagicMock()
-        ctx.call_activity_with_retry.return_value = [{"order_id": "o1"}]
+        ctx.call_activity_with_retry.return_value = [{"order_id": "o1", "aoi_key": "k"}]
         # First task_all: acquire result. Second task_all: status check (terminal).
         ctx.task_all.side_effect = [
-            [{"order_id": "o1"}],
+            [{"order_id": "o1", "aoi_key": "k"}],
             [{"order_id": "o1", "state": "ready", "is_terminal": True}],
         ]
 
@@ -1275,7 +1494,7 @@ class TestAoiPollOrderRetry:
         gen.send(None)  # first yield: acquire (with retry)
 
         with contextlib.suppress(StopIteration):
-            gen.send([{"order_id": "o1"}])  # resume with acquire result
+            gen.send([{"order_id": "o1", "aoi_key": "k"}])  # resume with acquire result
 
         # check_order_status should use call_activity_with_retry
         retry_calls = [c for c in ctx.call_activity_with_retry.call_args_list if c[0][0] == "check_order_status"]
@@ -1429,7 +1648,7 @@ class TestOffloadedFeaturesPath:
     """Verify the ingestion phase correctly handles both inline and offloaded features."""
 
     def test_phase_ingestion_inline_features_branch(self):
-        """When parse_kml returns a list, offloaded=False and no load_offloaded call."""
+        """Inline features are passed directly into AOI prep activities."""
         from blueprints.pipeline.orchestrator import _phase_ingestion
 
         ctx = MagicMock()
@@ -1446,9 +1665,12 @@ class TestOffloadedFeaturesPath:
 
         activity_names = [c[0][0] for c in ctx.call_activity.call_args_list]
         assert "load_offloaded_features" not in activity_names
+        prepare_payload = ctx.call_activity.call_args.args[1]
+        assert prepare_payload["feature"] == one_feature[0]
+        assert "feature_ref" not in prepare_payload
 
     def test_phase_ingestion_offloaded_features_branch(self):
-        """When parse_kml returns a dict (ref), load_offloaded_features is called next."""
+        """Offloaded feature geometry remains a Blob ref through AOI preparation."""
         from blueprints.pipeline.orchestrator import _phase_ingestion
 
         ctx = MagicMock()
@@ -1458,11 +1680,13 @@ class TestOffloadedFeaturesPath:
         gen = _phase_ingestion(ctx, {"blob_name": "test.kml", "tier": "enterprise"}, "inst-2", {})
         gen.send(None)  # first yield: parse_kml
 
-        # Resume with a dict (offload ref) — must call load_offloaded_features
-        gen.send({"ref": "payloads/inst-2/abc.json", "count": 1})
+        gen.send({"feature_refs": ["claims/inst-2/feature_0.json"], "count": 1})
 
         activity_names = [c[0][0] for c in ctx.call_activity.call_args_list]
-        assert "load_offloaded_features" in activity_names
+        assert "load_offloaded_features" not in activity_names
+        prepare_payload = ctx.call_activity.call_args.args[1]
+        assert prepare_payload["feature_ref"] == "claims/inst-2/feature_0.json"
+        assert "feature" not in prepare_payload
 
 
 class TestOrchestratorActivityOutputContracts:
@@ -1483,11 +1707,11 @@ class TestOrchestratorActivityOutputContracts:
 
         with pytest.raises(
             TypeError,
-            match=r"parse_kml activity output must be list\[dict\] or dict with required keys: ref",
+            match=r"parse_kml activity output must be list\[dict\] or dict with feature_refs and count",
         ):
             gen.send("malformed")
 
-    def test_phase_ingestion_rejects_claim_refs_without_ref_key(self):
+    def test_phase_ingestion_rejects_prepare_aoi_refs_without_ref_key(self):
         from unittest.mock import MagicMock
 
         import pytest
@@ -1500,13 +1724,10 @@ class TestOrchestratorActivityOutputContracts:
 
         gen = _phase_ingestion(ctx, {"blob_name": "test.kml", "tier": "enterprise"}, "inst-4", {})
         gen.send(None)  # yield parse_kml activity call
-        gen.send([{"feature_name": "farm", "geometry": GEOMETRY}])  # resolve parse_kml; yield prepare_aoi fan-out
-        gen.send(
-            [{"feature_name": "farm", "geometry": GEOMETRY, "bbox": [36.8, -1.31, 36.81, -1.3]}]
-        )  # resolve prepare_aoi; yield store_aoi_claims
+        gen.send([{"feature_name": "farm", "geometry": GEOMETRY}])
 
-        with pytest.raises(ValueError, match=r"store_aoi_claims activity output item 0 missing required keys: ref"):
-            gen.send([{"key": "farm"}])  # resolve store_aoi_claims
+        with pytest.raises(ValueError, match=r"prepare_aoi activity output item 0 missing required keys: ref"):
+            gen.send([{"key": "farm"}])
 
 
 class TestPhaseIngestionCentroidTelemetry:
@@ -1535,16 +1756,22 @@ class TestPhaseIngestionCentroidTelemetry:
         )  # resolve parse_kml; yield prepare_aoi fan-out
         gen.send(
             [
-                {"feature_name": "farm", "geometry": GEOMETRY, "centroid": [36.8, -1.3]},
-                {"feature_name": "empty", "geometry": GEOMETRY, "centroid": [0.0, 0.0]},
+                {
+                    "ref": "r1",
+                    "key": "farm",
+                    "feature_name": "farm",
+                    "area_ha": 1.0,
+                    "centroid": [36.8, -1.3],
+                },
+                {
+                    "ref": "r2",
+                    "key": "empty",
+                    "feature_name": "empty",
+                    "area_ha": 0.0,
+                    "centroid": [0.0, 0.0],
+                },
             ]
-        )  # resolve prepare_aoi; yield store_aoi_claims
-        gen.send(
-            [
-                {"ref": "r1", "key": "farm"},
-                {"ref": "r2", "key": "empty"},
-            ]
-        )  # resolve store_aoi_claims; yield write_metadata fan-out
+        )  # resolve prepare_aoi; yield write_metadata fan-out
         with pytest.raises(StopIteration) as exc_info:
             gen.send([{"status": "ok"}, {"status": "ok"}])  # resolve write_metadata
 
@@ -1614,7 +1841,7 @@ class TestPhaseCustomStatusReporting:
         ctx = MagicMock()
         ctx.call_activity_with_retry.return_value = "sentinel"
         ctx.task_all.side_effect = [
-            [{"order_id": "o1"}],  # acquisition
+            [{"order_id": "o1", "aoi_key": "farm-a"}],  # acquisition
             [{"state": "ready", "order_id": "o1"}],  # polling
         ]
 
@@ -1622,7 +1849,7 @@ class TestPhaseCustomStatusReporting:
         gen = _phase_acquisition(ctx, {"composite_search": False}, aoi_refs, {"farm-a": 5.0})
         gen.send(None)  # acquisition yield
         with contextlib.suppress(StopIteration):
-            gen.send([{"order_id": "o1"}])  # poll yield
+            gen.send([{"order_id": "o1", "aoi_key": "farm-a"}])  # poll yield
 
         statuses = [c[0][0] for c in ctx.set_custom_status.call_args_list]
         assert any(s.get("phase") == "acquisition" and s.get("step") == "polling" for s in statuses)
@@ -1636,11 +1863,11 @@ class TestPhaseCustomStatusReporting:
         ctx.task_all.return_value = [{"state": "ok", "blob_path": "p"}]
 
         acq_result = {
-            "serverless_ready": [{"order_id": "o1", "aoi_feature_name": "f"}],
+            "serverless_ready": [{"order_id": "o1", "aoi_feature_name": "f", "aoi_key": "aoi_0"}],
             "batch_ready": [],
             "asset_urls": {"o1": "https://img.example"},
             "order_meta": {"o1": {"role": "visual", "collection": "S2"}},
-            "aoi_ref_lookup": {"f": "blob://aoi/1"},
+            "aoi_ref_lookup": {"aoi_0": "blob://aoi/1"},
         }
         gen = _phase_fulfilment(ctx, {}, {"project_name": "p", "timestamp": "t"}, acq_result)
         gen.send(None)
@@ -1659,8 +1886,7 @@ class TestPhaseCustomStatusReporting:
             ctx,
             inp={},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[[10.0, 20.0]],
-            per_aoi_geometries=[],
+            aoi_refs=[{"ref": "claims/aoi/1.json", "key": "a"}],
             output_container="out",
         )
         gen.send(None)
@@ -1680,8 +1906,7 @@ class TestPhaseCustomStatusReporting:
             ctx,
             inp={},
             ctx={"project_name": "p", "timestamp": "t"},
-            all_coords=[[10.0, 20.0]],
-            per_aoi_geometries=[],
+            aoi_refs=[{"ref": "claims/aoi/1.json", "key": "a"}],
             output_container="out",
         )
         gen.send(None)  # data_sources_and_imagery yield

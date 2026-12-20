@@ -90,6 +90,14 @@ class TestExtractEnrichmentSet:
     def test_no_manifest_returns_empty(self):
         assert _extract_enrichment_set({"ndvi_stats": [{"scene_id": "s1"}]}) == []
 
+    def test_precomputed_enrichment_set_is_preserved(self):
+        assert _extract_enrichment_set(
+            {
+                "manifest_path": "s3://bucket/m.json",
+                "enrichment_set": ["ndvi", "weather"],
+            }
+        ) == ["ndvi", "weather"]
+
 
 class TestBuildStatsDocument:
     def _default_kwargs(self):
@@ -98,7 +106,7 @@ class TestBuildStatsDocument:
             "user_id": "user-abc",
             "tier": "pro",
             "aoi_count": 3,
-            "aoi_area_by_name": {"field_a": 50.0, "field_b": 30.0, "field_c": 20.0},
+            "aoi_area_by_key": {"aoi_0": 50.0, "aoi_1": 30.0, "aoi_2": 20.0},
             "aoi_centroids": [[10.0, 20.0], [11.0, 21.0], [12.0, 22.0]],
             "image_count": 7,
             "batch_used": False,
@@ -148,7 +156,7 @@ class TestBuildStatsDocument:
 
     def test_empty_aoi_area_leaves_total_as_none(self):
         kwargs = self._default_kwargs()
-        kwargs["aoi_area_by_name"] = {}
+        kwargs["aoi_area_by_key"] = {}
         doc = build_stats_document(**kwargs)
         assert doc["total_area_km2"] is None
 
@@ -206,7 +214,7 @@ class TestWritePipelineStatsActivity:
             "user_id": "u1",
             "tier": "free",
             "aoi_count": 1,
-            "aoi_area_by_name": {"field": 10.0},
+            "aoi_area_by_key": {"aoi_0": 10.0},
             "aoi_centroids": [[5.0, 10.0]],
             "image_count": 3,
             "batch_used": False,
