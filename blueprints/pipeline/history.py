@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import azure.durable_functions as df
 import azure.functions as func
@@ -226,18 +226,17 @@ def _fetch_portfolio_submission_records(
 
 
 def _history_stats_from_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    failed_statuses = {"failed", "terminated", "canceled"}
     completed = 0
     failed = 0
     active = 0
     total_parcels = 0
     for run in runs:
-        runtime_status = str(run.get("runtimeStatus") or "").strip().lower()
-        if runtime_status == "completed":
+        classification = _history_run_classification(run)
+        if classification == "completed":
             completed += 1
-        elif runtime_status in failed_statuses:
+        elif classification == "failed":
             failed += 1
-        else:
+        elif classification == "active":
             active += 1
         with contextlib.suppress(TypeError, ValueError):
             total_parcels += int(run.get("aoiCount") or 0)
@@ -367,9 +366,24 @@ async def _build_analysis_history_entry(
     }
 
 
-def _history_run_is_active(run: dict[str, Any]) -> bool:
+def _history_run_classification(run: dict[str, Any]) -> Literal["completed", "failed", "active", "inactive"]:
+    """Keep blank/stalled runs inactive and nonempty unknown statuses active.
+
+    Terminal statuses take precedence over stalled metadata. Inactive runs
+    remain in totalRuns without contributing to the status counters.
+    """
     runtime_status = str(run.get("runtimeStatus") or "").strip().lower()
-    if runtime_status in {"", "completed", "failed", "terminated", "canceled", "stalled"}:
-        return False
+    if runtime_status == "completed":
+        return "completed"
+    if runtime_status in {"failed", "terminated", "canceled"}:
+        return "failed"
+    if runtime_status in {"", "stalled"}:
+        return "inactive"
     custom_status = run.get("customStatus")
-    return not (isinstance(custom_status, dict) and custom_status.get("stalled") is True)
+    if isinstance(custom_status, dict) and custom_status.get("stalled") is True:
+        return "inactive"
+    return "active"
+
+
+def _history_run_is_active(run: dict[str, Any]) -> bool:
+    return _history_run_classification(run) == "active"
