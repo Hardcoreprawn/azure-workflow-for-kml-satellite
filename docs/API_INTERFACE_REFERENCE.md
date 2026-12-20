@@ -77,6 +77,7 @@ Successful empty membership reads remain distinct from outages and do not
 themselves reject authentication. The #1300 telemetry-gated `users.org_id`
 fallback remains for legacy organizations with empty/missing member lists;
 a populated member list excluding the caller overrides a stale pointer.
+Malformed member lists do not qualify for legacy compatibility.
 No route-level best-effort exceptions are introduced.
 
 Diagnostics require verified bearer identity, authoritative stored origin and

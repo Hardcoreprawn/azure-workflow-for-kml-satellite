@@ -686,6 +686,28 @@ class TestListOrgsForUser:
 
 
 class TestResolveActiveOrgForUser:
+    @pytest.mark.parametrize("members", [None, "", {}, False, 0, ["invalid"]])
+    def test_malformed_member_list_cannot_authorize_legacy_pointer(self, members):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        with (
+            patch(f"{_COSMOS_PKG}.query_items", return_value=[]),
+            patch(f"{_COSMOS_PKG}.read_item", return_value={"org_id": "org-stale"}),
+            patch("treesight.security.orgs.get_org", return_value={"org_id": "org-stale", "members": members}),
+        ):
+            assert resolve_active_org_for_user("removed-user", raise_on_error=True) is None
+
+    @pytest.mark.parametrize("org", [{"org_id": "org-legacy"}, {"org_id": "org-legacy", "members": []}])
+    def test_absent_or_empty_legacy_member_list_remains_compatible(self, org):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        with (
+            patch(f"{_COSMOS_PKG}.query_items", return_value=[]),
+            patch(f"{_COSMOS_PKG}.read_item", return_value={"org_id": "org-legacy"}),
+            patch("treesight.security.orgs.get_org", return_value=org),
+        ):
+            assert resolve_active_org_for_user("legacy-user", raise_on_error=True) == org
+
     @pytest.mark.parametrize("raise_on_error", [False, True])
     def test_membership_failure_never_uses_legacy_pointer(self, raise_on_error):
         from treesight.security.orgs import resolve_active_org_for_user

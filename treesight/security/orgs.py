@@ -409,9 +409,12 @@ def _resolve_legacy_user_org(
     org = get_org(legacy_org_id)
     # A populated member list overrides stale pointers left by best-effort
     # removal cleanup. Empty/missing lists retain #1300 legacy compatibility.
-    if org and org.get("members") and not any(m.get("user_id") == user_id for m in org["members"]):
-        return None
     if org is not None:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(m, dict) for m in members):
+            return None
+        if members and not any(m.get("user_id") == user_id for m in members):
+            return None
         logger.warning(
             "LEGACY_COMPAT_HIT legacy_user_org_resolved user_id=%s org_id=%s"
             " — user document lacks org-membership record; resolved via bare org_id field."
