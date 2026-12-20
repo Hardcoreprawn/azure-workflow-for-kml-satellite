@@ -368,6 +368,18 @@ proves local JWT discovery, signature,
 audience, authorization, and artifact behavior; it does not prove deployed CIAM
 configuration, cloud identity, or production-provider behavior.
 
+The issuer is published on loopback only. Host runs default to port 7073;
+use `LOCAL_CIAM_PORT=17073 make verify-local-api` if that port is occupied.
+Devcontainer runs default to an automatically allocated host port and reach
+the issuer through Compose DNS, so a fixed host-port collision cannot block
+the journey. No unrelated port owner is stopped.
+
+The signed-out browser smoke checks the exact local admission permission
+denial, not request-shape validation without an authorized identity. EUDR
+usage is shown as unavailable when no account exists, without making an
+unauthorized usage request or inventing a parcel allowance. Signed-owner
+submission and artifact access remain separate authenticated checks.
+
 After owner completion, the API-only gate re-reads the separate organization's
 history and fails if `runs` or `activeRun` contains the submitted owner run,
 regardless of the listed run status, or if its organization identity changes.
