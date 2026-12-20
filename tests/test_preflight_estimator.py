@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from treesight.constants import EUDR_INCLUDED_PARCELS, EUDR_OVERAGE_TIERS
+from treesight.security.eudr_billing import eudr_graduated_overage_gbp
+
 ROOT = Path(__file__).resolve().parents[1]
 APP_EUDR_JS = ROOT / "website" / "js" / "app-eudr.js"
 APP_PREFLIGHT_JS = ROOT / "website" / "js" / "app-analysis-preflight.js"
@@ -96,6 +99,39 @@ class TestEudrCostEstimate:
             billing={"subscribed": True, "period_parcels_used": 490, "included_parcels": 10},
         )
         assert result == "£43 estimated overage (20 × £2.15 avg/parcel)"
+
+    def test_browser_estimate_matches_backend_pricing_across_quota_and_tiers(self) -> None:
+        scenarios = [
+            (0, EUDR_INCLUDED_PARCELS),
+            (max(EUDR_INCLUDED_PARCELS - 1, 0), 2),
+        ]
+        for threshold, _ in EUDR_OVERAGE_TIERS:
+            scenarios.extend(
+                [
+                    (threshold - 1, 2),
+                    (threshold - 2, 4),
+                    (threshold + 1, 3),
+                ]
+            )
+
+        for period_used, parcel_count in scenarios:
+            result = _compute_eudr_cost_estimate(
+                parcel_count=parcel_count,
+                billing={
+                    "subscribed": True,
+                    "period_parcels_used": period_used,
+                    "included_parcels": EUDR_INCLUDED_PARCELS,
+                },
+            )
+            previous_charge = eudr_graduated_overage_gbp(period_used, EUDR_INCLUDED_PARCELS)
+            final_charge = eudr_graduated_overage_gbp(period_used + parcel_count, EUDR_INCLUDED_PARCELS)
+            expected = round(final_charge - previous_charge, 2)
+
+            if expected == 0:
+                assert result.startswith("Included in your plan")
+            else:
+                displayed = float(result.split(" estimated overage (", 1)[0].removeprefix("£"))
+                assert displayed == pytest.approx(expected), (period_used, parcel_count, result)
 
     def test_already_above_100_threshold(self) -> None:
         result = _compute_eudr_cost_estimate(
