@@ -986,6 +986,47 @@ class TestAnalysisSubmissionRoutes:
         stale = next(run for run in data["runs"] if run["instanceId"] == "stale-run")
         assert stale["runtimeStatus"] == "Stalled"
         assert data["activeRun"] is None
+        assert data["stats"]["activeRuns"] == 0
+        assert data["stats"]["completedRuns"] == 1
+        assert data["stats"]["failedRuns"] == 0
+
+    @pytest.mark.parametrize(
+        ("run", "active", "completed", "failed"),
+        [
+            ({"runtimeStatus": "Stalled"}, 0, 0, 0),
+            ({"runtimeStatus": " sTaLlEd "}, 0, 0, 0),
+            ({"runtimeStatus": "Running", "customStatus": {"stalled": True}}, 0, 0, 0),
+            ({"runtimeStatus": "Completed", "customStatus": {"stalled": True}}, 0, 1, 0),
+            ({"runtimeStatus": "Completed"}, 0, 1, 0),
+            ({"runtimeStatus": " completed "}, 0, 1, 0),
+            ({"runtimeStatus": "Failed"}, 0, 0, 1),
+            ({"runtimeStatus": "Failed", "customStatus": {"stalled": True}}, 0, 0, 1),
+            ({"runtimeStatus": "Terminated"}, 0, 0, 1),
+            ({"runtimeStatus": "Canceled"}, 0, 0, 1),
+            ({"runtimeStatus": " canceled "}, 0, 0, 1),
+            ({"runtimeStatus": "Unknown"}, 1, 0, 0),
+            ({"runtimeStatus": "Submitted"}, 1, 0, 0),
+            ({"runtimeStatus": "Running", "customStatus": {"stalled": False}}, 1, 0, 0),
+            ({"runtimeStatus": "Running", "customStatus": {"stalled": "true"}}, 1, 0, 0),
+            ({"runtimeStatus": "Running", "customStatus": "stalled"}, 1, 0, 0),
+            ({"runtimeStatus": ""}, 0, 0, 0),
+            ({"runtimeStatus": " "}, 0, 0, 0),
+            ({"runtimeStatus": None}, 0, 0, 0),
+            ({}, 0, 0, 0),
+        ],
+    )
+    def test_history_stats_and_active_selection_share_classification(self, run, active, completed, failed):
+        from blueprints.pipeline.history import _history_run_is_active, _history_stats_from_runs
+
+        assert _history_run_is_active(run) is bool(active)
+        assert _history_stats_from_runs([run]) == {
+            "totalRuns": 1,
+            "activeRuns": active,
+            "completedRuns": completed,
+            "failedRuns": failed,
+            "totalParcels": 0,
+            "lastSubmittedAt": None,
+        }
 
     def test_analysis_history_returns_recent_runs_and_active_run(self):
         from blueprints.pipeline.history import _build_analysis_history_response
@@ -1081,6 +1122,9 @@ class TestAnalysisSubmissionRoutes:
         assert [run["instanceId"] for run in data["runs"]] == ["active-run", "done-run"]
         assert data["activeRun"]["instanceId"] == "active-run"
         assert data["activeRun"]["runtimeStatus"] == "Running"
+        assert data["stats"]["activeRuns"] == 1
+        assert data["stats"]["completedRuns"] == 1
+        assert data["stats"]["failedRuns"] == 0
         assert data["activeRun"]["featureCount"] == 50
         assert data["activeRun"]["aoiCount"] == 50
         assert data["activeRun"]["processingMode"] == "May batch"
@@ -1098,13 +1142,14 @@ class TestAnalysisSubmissionRoutes:
     def test_analysis_history_org_scope_returns_portfolio_stats(self):
         from blueprints.pipeline.history import _build_analysis_history_response
 
+        recent = datetime.now(UTC)
         client = _HistoryDurableClient(
             {
                 "member-a-run": _FakeDurableStatus(
                     "member-a-run",
                     runtime_status="Running",
-                    created_time=datetime(2026, 4, 10, 11, 0, 0, tzinfo=UTC),
-                    last_updated_time=datetime(2026, 4, 10, 11, 2, 0, tzinfo=UTC),
+                    created_time=recent,
+                    last_updated_time=recent,
                     custom_status={"phase": "acquisition"},
                 ),
                 "member-b-run": _FakeDurableStatus(
@@ -1167,6 +1212,7 @@ class TestAnalysisSubmissionRoutes:
         assert data["orgId"] == "org-1"
         assert data["memberCount"] == 2
         assert [run["instanceId"] for run in data["runs"]] == ["member-a-run", "member-b-run"]
+        assert data["activeRun"]["instanceId"] == "member-a-run"
         assert data["stats"] == {
             "totalRuns": 2,
             "activeRuns": 1,
