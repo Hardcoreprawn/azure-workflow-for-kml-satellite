@@ -70,6 +70,35 @@ def test_analysis_submission_maps_required_membership_to_403():
     check_auth.assert_called_once_with(req, org_policy="required")
 
 
+def test_quota_resolution_does_not_reresolve_missing_active_org():
+    from blueprints.pipeline.submission import _resolve_quota
+
+    req = func.HttpRequest(
+        method="POST",
+        url="/api/analysis/submit",
+        headers={},
+        body=b"{}",
+    )
+    with (
+        patch("treesight.security.orgs.get_user_org", return_value={"org_id": "default-org"}) as get_org,
+        patch("blueprints.pipeline.submission.reserve_run") as reserve,
+    ):
+        reserved, org_id, error = _resolve_quota(
+            "user-123",
+            {},
+            "submission-1",
+            req,
+            active_org=None,
+        )
+
+    assert reserved is False
+    assert org_id == ""
+    assert error is not None
+    assert error.status_code == 403
+    get_org.assert_not_called()
+    reserve.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", ["membership", "records"])
 def test_diagnostics_outage_stops_before_durable_and_telemetry(failure):
     from blueprints.pipeline.diagnostics import _build_orchestrator_status_response
@@ -372,7 +401,7 @@ class TestAnalysisSubmissionRoutes:
         req = _make_req("/api/analysis/submit", {"kml_content": kml_content})
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("blueprints.pipeline.submission.finalize_run") as finalize_run,
             patch("blueprints.pipeline.submission.release_admission_slot") as release_admission,
@@ -394,7 +423,7 @@ class TestAnalysisSubmissionRoutes:
         req = _make_req("/api/analysis/submit")
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_admission_slot", return_value=True),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("blueprints.pipeline.submission.finalize_run") as finalize_run,
@@ -422,7 +451,7 @@ class TestAnalysisSubmissionRoutes:
         req = _make_req("/api/analysis/submit")
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_admission_slot", return_value=True),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("blueprints.pipeline.submission.finalize_run") as finalize_run,
@@ -454,7 +483,7 @@ class TestAnalysisSubmissionRoutes:
         req = _make_req("/api/analysis/submit")
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("blueprints.pipeline.history._cosmos_mod.cosmos_available", return_value=True),
             patch("treesight.storage.cosmos.upsert_item", side_effect=_upsert_then_timeout),
@@ -473,7 +502,7 @@ class TestAnalysisSubmissionRoutes:
         req = _make_req("/api/analysis/submit")
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("blueprints.pipeline.submission.finalize_run"),
             patch("blueprints.pipeline.submission.release_admission_slot"),
@@ -501,7 +530,7 @@ class TestAnalysisSubmissionRoutes:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission._submission_plan_overrides", return_value={"tier": "free"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("blueprints.pipeline.submission.finalize_run", side_effect=lambda **_kwargs: events.append("refund")),
@@ -559,7 +588,7 @@ class TestAnalysisSubmissionRoutes:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.cosmos.upsert_item") as mock_upsert,
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
@@ -615,7 +644,7 @@ class TestAnalysisSubmissionRoutes:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch(
                 "blueprints.pipeline.submission.get_effective_subscription",
@@ -659,7 +688,7 @@ class TestAnalysisSubmissionRoutes:
         mock_reserve = MagicMock(return_value={"reserved_parcels": 1})
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", mock_reserve),
             patch(
                 "blueprints.pipeline.submission.get_effective_subscription",
@@ -689,7 +718,7 @@ class TestAnalysisSubmissionRoutes:
         mock_reserve = MagicMock(return_value={"reserved_parcels": 1})
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", mock_reserve),
             patch(
                 "blueprints.pipeline.submission.get_effective_subscription",
@@ -1526,7 +1555,7 @@ class TestAnalysisSubmissionRoutes:
         mock_reserve = MagicMock(return_value=None)
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", mock_reserve),
             patch(
                 "blueprints.pipeline.submission._load_prior_ticket_for_user",
@@ -1675,7 +1704,7 @@ class TestAnalysisSubmissionRoutes:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch(
                 "blueprints.pipeline.submission.reserve_run",
                 return_value={"reserved_parcels": 1},
@@ -1705,7 +1734,7 @@ class TestAnalysisSubmissionRoutes:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch(
                 "blueprints.pipeline.submission.reserve_run",
                 side_effect=RuntimeError("cosmos down"),
@@ -2195,7 +2224,7 @@ class TestEudrModeSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
         ):
@@ -2218,7 +2247,7 @@ class TestEudrModeSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
         ):
@@ -2240,7 +2269,7 @@ class TestEudrModeSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
         ):
@@ -2266,7 +2295,7 @@ class TestEudrModeSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.cosmos.upsert_item") as mock_upsert,
             patch("treesight.storage.client.BlobStorageClient"),
@@ -2438,7 +2467,7 @@ class TestCoordinateSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
         ):
@@ -2462,7 +2491,7 @@ class TestCoordinateSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
         ):
@@ -2483,7 +2512,7 @@ class TestCoordinateSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.cosmos.upsert_item") as mock_upsert,
         ):
@@ -2502,7 +2531,7 @@ class TestCoordinateSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
         ):
             resp = asyncio.run(_submit_analysis_request(req, blob_prefix="analysis"))
@@ -2520,7 +2549,7 @@ class TestCoordinateSubmission:
 
         with (
             patch("blueprints.pipeline.submission.check_auth", return_value=({}, "user-123", _ORG_123)),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.client.BlobStorageClient"),
         ):

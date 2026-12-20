@@ -85,7 +85,7 @@ class TestAnalysisSubmitCORS:
 
     @patch("blueprints.pipeline.submission._persist_submission_record")
     @patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1})
-    @patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"})
+    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"})
     @patch(
         "blueprints.pipeline.submission.check_auth",
         return_value=({"sub": "user-1"}, "user-1", {"org_id": "org-123", "members": [{"user_id": "user-1"}]}),
@@ -134,7 +134,7 @@ class TestAnalysisSubmitCORS:
         return_value=({"sub": "user-1"}, "user-1", {"org_id": "org-123", "members": [{"user_id": "user-1"}]}),
     )
     @patch(
-        "blueprints.pipeline.submission.get_user_org",
+        "treesight.security.orgs.get_user_org",
         return_value={"org_id": "org-123"},
     )
     @patch(
@@ -162,7 +162,7 @@ class TestAnalysisSubmitCORS:
         "blueprints.pipeline.submission.check_auth",
         return_value=({"sub": "user-1"}, "user-1", {"org_id": "org-123", "members": [{"user_id": "user-1"}]}),
     )
-    @patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"})
+    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"})
     @patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1})
     @pytest.mark.anyio
     async def test_invalid_json_error_has_cors_headers(self, mock_reserve_run, mock_get_user_org, mock_auth):
@@ -179,7 +179,7 @@ class TestAnalysisSubmitCORS:
         "blueprints.pipeline.submission.check_auth",
         return_value=({"sub": "user-1"}, "user-1", {"org_id": "org-123", "members": [{"user_id": "user-1"}]}),
     )
-    @patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"})
+    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"})
     @patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1})
     @patch(
         "blueprints.pipeline.submission.get_effective_subscription",
@@ -219,7 +219,7 @@ class TestSubmissionResilience:
         side_effect=ConnectionError("Cosmos unavailable"),
     )
     @patch(
-        "blueprints.pipeline.submission.get_user_org",
+        "treesight.security.orgs.get_user_org",
         return_value={"org_id": "org-123"},
     )
     @patch(
@@ -257,7 +257,7 @@ class TestSubmissionResilience:
         return_value={"reserved_parcels": 1},
     )
     @patch(
-        "blueprints.pipeline.submission.get_user_org",
+        "treesight.security.orgs.get_user_org",
         return_value={"org_id": "org-123"},
     )
     @patch(

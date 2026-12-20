@@ -35,7 +35,6 @@ from treesight.pipeline.concurrency import (
     reserve_admission_slot,
 )
 from treesight.security.billing import get_effective_subscription, plan_capabilities
-from treesight.security.orgs import get_user_org
 from treesight.security.redact import redact_user_id as _redact
 
 from . import bp
@@ -410,12 +409,6 @@ def _resolve_quota(
         return False, "", error_response(403, "Selected organisation is not accessible", req=req)
 
     user_org = active_org
-    if not user_org:
-        try:
-            user_org = get_user_org(user_id)
-        except Exception:
-            logger.exception("Org lookup failed for user=%s", _redact(user_id))
-            return False, "", error_response(503, "Org lookup unavailable", req=req)
     if not user_org:
         return False, "", error_response(403, "User not in any org", req=req)
     org_id = user_org.get("org_id", "")

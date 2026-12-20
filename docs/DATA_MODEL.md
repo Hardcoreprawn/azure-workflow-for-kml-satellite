@@ -43,7 +43,7 @@ No automatic backfill or partition-key migration is performed by this contract.
 | --- | --- |
 | User | CIAM `tid:oid`, not email; [user records](../treesight/models/records.py) and [users](../treesight/security/users.py) |
 | Organisation | `org_id`; embedded members and `usage`; [org service](../treesight/security/orgs.py) |
-| Membership | Member identity/role on the org plus current singular `org_id`/`org_role` on the user; not a general M:N join |
+| Membership | Member identity/role on the org plus current singular `org_id`/`org_role` on the user; explicit removals also record the CIAM user ID in the org's private `_revoked_member_ids`; not a general M:N join |
 | Invite | Separate `orgs` document: `invite:{org_id}:{normalized_email}`, `doc_type=invite`; JWT is a field, not the ID |
 | Subscription | User-scoped subscription record; effective entitlement resolution in [billing](../treesight/security/billing.py) |
 | Reservation | Org usage entry keyed by `instance_id`, with parcel count and member identity; [accounting](../treesight/billing/accounting.py) |
@@ -97,6 +97,12 @@ tracked by #1529.
 Partition keys describe persistence/query routing, not the complete authorization
 policy. Some run access is already shared with org members. A future org-partition
 migration must preserve access, query behavior, historical records and accounting.
+
+`_revoked_member_ids` is an optional private array on org documents. Member removal adds
+the removed CIAM user ID so verified-email identity healing cannot silently
+restore that identity. Deliberate `add_member` and invite acceptance clear the
+same ID; older org documents without the field behave as an empty array. No
+backfill is required.
 
 ### Query and Failure Behavior
 

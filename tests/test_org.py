@@ -1056,6 +1056,41 @@ class TestMembershipHealingFromVerifiedEmail:
         member_ids = [m["user_id"] for m in org_doc.get("members", [])]
         assert "new-uid" in member_ids, "new user_id should be added to org members"
 
+    def test_removed_identity_is_not_recreated_by_verified_email_healing(self):
+        from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner", email="shared@example.com", org_id="org-shared")
+            add_member(org["org_id"], "old-identity", email="shared@example.com")
+            add_member(org["org_id"], "removed-identity", email="shared@example.com")
+            remove_member(org["org_id"], "removed-identity")
+
+            resolved = resolve_active_org_for_user(
+                "removed-identity",
+                verified_email="shared@example.com",
+            )
+
+        assert resolved is None
+        org_doc = store["orgs:org-shared"]
+        assert "removed-identity" not in [member["user_id"] for member in org_doc["members"]]
+        assert "removed-identity" in org_doc["_revoked_member_ids"]
+
+    def test_explicit_member_add_clears_identity_revocation(self):
+        from treesight.security.orgs import add_member, create_org, remove_member
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner")
+            add_member(org["org_id"], "returning-identity", email="shared@example.com")
+            remove_member(org["org_id"], "returning-identity")
+            rejoined = add_member(org["org_id"], "returning-identity", email="shared@example.com")
+
+        assert "returning-identity" not in rejoined["_revoked_member_ids"]
+        assert "returning-identity" in [member["user_id"] for member in rejoined["members"]]
+
     def test_inherited_role_matches_original_member(self):
         """New user_id inherits the same role as the matching email member."""
         from treesight.security.orgs import resolve_active_org_for_user

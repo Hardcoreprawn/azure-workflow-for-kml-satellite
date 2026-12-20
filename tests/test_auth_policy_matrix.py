@@ -519,3 +519,41 @@ def test_annotation_route_requires_membership_before_run_lookup(lookup_failure, 
     resolve.assert_called_once()
     assert resolve.call_args.kwargs["raise_on_error"] is True
     get_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "method"),
+    [("org_update_endpoint", "PATCH"), ("org_endpoint", "GET")],
+)
+def test_verified_email_lookup_failure_is_503_without_legacy_fallback(handler_name, method):
+    from blueprints import org as org_blueprint
+
+    handler = getattr(org_blueprint, handler_name)
+    req = func.HttpRequest(
+        method=method,
+        url="https://example.test/api/org",
+        headers={"Authorization": "Bearer valid.jwt.token"},
+        body=b"{}",
+    )
+    query_count = 0
+
+    def query_items(_container, query, **_kwargs):
+        nonlocal query_count
+        query_count += 1
+        if "ARRAY_CONTAINS" in query:
+            return []
+        raise RuntimeError("verified email lookup unavailable")
+
+    with (
+        patch(
+            "blueprints._helpers.verify_bearer_token",
+            return_value={"tid": "tenant", "oid": "user", "preferred_username": "user@example.com"},
+        ),
+        patch("treesight.storage.cosmos.query_items", side_effect=query_items),
+        patch("treesight.storage.cosmos.read_item", return_value={"org_id": "stale-org"}) as read_item,
+    ):
+        response = handler(req)
+
+    assert response.status_code == 503
+    assert query_count == 2
+    read_item.assert_not_called()

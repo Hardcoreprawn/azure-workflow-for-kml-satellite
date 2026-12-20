@@ -245,7 +245,7 @@ class TestSignedInLowCostSubmission:
         return req
 
     @patch("blueprints.pipeline.submission.get_effective_subscription")
-    @patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"})
+    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"})
     @patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1})
     @patch(
         "blueprints.pipeline.submission.check_auth",
@@ -287,7 +287,7 @@ class TestSignedInLowCostSubmission:
         assert ticket_data["user_id"] == "user-123"
 
     @patch("blueprints.pipeline.submission.get_effective_subscription")
-    @patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"})
+    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"})
     @patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1})
     @patch(
         "blueprints.pipeline.submission.check_auth",

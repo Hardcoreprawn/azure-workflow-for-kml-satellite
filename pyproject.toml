@@ -142,7 +142,7 @@ max-complexity = 12
 [tool.pyright]
 pythonVersion = "3.11"
 typeCheckingMode = "standard"
-include = ["treesight", "blueprints"]
+include = ["treesight", "blueprints", "tests/typecheck_require_auth_overloads.py"]
 
 [dependency-groups]
 dev = [

@@ -305,6 +305,7 @@ def _heal_membership_from_verified_email(
         results = query_items(
             "orgs",
             "SELECT c.org_id, c.name, c.created_at, c.members"
+            ", c._revoked_member_ids"
             " FROM c WHERE c.doc_type = 'org'"
             " AND EXISTS(SELECT VALUE m FROM m IN c.members WHERE LOWER(m.email) = @email)",
             parameters=[{"name": "@email", "value": email_lower}],
@@ -359,6 +360,10 @@ def _heal_membership_candidate(
         if uid_email == email_lower:
             return True, get_org(str(candidate.get("org_id", "")))
         return False, None
+
+    revoked_member_ids = candidate.get("_revoked_member_ids", [])
+    if not isinstance(revoked_member_ids, list) or user_id in revoked_member_ids:
+        return True, None
 
     existing_member = next(
         (
@@ -494,6 +499,11 @@ def add_member(
     if any(m["user_id"] == user_id for m in members):
         raise ValueError(f"User {user_id} is already a member")
 
+    revoked_member_ids = org.get("_revoked_member_ids", [])
+    if not isinstance(revoked_member_ids, list):
+        revoked_member_ids = []
+    org["_revoked_member_ids"] = [revoked_id for revoked_id in revoked_member_ids if revoked_id != user_id]
+
     members.append(
         {
             "user_id": user_id,
@@ -527,6 +537,12 @@ def remove_member(org_id: str, user_id: str) -> dict[str, Any]:
             raise ValueError("Cannot remove the last owner — transfer ownership first")
 
     org["members"] = [m for m in members if m["user_id"] != user_id]
+    revoked_member_ids = org.get("_revoked_member_ids", [])
+    if not isinstance(revoked_member_ids, list):
+        revoked_member_ids = []
+    if user_id not in revoked_member_ids:
+        revoked_member_ids.append(user_id)
+    org["_revoked_member_ids"] = revoked_member_ids
     upsert_item("orgs", org)
     _clear_user_org(user_id)
     return org
