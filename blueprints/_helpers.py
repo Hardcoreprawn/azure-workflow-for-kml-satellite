@@ -211,13 +211,15 @@ def _invoke_endpoint_with_auth(
 
 
 @overload
-def require_auth(fn: AuthEndpoint, *, org_lookup: OrgLookupPolicy = "fail_closed") -> AuthEndpoint: ...
+def require_auth(fn: AuthEndpoint, *, org_lookup: OrgLookupPolicy = "fail_closed") -> AuthEndpoint:
+    raise NotImplementedError
 
 
 @overload
 def require_auth(
     fn: None = None, *, org_lookup: OrgLookupPolicy = "fail_closed"
-) -> Callable[[AuthEndpoint], AuthEndpoint]: ...
+) -> Callable[[AuthEndpoint], AuthEndpoint]:
+    raise NotImplementedError
 
 
 def require_auth(
