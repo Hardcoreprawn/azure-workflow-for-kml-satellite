@@ -5,8 +5,8 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
-from functools import wraps
+from collections.abc import Callable, Mapping
+from functools import partial, wraps
 from typing import Any, Literal, overload
 
 import azure.functions as func
@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_FIELD_LEN = 2000
+OrgLookupPolicy = Literal["fail_closed", "best_effort"]
+AuthEndpoint = Callable[..., func.HttpResponse]
 
 
 def _track_req(
@@ -208,7 +210,21 @@ def _invoke_endpoint_with_auth(
     return fn(req, **kwargs)
 
 
-def require_auth(fn):
+@overload
+def require_auth(fn: AuthEndpoint, *, org_lookup: OrgLookupPolicy = "fail_closed") -> AuthEndpoint: ...
+
+
+@overload
+def require_auth(
+    fn: None = None, *, org_lookup: OrgLookupPolicy = "fail_closed"
+) -> Callable[[AuthEndpoint], AuthEndpoint]: ...
+
+
+def require_auth(
+    fn: AuthEndpoint | None = None,
+    *,
+    org_lookup: OrgLookupPolicy = "fail_closed",
+) -> AuthEndpoint | Callable[[AuthEndpoint], AuthEndpoint]:
     """Decorator that validates bearer JWT auth on the request.
 
     When no bearer token is present and REQUIRE_AUTH is not set, requests
@@ -217,7 +233,16 @@ def require_auth(fn):
     On success, the original function receives two extra keyword arguments:
         auth_claims  — verified bearer JWT claims
         user_id      — stable user identifier (<tid>:<oid>)
+
+    Org lookup failures return 503 by default, independent of handler shape.
+    Explicit best_effort policy permits no-org operation on lookup failure,
+    never legacy fallback after a failed membership read. Neither policy
+    requires membership when lookup genuinely succeeds with no org.
     """
+    if org_lookup not in ("fail_closed", "best_effort"):
+        raise ValueError("Invalid organisation lookup policy")
+    if fn is None:
+        return partial(require_auth, org_lookup=org_lookup)
 
     accepts_active_org = "active_org" in inspect.signature(fn).parameters
 
@@ -238,7 +263,7 @@ def require_auth(fn):
             uid = get_user_id_from_bearer_claims(claims)
             logger.info("auth_path=bearer")
             try:
-                active_org = _resolve_active_org(req, uid, claims, raise_on_error=accepts_active_org)
+                active_org = _resolve_active_org(req, uid, claims, raise_on_error=org_lookup == "fail_closed")
             except Exception:
                 logger.exception("Active organisation lookup unavailable")
                 return error_response(503, "Organisation lookup unavailable", req=req)

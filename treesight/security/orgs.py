@@ -182,7 +182,9 @@ def resolve_active_org_for_user(
     """Resolve the active org for *user_id* from membership data.
 
     Membership on org documents is authoritative. Legacy ``users.org_id`` is
-    used only as a compatibility fallback while old user docs still exist.
+    used only after a successful empty membership query, for legacy orgs with
+    no member list, until #1300's telemetry gate permits removal. A failed
+    query propagates when strict, otherwise returns None without fallback.
 
     When *verified_email* is supplied (extracted from a cryptographically-
     verified bearer JWT) and no membership is found by user_id, the function
@@ -195,7 +197,13 @@ def resolve_active_org_for_user(
     from treesight.storage.cosmos import read_item
 
     requested = (requested_org_id or "").strip()
-    orgs = list_orgs_for_user_strict(user_id) if raise_on_error else _list_user_memberships(user_id)
+    try:
+        orgs = list_orgs_for_user_strict(user_id)
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.warning("Failed to list org memberships for user=%s", user_id, exc_info=True)
+        return None
     if orgs:
         selected = _select_membership_org(user_id, orgs, requested, read_item, raise_on_error=raise_on_error)
         if not selected:
@@ -239,14 +247,6 @@ def _repair_user_org_if_changed(user_id: str, org_id: str, role: str, read_item:
     if str(user.get("org_id", "")).strip() == org_id and str(user.get("org_role", "")) == role:
         return
     _set_user_org(user_id, org_id, role)
-
-
-def _list_user_memberships(user_id: str) -> list[dict[str, Any]]:
-    try:
-        return list_orgs_for_user(user_id)
-    except Exception:
-        logger.warning("Failed to list org memberships for user=%s", user_id, exc_info=True)
-        return []
 
 
 def _heal_membership_from_verified_email(user_id: str, verified_email: str) -> dict[str, Any] | None:
@@ -407,6 +407,10 @@ def _resolve_legacy_user_org(
     if requested_org_id and requested_org_id != legacy_org_id:
         return None
     org = get_org(legacy_org_id)
+    # A populated member list overrides stale pointers left by best-effort
+    # removal cleanup. Empty/missing lists retain #1300 legacy compatibility.
+    if org and org.get("members") and not any(m.get("user_id") == user_id for m in org["members"]):
+        return None
     if org is not None:
         logger.warning(
             "LEGACY_COMPAT_HIT legacy_user_org_resolved user_id=%s org_id=%s"

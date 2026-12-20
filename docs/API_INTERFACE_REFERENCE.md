@@ -67,6 +67,17 @@ roles alone. Before relight, verify the exposed/consented grant in the live CIAM
 registration and obtain a real delegated token; local signed tests do not certify
 that live configuration. No new permission or app registration is provisioned here.
 
+`require_auth` uses the typed `org_lookup="fail_closed"` policy by default,
+whether or not the handler accepts `active_org`. Organization lookup failures
+return `503` with `{"error": "Organisation lookup unavailable"}` before handler
+execution. An explicitly configured `best_effort` policy permits no-org operation
+on membership-query failure, but never healing or legacy-pointer fallback.
+Successful empty membership reads remain distinct from outages and do not
+themselves reject authentication. The #1300 telemetry-gated `users.org_id`
+fallback remains for legacy organizations with empty/missing member lists;
+a populated member list excluding the caller overrides a stale pointer.
+No route-level best-effort exceptions are introduced.
+
 Diagnostics require verified bearer identity, authoritative stored origin and
 current selected-org membership before Durable or telemetry reads. Anonymous
 requests return `401`; missing/denied/unknown-origin runs return the same `404`;

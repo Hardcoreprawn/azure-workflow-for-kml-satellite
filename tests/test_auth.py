@@ -382,6 +382,160 @@ class TestCheckAuth:
 
 
 class TestRequireAuth:
+    @pytest.mark.parametrize("accepts_active_org", [False, True])
+    @pytest.mark.parametrize("requested_org", ["", "org-stale"])
+    @pytest.mark.parametrize("explicit_policy", [False, True])
+    def test_membership_failure_is_fail_closed_for_both_handler_shapes(
+        self, accepts_active_org, requested_org, explicit_policy
+    ):
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+        from tests.conftest import TEST_ORIGIN
+
+        handler = MagicMock(return_value=func.HttpResponse("OK"))
+        if accepts_active_org:
+
+            def endpoint(req, *, auth_claims, user_id, active_org=None):
+                return handler(req, active_org=active_org)
+        else:
+
+            def endpoint(req, *, auth_claims, user_id):
+                return handler(req)
+
+        req = func.HttpRequest(
+            method="GET",
+            url="https://example.test/api/test",
+            headers={"Authorization": "Bearer " + "valid.jwt.token", "Origin": TEST_ORIGIN},
+            params={"org_id": requested_org},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("treesight.storage.cosmos.query_items", side_effect=RuntimeError("membership unavailable")),
+            patch("treesight.storage.cosmos.read_item", return_value={"org_id": "org-stale"}) as read,
+            patch("treesight.security.orgs.get_org", return_value={"org_id": "org-stale"}) as get_org,
+            patch("treesight.security.orgs._heal_membership_from_verified_email") as heal,
+        ):
+            wrapped = require_auth(org_lookup="fail_closed")(endpoint) if explicit_policy else require_auth(endpoint)
+            response = wrapped(req)
+
+        assert response.status_code == 503
+        assert json.loads(response.get_body()) == {"error": "Organisation lookup unavailable"}
+        assert response.headers["Access-Control-Allow-Origin"] == TEST_ORIGIN
+        handler.assert_not_called()
+        read.assert_not_called()
+        get_org.assert_not_called()
+        heal.assert_not_called()
+
+    @pytest.mark.parametrize("accepts_active_org", [False, True])
+    def test_explicit_best_effort_never_falls_back_after_membership_failure(self, accepts_active_org):
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+
+        handler = MagicMock(return_value=func.HttpResponse("OK"))
+        if accepts_active_org:
+
+            def endpoint(req, *, auth_claims, user_id, active_org=None):
+                return handler(req, active_org=active_org)
+        else:
+
+            def endpoint(req, *, auth_claims, user_id):
+                return handler(req)
+
+        req = func.HttpRequest(
+            method="GET",
+            url="https://example.test/api/test",
+            headers={"Authorization": "Bearer " + "valid.jwt.token"},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("treesight.storage.cosmos.query_items", side_effect=RuntimeError("membership unavailable")),
+            patch("treesight.storage.cosmos.read_item") as read,
+            patch("treesight.security.orgs._heal_membership_from_verified_email") as heal,
+        ):
+            response = require_auth(org_lookup="best_effort")(endpoint)(req)
+
+        assert response.status_code == 200
+        handler.assert_called_once()
+        if accepts_active_org:
+            assert handler.call_args.kwargs == {"active_org": None}
+        read.assert_not_called()
+        heal.assert_not_called()
+
+    @pytest.mark.parametrize("route", ["org", "eudr/usage"])
+    def test_org_and_eudr_routes_share_membership_failure_contract(self, route):
+        import azure.functions as func
+
+        from blueprints.eudr import eudr_usage_status
+        from blueprints.org import org_endpoint
+
+        endpoint = org_endpoint if route == "org" else eudr_usage_status
+        req = func.HttpRequest(
+            method="GET",
+            url=f"https://example.test/api/{route}",
+            headers={"Authorization": "Bearer " + "valid.jwt.token"},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("treesight.storage.cosmos.query_items", side_effect=RuntimeError("membership unavailable")),
+            patch("treesight.storage.cosmos.read_item") as read,
+        ):
+            response = endpoint(req)
+
+        assert response.status_code == 503
+        assert json.loads(response.get_body()) == {"error": "Organisation lookup unavailable"}
+        read.assert_not_called()
+
+    @pytest.mark.parametrize("accepts_active_org", [False, True])
+    @pytest.mark.parametrize(
+        ("legacy_org", "requested_org", "expected_org"),
+        [(False, "", None), (True, "", "org-legacy"), (True, "org-legacy", "org-legacy"), (True, "org-other", None)],
+    )
+    def test_explicit_policy_preserves_successful_empty_membership_resolution(
+        self, accepts_active_org, legacy_org, requested_org, expected_org
+    ):
+        import inspect
+
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+
+        observed = []
+        if accepts_active_org:
+
+            def endpoint(req, *, auth_claims, user_id, active_org=None):
+                observed.append(active_org)
+                return func.HttpResponse("OK")
+        else:
+
+            def endpoint(req, *, auth_claims, user_id):
+                return func.HttpResponse("OK")
+
+        wrapped = require_auth(org_lookup="fail_closed")(endpoint)
+        req = func.HttpRequest(
+            method="GET",
+            url="https://example.test/api/test",
+            headers={"Authorization": "Bearer " + "valid.jwt.token"},
+            params={"org_id": requested_org},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("treesight.storage.cosmos.query_items", return_value=[]),
+            patch("treesight.storage.cosmos.read_item", return_value={"org_id": "org-legacy"} if legacy_org else {}),
+            patch("treesight.security.orgs.get_org", return_value={"org_id": "org-legacy", "members": []}),
+        ):
+            response = wrapped(req)
+
+        assert response.status_code == 200
+        if accepts_active_org:
+            assert (observed[0] or {}).get("org_id") == expected_org
+        assert list(inspect.signature(wrapped).parameters) == ["req"]
+
     def test_passes_through_when_no_header_and_auth_not_required(self):
         from blueprints._helpers import require_auth
 
@@ -453,7 +607,11 @@ class TestRequireAuth:
             "Authorization": "Bearer valid.jwt.token",
         }
 
-        with patch("blueprints._helpers.verify_bearer_token") as verify:
+        with (
+            patch("blueprints._helpers.verify_bearer_token") as verify,
+            patch("treesight.storage.cosmos.query_items", return_value=[]),
+            patch("treesight.storage.cosmos.read_item", return_value=None),
+        ):
             verify.return_value = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
             resp = my_endpoint(mock_req)
 

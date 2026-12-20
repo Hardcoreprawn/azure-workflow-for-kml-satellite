@@ -686,6 +686,39 @@ class TestListOrgsForUser:
 
 
 class TestResolveActiveOrgForUser:
+    @pytest.mark.parametrize("raise_on_error", [False, True])
+    def test_membership_failure_never_uses_legacy_pointer(self, raise_on_error):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        with (
+            patch(f"{_COSMOS_PKG}.query_items", side_effect=RuntimeError("membership unavailable")),
+            patch(f"{_COSMOS_PKG}.read_item", return_value={"org_id": "org-stale"}) as read,
+            patch("treesight.security.orgs._heal_membership_from_verified_email") as heal,
+        ):
+            if raise_on_error:
+                with pytest.raises(RuntimeError, match="membership unavailable"):
+                    resolve_active_org_for_user("user-1", verified_email="user@example.com", raise_on_error=True)
+            else:
+                assert resolve_active_org_for_user("user-1", verified_email="user@example.com") is None
+        read.assert_not_called()
+        heal.assert_not_called()
+
+    @pytest.mark.parametrize("requested_org", ["", "org-a"])
+    def test_removed_member_stale_pointer_cannot_restore_access(self, requested_org):
+        from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            create_org("owner", org_id="org-a")
+            add_member("org-a", "removed-user")
+            with patch("treesight.security.orgs._clear_user_org"):
+                remove_member("org-a", "removed-user")
+            assert store["users:removed-user"]["org_id"] == "org-a"
+            assert (
+                resolve_active_org_for_user("removed-user", requested_org_id=requested_org, raise_on_error=True) is None
+            )
+
     def test_strict_resolution_propagates_legacy_org_read_failure(self):
         from treesight.security.orgs import resolve_active_org_for_user
 
@@ -786,6 +819,14 @@ class TestResolveActiveOrgForUser:
 
 class TestOrgInviteListEndpoint:
     """S1 + Q2 — GET /api/org/invites is owner-only."""
+
+    @pytest.fixture(autouse=True)
+    def successful_empty_auth_lookup(self):
+        with (
+            patch(f"{_COSMOS_PKG}.query_items", return_value=[]),
+            patch(f"{_COSMOS_PKG}.read_item", return_value=None),
+        ):
+            yield
 
     def _make_req(self, user_id: str) -> func.HttpRequest:
         from tests.conftest import TEST_LOCAL_ORIGIN, make_test_request
