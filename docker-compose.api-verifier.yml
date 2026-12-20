@@ -16,7 +16,7 @@ services:
       context: .
       dockerfile: Dockerfile.local-ciam
     ports:
-      - "127.0.0.1:7073:8080"
+        - "127.0.0.1:${LOCAL_CIAM_PORT:-7073}:8080"
     environment:
       LOCAL_CIAM_AUTHORITY: http://local-ciam:8080
       LOCAL_CIAM_TENANT_ID: local-dev-tenant

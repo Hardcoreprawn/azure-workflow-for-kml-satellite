@@ -158,7 +158,7 @@ class PlanetaryComputerProvider(ImageryProvider):
             collections=collections,
             bbox=aoi.buffered_bbox,
             datetime=datetime_range,
-            query=query,
+            query=query or None,
             max_items=self._max_items,
         )
 

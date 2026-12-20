@@ -194,6 +194,26 @@ class TestSearchCollection:
     def _make_provider(self) -> PlanetaryComputerProvider:
         return PlanetaryComputerProvider()
 
+    def test_omits_empty_naip_query_from_serialized_search(self) -> None:
+        from pystac_client import ItemSearch
+
+        catalog = MagicMock()
+        catalog.search.return_value.items.return_value = []
+        self._make_provider()._search_collection(catalog, ["naip"], _make_aoi(), ImageryFilters(), None)
+
+        parameters = ItemSearch("https://example.com/search", **catalog.search.call_args.kwargs).get_parameters()
+
+        assert "query" not in parameters
+
+    def test_keeps_sentinel_cloud_filter_in_search(self) -> None:
+        catalog = MagicMock()
+        catalog.search.return_value.items.return_value = []
+        self._make_provider()._search_collection(
+            catalog, ["sentinel-2-l2a"], _make_aoi(), ImageryFilters(max_cloud_cover_pct=20), None
+        )
+
+        assert catalog.search.call_args.kwargs["query"] == {"eo:cloud_cover": {"lt": 20}}
+
     def test_returns_results_for_items_with_asset(self):
         p = self._make_provider()
         aoi = _make_aoi()

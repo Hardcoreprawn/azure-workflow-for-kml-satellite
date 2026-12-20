@@ -32,7 +32,7 @@ help: ## Show this help
 # ───────────────────── Setup ─────────────────────
 
 setup: ## Install Python deps (Docker required for the app stack — see dev-init/dev-all)
-	uv sync --all-extras
+	uv sync --all-extras --inexact
 
 # ───────────────────── Azurite (Docker) ─────────────────────
 

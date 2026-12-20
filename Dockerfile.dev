@@ -100,6 +100,7 @@ RUN uv sync --frozen --all-extras --no-install-project
 COPY --from=rust-build /wheels/ /tmp/wheels/
 RUN set -eux; \
     uv pip install --python /opt/venv /tmp/wheels/*.whl; \
+    python -c "import treesight_rs"; \
     rm -rf /tmp/wheels; \
     chown -R vscode:vscode /workspace /opt/venv /home/vscode; \
     chmod -R a+rwX /opt/venv
