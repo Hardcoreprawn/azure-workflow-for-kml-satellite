@@ -13,6 +13,7 @@ import logging
 import azure.functions as func
 
 from blueprints._helpers import cors_headers, error_response, require_auth
+from treesight.security.orgs import OrganizationMembershipLookupError
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ bp = func.Blueprint()
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def get_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Get current user profile."""
     del auth_claims  # unused
@@ -62,7 +63,7 @@ def get_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: s
     methods=["PATCH", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def update_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Update user profile (display name)."""
     del auth_claims  # unused
@@ -114,7 +115,7 @@ def update_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id
     methods=["DELETE"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="optional")
 def delete_account_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Delete user account (GDPR-compliant cascading deletion).
 
@@ -140,6 +141,8 @@ def delete_account_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id
         )
     except ValueError as e:
         return error_response(400, str(e), req=req)
+    except OrganizationMembershipLookupError:
+        return error_response(503, "Organization membership lookup unavailable", req=req)
     except RuntimeError as e:
         if "not available" in str(e).lower():
             return error_response(503, "Cosmos DB is not available", req=req)

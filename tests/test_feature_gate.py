@@ -94,7 +94,17 @@ class TestBillingStatusGating:
             },
             body=b"",
         )
-        resp = billing_status(req)
+        with (
+            patch(
+                "blueprints._helpers._resolve_active_org",
+                return_value={"org_id": "test-org"},
+            ),
+            patch(
+                "treesight.billing.accounting.get_pool_status",
+                return_value={"reserved": 0, "completed": 0, "available": 3},
+            ),
+        ):
+            resp = billing_status(req)
         data = json.loads(resp.get_body())
         assert data["billing_gated"] is True
         assert "price_labels" in data
@@ -123,7 +133,17 @@ class TestBillingStatusGating:
             },
             body=b"",
         )
-        resp = billing_status(req)
+        with (
+            patch(
+                "blueprints._helpers._resolve_active_org",
+                return_value={"org_id": "test-org"},
+            ),
+            patch(
+                "treesight.billing.accounting.get_pool_status",
+                return_value={"reserved": 0, "completed": 0, "available": 3},
+            ),
+        ):
+            resp = billing_status(req)
         data = json.loads(resp.get_body())
         assert data["billing_gated"] is False
         assert "price_labels" not in data

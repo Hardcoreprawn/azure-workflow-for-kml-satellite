@@ -305,7 +305,7 @@ def create_monitor_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id
 
 
 @bp.route(route="monitoring", methods=["GET", "POST", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
+@require_auth(policy="skip")
 def monitoring_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Dispatch `/api/monitoring` reads and creates through one registered route."""
     if req.method == "GET":
@@ -364,7 +364,7 @@ def _apply_patch(
     methods=["GET", "PATCH", "DELETE", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def monitor_detail_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """GET/PATCH/DELETE /api/monitoring/{monitor_id}."""
     monitor_id = req.route_params.get("monitor_id", "")

@@ -15,7 +15,7 @@ def endpoint(
     return func.HttpResponse()
 
 
-assert_type(require_auth(endpoint), AuthEndpoint)
-assert_type(require_auth(org_lookup="fail_closed"), Callable[[AuthEndpoint], AuthEndpoint])
-assert_type(require_auth(org_lookup="best_effort")(endpoint), AuthEndpoint)
-assert_type(require_auth(endpoint, org_lookup="best_effort"), AuthEndpoint)
+assert_type(require_auth(endpoint, policy="skip"), AuthEndpoint)
+assert_type(require_auth(policy="required"), Callable[[AuthEndpoint], AuthEndpoint])
+assert_type(require_auth(policy="optional")(endpoint), AuthEndpoint)
+assert_type(require_auth(endpoint, policy="required"), AuthEndpoint)

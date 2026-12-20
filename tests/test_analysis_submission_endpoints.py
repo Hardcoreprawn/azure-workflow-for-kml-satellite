@@ -43,6 +43,33 @@ def test_diagnostics_anonymous_denied_before_status_or_telemetry():
     records.assert_not_called()
 
 
+def test_analysis_submission_requires_a_principal_before_org_access():
+    from blueprints.pipeline.submission import _submission_auth_context
+
+    req = _make_req("/api/analysis/submit", auth_header=None)
+    with patch("blueprints.pipeline.submission.check_auth", return_value=({}, "anonymous", None)):
+        _user_id, _active_org, auth_error = _submission_auth_context(req)
+
+    assert auth_error is not None
+    assert auth_error.status_code == 401
+
+
+def test_analysis_submission_maps_required_membership_to_403():
+    from blueprints._helpers import OrgMembershipRequiredError
+    from blueprints.pipeline.submission import _submission_auth_context
+
+    req = _make_req("/api/analysis/submit")
+    with patch(
+        "blueprints.pipeline.submission.check_auth",
+        side_effect=OrgMembershipRequiredError("Organisation membership required"),
+    ) as check_auth:
+        _user_id, _active_org, auth_error = _submission_auth_context(req)
+
+    assert auth_error is not None
+    assert auth_error.status_code == 403
+    check_auth.assert_called_once_with(req, org_policy="required")
+
+
 @pytest.mark.parametrize("failure", ["membership", "records"])
 def test_diagnostics_outage_stops_before_durable_and_telemetry(failure):
     from blueprints.pipeline.diagnostics import _build_orchestrator_status_response
@@ -100,6 +127,37 @@ def test_diagnostics_unauthorized_origin_hidden_before_durable(record):
     assert response.status_code == 404
     client.get_status.assert_not_awaited()
     telemetry.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("run_record", "lookup_fails", "expected_status"),
+    [
+        (None, True, 503),
+        (None, False, 404),
+        ({"org_id": "other-org"}, False, 403),
+    ],
+)
+def test_annotation_run_lookup_distinguishes_outage_absence_and_denial(run_record, lookup_fails, expected_status):
+    from blueprints.pipeline.annotations import _fetch_and_authorise
+    from blueprints.pipeline.history import RunRecordLookupError
+
+    req = func.HttpRequest(method="POST", url="/api/analysis/notes", headers={}, body=b"")
+    with patch(
+        "blueprints.pipeline.annotations.get_run_record_by_instance_id",
+        side_effect=RunRecordLookupError("unavailable") if lookup_fails else None,
+        return_value=run_record,
+    ) as get_run:
+        run, error = _fetch_and_authorise(
+            "instance-1",
+            "user-123",
+            req,
+            active_org={"org_id": "org-123", "members": [{"user_id": "user-123"}]},
+        )
+
+    assert run is None
+    assert error is not None
+    assert error.status_code == expected_status
+    get_run.assert_called_once_with("instance-1", raise_on_error=True)
 
 
 def _make_req(
@@ -3397,7 +3455,7 @@ class TestParcelReviewEndpoints:
             patch("blueprints.pipeline.annotations._cosmos_mod.cosmos_available", return_value=True),
             patch(
                 "blueprints.pipeline.annotations.get_run_record_by_instance_id",
-                side_effect=lambda _: dict(run),
+                side_effect=lambda _, **_kwargs: dict(run),
             ),
             patch("blueprints.pipeline.annotations.assert_run_write_access"),
             patch("blueprints.pipeline.annotations.cosmos") as mock_cosmos,

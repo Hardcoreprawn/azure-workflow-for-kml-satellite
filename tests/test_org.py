@@ -670,6 +670,18 @@ class TestListOrgsForUser:
 
         assert result == []
 
+    def test_strict_lookup_does_not_wrap_membership_row_processing_errors(self):
+        from treesight.security.orgs import list_orgs_for_user_strict
+
+        with (
+            patch(
+                f"{_COSMOS_PKG}.query_items",
+                return_value=[{"org_id": "org-1", "members": [{"role": "member"}]}],
+            ),
+            pytest.raises(KeyError, match="user_id"),
+        ):
+            list_orgs_for_user_strict("user-1")
+
     def test_owner_appears_in_own_org(self):
         from treesight.security.orgs import create_org, list_orgs_for_user
 
@@ -710,7 +722,7 @@ class TestResolveActiveOrgForUser:
 
     @pytest.mark.parametrize("raise_on_error", [False, True])
     def test_membership_failure_never_uses_legacy_pointer(self, raise_on_error):
-        from treesight.security.orgs import resolve_active_org_for_user
+        from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
 
         with (
             patch(f"{_COSMOS_PKG}.query_items", side_effect=RuntimeError("membership unavailable")),
@@ -718,8 +730,10 @@ class TestResolveActiveOrgForUser:
             patch("treesight.security.orgs._heal_membership_from_verified_email") as heal,
         ):
             if raise_on_error:
-                with pytest.raises(RuntimeError, match="membership unavailable"):
+                with pytest.raises(OrganizationMembershipLookupError) as raised:
                     resolve_active_org_for_user("user-1", verified_email="user@example.com", raise_on_error=True)
+                assert isinstance(raised.value.__cause__, RuntimeError)
+                assert str(raised.value.__cause__) == "membership unavailable"
             else:
                 assert resolve_active_org_for_user("user-1", verified_email="user@example.com") is None
         read.assert_not_called()
@@ -750,6 +764,32 @@ class TestResolveActiveOrgForUser:
             pytest.raises(RuntimeError, match="Cosmos down"),
         ):
             resolve_active_org_for_user("user-1", raise_on_error=True)
+
+    def test_strict_resolution_propagates_verified_email_lookup_failure(self):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        with (
+            patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=[]),
+            patch(f"{_COSMOS_PKG}.query_items", side_effect=RuntimeError("email membership lookup failed")),
+            pytest.raises(RuntimeError, match="email membership lookup failed"),
+        ):
+            resolve_active_org_for_user(
+                "user-1",
+                verified_email="user@example.com",
+                raise_on_error=True,
+            )
+
+    def test_strict_resolution_preserves_membership_lookup_failure_cause(self):
+        from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
+
+        with (
+            patch(f"{_COSMOS_PKG}.query_items", side_effect=RuntimeError("membership store unavailable")),
+            pytest.raises(OrganizationMembershipLookupError) as raised,
+        ):
+            resolve_active_org_for_user("user-1", raise_on_error=True)
+
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert str(raised.value.__cause__) == "membership store unavailable"
 
     def test_strict_resolution_propagates_org_preference_read_failure(self):
         from treesight.security.orgs import resolve_active_org_for_user
@@ -858,9 +898,8 @@ class TestOrgInviteListEndpoint:
             auth_header=None,
         )
 
-    @patch("treesight.security.users.get_user", return_value={"org_id": "org-abc"})
     @patch(
-        "treesight.security.orgs.get_org",
+        "blueprints._helpers._resolve_active_org",
         return_value={
             "org_id": "org-abc",
             "members": [{"user_id": "owner-user", "role": "owner"}],
@@ -870,7 +909,7 @@ class TestOrgInviteListEndpoint:
         "treesight.security.orgs.list_pending_invites",
         return_value=[{"email": "bob@test.com", "status": "pending"}],
     )
-    def test_owner_receives_invite_list(self, _mock_pending, _mock_org, _mock_user):
+    def test_owner_receives_invite_list(self, _mock_pending, _mock_active_org):
         from blueprints.org import org_invites_list
 
         req = self._make_req("owner-user")
@@ -883,9 +922,8 @@ class TestOrgInviteListEndpoint:
         # Token must NOT be exposed in the listing.
         assert "token" not in body["invites"][0]
 
-    @patch("treesight.security.users.get_user", return_value={"org_id": "org-abc"})
     @patch(
-        "treesight.security.orgs.get_org",
+        "blueprints._helpers._resolve_active_org",
         return_value={
             "org_id": "org-abc",
             "members": [
@@ -894,7 +932,7 @@ class TestOrgInviteListEndpoint:
             ],
         },
     )
-    def test_member_receives_403(self, _mock_org, _mock_user):
+    def test_member_receives_403(self, _mock_active_org):
         from blueprints.org import org_invites_list
 
         req = self._make_req("member-user")
@@ -902,14 +940,68 @@ class TestOrgInviteListEndpoint:
 
         assert resp.status_code == 403
 
-    @patch("treesight.security.users.get_user", return_value=None)
-    def test_user_without_org_receives_404(self, _mock_user):
+    def test_user_without_org_receives_403(self):
         from blueprints.org import org_invites_list
 
         req = self._make_req("no-org-user")
         resp = org_invites_list(req)
 
-        assert resp.status_code == 404
+        assert resp.status_code == 403
+
+
+@pytest.mark.usefixtures("empty_org_storage")
+class TestOrgSetupAndRenamePolicies:
+    def test_org_setup_allows_successful_empty_membership(self):
+        from blueprints.org import org_endpoint
+        from tests.conftest import make_test_request
+
+        req = make_test_request(
+            url="/api/org",
+            method="POST",
+            body={"name": "New Org"},
+            auth_header=None,
+            principal_user_id="new-user",
+        )
+        created_org = {"org_id": "org-new", "name": "New Org"}
+        with (
+            patch("blueprints._helpers._resolve_active_org", return_value=None) as resolve,
+            patch("treesight.security.users.get_user", return_value={"email": "new@example.com"}),
+            patch("treesight.security.orgs.create_org", return_value=created_org) as create,
+        ):
+            response = org_endpoint(req)
+
+        assert response.status_code == 201
+        assert json.loads(response.get_body()) == {"org": created_org}
+        resolve.assert_called_once()
+        create.assert_called_once_with("new-user", name="New Org", email="new@example.com")
+
+    def test_org_rename_uses_required_membership(self):
+        from blueprints.org import org_update_endpoint
+        from tests.conftest import make_test_request
+
+        req = make_test_request(
+            url="/api/org",
+            method="PATCH",
+            body={"name": "Renamed Org"},
+            auth_header=None,
+            principal_user_id="owner-user",
+        )
+        active_org = {
+            "org_id": "org-1",
+            "members": [{"user_id": "owner-user", "role": "owner"}],
+        }
+        with (
+            patch("blueprints._helpers._resolve_active_org", return_value=active_org) as resolve,
+            patch(
+                "treesight.security.orgs.update_org_name", return_value={**active_org, "name": "Renamed Org"}
+            ) as update,
+        ):
+            response = org_update_endpoint(req)
+
+        assert response.status_code == 200
+        assert json.loads(response.get_body())["org"]["name"] == "Renamed Org"
+        assert resolve.call_args.kwargs["raise_on_error"] is True
+        update.assert_called_once_with("org-1", "Renamed Org")
 
 
 class TestMembershipHealingFromVerifiedEmail:
@@ -1059,6 +1151,71 @@ class TestMembershipHealingFromVerifiedEmail:
 
         assert result is not None
         assert result["org_id"] == "personal-old-uid"
+
+    def test_mismatched_existing_identity_does_not_block_verified_email_candidate(self):
+        from treesight.security.orgs import _heal_membership_from_verified_email
+
+        mismatched_identity = self._org_with_member("org-a", "new-uid", "different@example.com", role="member")
+        verified_email_member = self._org_with_member("org-b", "old-uid", "verified@example.com", role="owner")
+        with (
+            patch(
+                f"{_COSMOS_PKG}.query_items",
+                return_value=[mismatched_identity, verified_email_member],
+            ),
+            patch("treesight.security.orgs.add_member", return_value={"org_id": "org-b"}) as add_member,
+        ):
+            result = _heal_membership_from_verified_email("new-uid", "verified@example.com", raise_on_error=True)
+
+        assert result == {"org_id": "org-b"}
+        add_member.assert_called_once_with("org-b", "new-uid", email="verified@example.com", role="owner")
+
+    def test_existing_matching_identity_returns_org_without_duplicate_add(self):
+        from treesight.security.orgs import _heal_membership_candidate
+
+        org = {"org_id": "org-a"}
+        candidate = {
+            "org_id": "org-a",
+            "members": [{"user_id": "new-uid", "email": "Verified@example.com"}],
+        }
+        with (
+            patch("treesight.security.orgs.get_org", return_value=org),
+            patch("treesight.security.orgs.add_member") as add_member,
+        ):
+            handled, resolved = _heal_membership_candidate(
+                candidate,
+                "new-uid",
+                "verified@example.com",
+                "verified@example.com",
+                raise_on_error=True,
+            )
+
+        assert handled is True
+        assert resolved == org
+        add_member.assert_not_called()
+
+    def test_add_member_race_rereads_org(self):
+        from treesight.security.orgs import _heal_membership_candidate
+
+        org = {"org_id": "org-a"}
+        candidate = {
+            "org_id": "org-a",
+            "members": [{"user_id": "old-uid", "email": "verified@example.com", "role": "member"}],
+        }
+        with (
+            patch("treesight.security.orgs.add_member", side_effect=ValueError("already a member")),
+            patch("treesight.security.orgs.get_org", return_value=org) as get_org,
+        ):
+            handled, resolved = _heal_membership_candidate(
+                candidate,
+                "new-uid",
+                "verified@example.com",
+                "verified@example.com",
+                raise_on_error=True,
+            )
+
+        assert handled is True
+        assert resolved == org
+        get_org.assert_called_once_with("org-a")
 
 
 class TestGetEmailFromBearerClaims:

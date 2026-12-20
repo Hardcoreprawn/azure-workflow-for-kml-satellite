@@ -219,6 +219,7 @@ class TestErasureHardening:
 
     def test_org_lookup_failure_aborts_erasure(self):
         """Fail-closed: storage error during org lookup aborts erasure; user doc preserved."""
+        from treesight.security.orgs import OrganizationMembershipLookupError
         from treesight.security.users import delete_user
 
         store, upsert, read, delete, query = _mock_cosmos()
@@ -231,8 +232,10 @@ class TestErasureHardening:
 
         with ExitStack() as stack:
             _apply_patches(stack, store, upsert, read, delete, failing_query)
-            with pytest.raises(RuntimeError, match="Cosmos connection lost"):
+            with pytest.raises(OrganizationMembershipLookupError) as raised:
                 delete_user("user-1")
+            assert isinstance(raised.value.__cause__, RuntimeError)
+            assert str(raised.value.__cause__) == "Cosmos connection lost"
 
         # User doc must survive so erasure can be retried.
         assert store.get("users:user-1") is not None
@@ -374,18 +377,20 @@ class TestErasureHardening:
         assert store.get("users:user-1") is not None
 
     def test_list_orgs_for_user_strict_raises_on_failure(self):
-        """list_orgs_for_user_strict propagates storage errors (fail-closed)."""
+        """list_orgs_for_user_strict wraps storage errors with their cause (fail-closed)."""
         from unittest.mock import patch
 
-        from treesight.security.orgs import list_orgs_for_user_strict
+        from treesight.security.orgs import OrganizationMembershipLookupError, list_orgs_for_user_strict
 
         cosmos_pkg = "treesight.storage.cosmos"
         with (
             patch(f"{cosmos_pkg}.cosmos_available", return_value=True),
             patch(f"{cosmos_pkg}.query_items", side_effect=RuntimeError("network down")),
         ):
-            with pytest.raises(RuntimeError, match="network down"):
+            with pytest.raises(OrganizationMembershipLookupError) as raised:
                 list_orgs_for_user_strict("any-user-id")
+            assert isinstance(raised.value.__cause__, RuntimeError)
+            assert str(raised.value.__cause__) == "network down"
 
     def test_list_orgs_for_user_lenient_returns_empty_on_failure(self):
         """list_orgs_for_user (lenient) still returns [] on storage errors."""

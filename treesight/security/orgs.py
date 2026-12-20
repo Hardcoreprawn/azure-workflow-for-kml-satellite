@@ -21,6 +21,10 @@ ReadItemFn = Callable[[str, str, str], dict[str, Any] | None]
 INVITE_TTL_DAYS = 7
 
 
+class OrganizationMembershipLookupError(RuntimeError):
+    """Raised when the authoritative organization-membership query fails."""
+
+
 # ── Invite Token Helpers ──────────────────────────────────────
 
 
@@ -218,7 +222,13 @@ def resolve_active_org_for_user(
             # changed.  This avoids a Cosmos write on every authenticated read
             # and stops a transient per-request org selector from becoming the
             # durable default (multi-tab stickiness).
-            _repair_user_org_if_changed(user_id, org_id, str(selected.get("org_role", "member")), read_item)
+            _repair_user_org_if_changed(
+                user_id,
+                org_id,
+                str(selected.get("org_role", "member")),
+                read_item,
+                raise_on_error=raise_on_error,
+            )
         return org
 
     # No membership found by user_id.  Try email-based healing when a verified
@@ -226,14 +236,25 @@ def resolve_active_org_for_user(
     # input) and no specific org was requested (healing should only apply to
     # the default resolution path).
     if verified_email and not requested:
-        healed = _heal_membership_from_verified_email(user_id, verified_email)
+        healed = _heal_membership_from_verified_email(
+            user_id,
+            verified_email,
+            raise_on_error=raise_on_error,
+        )
         if healed:
             return healed
 
     return _resolve_legacy_user_org(user_id, requested, read_item, raise_on_error=raise_on_error)
 
 
-def _repair_user_org_if_changed(user_id: str, org_id: str, role: str, read_item: ReadItemFn) -> None:
+def _repair_user_org_if_changed(
+    user_id: str,
+    org_id: str,
+    role: str,
+    read_item: ReadItemFn,
+    *,
+    raise_on_error: bool = False,
+) -> None:
     """Backfill ``users.org_id`` only when it differs from the resolved org.
 
     Keeps the auth-boundary resolution read-only in steady state; the write
@@ -242,6 +263,8 @@ def _repair_user_org_if_changed(user_id: str, org_id: str, role: str, read_item:
     try:
         user = read_item("users", user_id, user_id) or {}
     except Exception:
+        if raise_on_error:
+            raise
         logger.warning("Failed to read user org pointer for user=%s", user_id, exc_info=True)
         return
     if str(user.get("org_id", "")).strip() == org_id and str(user.get("org_role", "")) == role:
@@ -249,7 +272,12 @@ def _repair_user_org_if_changed(user_id: str, org_id: str, role: str, read_item:
     _set_user_org(user_id, org_id, role)
 
 
-def _heal_membership_from_verified_email(user_id: str, verified_email: str) -> dict[str, Any] | None:
+def _heal_membership_from_verified_email(
+    user_id: str,
+    verified_email: str,
+    *,
+    raise_on_error: bool = False,
+) -> dict[str, Any] | None:
     """Add *user_id* to an existing org when a member with *verified_email* exists.
 
     This handles the case where a user's CIAM identity subject (``oid``) changes
@@ -282,6 +310,8 @@ def _heal_membership_from_verified_email(user_id: str, verified_email: str) -> d
             parameters=[{"name": "@email", "value": email_lower}],
         )
     except Exception:
+        if raise_on_error:
+            raise
         logger.warning(
             "Email-based org lookup failed for user=%s email=%s",
             user_id,
@@ -300,55 +330,73 @@ def _heal_membership_from_verified_email(user_id: str, verified_email: str) -> d
     )
 
     for candidate in candidates:
-        members = candidate.get("members", [])
-
-        # Check if user_id is already a member of this specific org.
-        existing_uid_member = next((m for m in members if m.get("user_id") == user_id), None)
-        if existing_uid_member is not None:
-            # Only shortcut if the email on that membership matches the verified
-            # email — this guards against returning an unrelated org that happens
-            # to contain user_id under a different email address.
-            uid_email = str(existing_uid_member.get("email", "")).strip().lower()
-            if uid_email == email_lower:
-                return get_org(str(candidate.get("org_id", "")))
-            # user_id is a member but under a different email — skip this candidate.
-            continue
-
-        # Find the existing member entry to inherit their role.
-        existing_member = next(
-            (m for m in members if isinstance(m.get("email"), str) and m["email"].strip().lower() == email_lower),
-            None,
+        handled, org = _heal_membership_candidate(
+            candidate,
+            user_id,
+            verified_email,
+            email_lower,
+            raise_on_error=raise_on_error,
         )
-        if existing_member is None:
-            continue
-
-        org_id = str(candidate.get("org_id", "")).strip()
-        if not org_id:
-            continue
-
-        role = str(existing_member.get("role", "member"))
-        try:
-            org = add_member(org_id, user_id, email=verified_email, role=role)
-            logger.info(
-                "Membership healed via verified email org=%s user=%s role=%s",
-                org_id,
-                user_id,
-                role,
-            )
+        if handled:
             return org
-        except ValueError:
-            # add_member raises ValueError if already a member (race) — re-read.
-            return get_org(org_id)
-        except Exception:
-            logger.warning(
-                "Failed to heal membership org=%s user=%s",
-                org_id,
-                user_id,
-                exc_info=True,
-            )
-            continue
 
     return None
+
+
+def _heal_membership_candidate(
+    candidate: dict[str, Any],
+    user_id: str,
+    verified_email: str,
+    email_lower: str,
+    *,
+    raise_on_error: bool,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Try to heal one verified-email candidate; report whether it was decisive."""
+    members = candidate.get("members", [])
+    existing_uid_member = next((member for member in members if member.get("user_id") == user_id), None)
+    if existing_uid_member is not None:
+        uid_email = str(existing_uid_member.get("email", "")).strip().lower()
+        if uid_email == email_lower:
+            return True, get_org(str(candidate.get("org_id", "")))
+        return False, None
+
+    existing_member = next(
+        (
+            member
+            for member in members
+            if isinstance(member.get("email"), str) and member["email"].strip().lower() == email_lower
+        ),
+        None,
+    )
+    if existing_member is None:
+        return False, None
+
+    org_id = str(candidate.get("org_id", "")).strip()
+    if not org_id:
+        return False, None
+
+    role = str(existing_member.get("role", "member"))
+    try:
+        org = add_member(org_id, user_id, email=verified_email, role=role)
+        logger.info(
+            "Membership healed via verified email org=%s user=%s role=%s",
+            org_id,
+            user_id,
+            role,
+        )
+        return True, org
+    except ValueError:
+        return True, get_org(org_id)
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.warning(
+            "Failed to heal membership org=%s user=%s",
+            org_id,
+            user_id,
+            exc_info=True,
+        )
+        return False, None
 
 
 def _select_membership_org(
@@ -729,27 +777,32 @@ def list_orgs_for_user_strict(user_id: str) -> list[dict[str, Any]]:
     could silently skip org cleanup (e.g. account erasure).
 
     Raises:
-        Exception: any storage or network error from the underlying query.
+        OrganizationMembershipLookupError: the membership query failed.
     """
-    return _query_user_orgs(user_id)
+    return _query_user_orgs(user_id, strict=True)
 
 
-def _query_user_orgs(user_id: str) -> list[dict[str, Any]]:
+def _query_user_orgs(user_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
     """Execute the org-membership query and return normalised rows.
 
     Shared by :func:`list_orgs_for_user` and :func:`list_orgs_for_user_strict`.
-    Callers decide whether to catch or propagate exceptions.
+    Strict mode wraps query failures; row-normalisation errors remain unwrapped.
     """
     from treesight.storage.cosmos import query_items
 
-    results = query_items(
-        "orgs",
-        "SELECT c.org_id, c.name, c.created_at, c.members"
-        " FROM c WHERE c.doc_type = 'org'"
-        ' AND ARRAY_CONTAINS(c.members, {"user_id": @user_id}, true)',
-        # Note: Cosmos SQL requires quoted property names in object literals.
-        parameters=[{"name": "@user_id", "value": user_id}],
-    )
+    try:
+        results = query_items(
+            "orgs",
+            "SELECT c.org_id, c.name, c.created_at, c.members"
+            " FROM c WHERE c.doc_type = 'org'"
+            ' AND ARRAY_CONTAINS(c.members, {"user_id": @user_id}, true)',
+            # Note: Cosmos SQL requires quoted property names in object literals.
+            parameters=[{"name": "@user_id", "value": user_id}],
+        )
+    except Exception as exc:
+        if strict:
+            raise OrganizationMembershipLookupError("Organization membership lookup failed") from exc
+        raise
     # Extract role from members list; avoids the Cosmos subquery array-projection issue.
     # Copy each row before mutating so we don't disturb Cosmos SDK objects (or mock stores).
     output = []

@@ -222,8 +222,17 @@ class TestBillingPortal:
 
 @pytest.mark.usefixtures("empty_org_storage")
 class TestBillingStatus:
+    @pytest.fixture(autouse=True)
+    def _active_org_boundary(self):
+        org = {"org_id": "org-1", "members": [{"user_id": "test-user", "role": "owner"}]}
+        pool = {"org_id": "org-1", "available": 10, "reserved": 0, "completed": 0}
+        with (
+            patch("blueprints._helpers._resolve_active_org", return_value=org),
+            patch("treesight.billing.accounting.get_pool_status", return_value=pool),
+        ):
+            yield
+
     @patch("treesight.storage.cosmos.read_item", return_value=None)
-    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-1"})
     @patch(
         "treesight.billing.accounting.get_pool_status",
         return_value={
@@ -234,10 +243,10 @@ class TestBillingStatus:
             "available": 12,
         },
     )
-    def test_status_uses_org_pool_counters(self, _mock_pool, _mock_org, _mock_read):
+    def test_status_uses_org_pool_counters(self, _mock_pool, _mock_read):
         from blueprints.billing import billing_status
 
-        req = func.HttpRequest(method="GET", url="/api/billing/status", headers={"Origin": _ALLOWED_ORIGIN}, body=b"")
+        req = _make_req(method="GET", url="/api/billing/status")
         resp = billing_status(req)
         assert resp.status_code == 200
         data = json.loads(resp.get_body())
@@ -248,7 +257,7 @@ class TestBillingStatus:
     def test_free_user_status(self, _mock_read):
         from blueprints.billing import billing_status
 
-        req = func.HttpRequest(method="GET", url="/api/billing/status", headers={"Origin": _ALLOWED_ORIGIN}, body=b"")
+        req = _make_req(method="GET", url="/api/billing/status")
         resp = billing_status(req)
         assert resp.status_code == 200
         data = json.loads(resp.get_body())
@@ -403,6 +412,16 @@ class TestBillingStatus:
 @pytest.mark.usefixtures("empty_org_storage")
 class TestCosmosBillingAllowed:
     """Test tier emulation gate when user is allowlisted in Cosmos user record."""
+
+    @pytest.fixture(autouse=True)
+    def _active_org_boundary(self):
+        org = {"org_id": "org-1", "members": [{"user_id": "test-user", "role": "owner"}]}
+        pool = {"org_id": "org-1", "available": 10, "reserved": 0, "completed": 0}
+        with (
+            patch("blueprints._helpers._resolve_active_org", return_value=org),
+            patch("treesight.billing.accounting.get_pool_status", return_value=pool),
+        ):
+            yield
 
     @patch("treesight.storage.cosmos.upsert_item")
     @patch("treesight.storage.cosmos.read_item")
@@ -572,18 +591,9 @@ class TestBillingStatusResilience:
         """billing/status should return 200 with free-tier defaults, not 500."""
         from blueprints.billing import billing_status
 
-        req = func.HttpRequest(
-            method="GET",
-            url="/api/billing/status",
-            headers={"Origin": _ALLOWED_ORIGIN},
-            body=b"",
-        )
+        req = _make_req(method="GET", url="/api/billing/status")
         resp = billing_status(req)
-        assert resp.status_code == 200
-        data = json.loads(resp.get_body())
-        assert data["tier"] == "free"
-        assert data["runs_remaining"] >= 0
-        assert data["billing_gated"] is True
+        assert resp.status_code == 503
 
 
 # ---------------------------------------------------------------------------
@@ -597,19 +607,14 @@ class TestBillingPoolStatus:
         with patch("blueprints._helpers._resolve_active_org", return_value=None):
             yield
 
-    def test_anonymous_user_returns_no_org(self):
-        """Anonymous user (no org) should return no_org error."""
+    def test_no_membership_is_denied(self):
+        """An authenticated user without membership cannot read org quota."""
         from blueprints.billing import billing_pool_status
 
         req = _make_req(method="GET", url="/api/billing/pool-status")
 
-        with patch("treesight.security.orgs.get_user_org", return_value=None):
-            resp = billing_pool_status(req)
-
-        assert resp.status_code == 200
-        data = json.loads(resp.get_body())
-        assert data["error"] == "no_org"
-        assert data["pool"] is None
+        resp = billing_pool_status(req)
+        assert resp.status_code == 403
 
     def test_options_returns_204(self):
         """OPTIONS request should return 204 with CORS headers."""
@@ -627,7 +632,10 @@ class TestBillingPoolStatus:
 
         req = _make_req(method="GET", url="/api/billing/pool-status")
 
-        with patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-1"}):
+        with patch(
+            "blueprints._helpers._resolve_active_org",
+            return_value={"org_id": "org-1", "members": [{"user_id": "test-user", "role": "owner"}]},
+        ):
             with patch("treesight.billing.accounting.get_pool_status") as mock_get:
                 mock_get.return_value = {
                     "org_id": "org-1",
@@ -659,7 +667,10 @@ class TestBillingPoolStatus:
 
         from treesight.billing.accounting import OrgNotFoundError
 
-        with patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-deleted"}):
+        with patch(
+            "blueprints._helpers._resolve_active_org",
+            return_value={"org_id": "org-deleted", "members": [{"user_id": "test-user", "role": "owner"}]},
+        ):
             with patch(
                 "treesight.billing.accounting.get_pool_status",
                 side_effect=OrgNotFoundError("org not found"),

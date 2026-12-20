@@ -331,8 +331,10 @@ def test_eudr_billing_payload_matches_openapi_schema() -> None:
     }
     with (
         patch.dict(os.environ, {"REQUIRE_AUTH": ""}),
-        patch("blueprints._helpers._resolve_active_org", return_value=None),
-        patch("treesight.security.orgs.get_user_org", return_value=None),
+        patch(
+            "blueprints._helpers._resolve_active_org",
+            return_value={"org_id": "org-1", "members": [{"user_id": "test-user", "role": "owner"}]},
+        ),
         patch("treesight.security.eudr_billing.get_eudr_billing_status", return_value=expected),
     ):
         response = eudr_billing_status(

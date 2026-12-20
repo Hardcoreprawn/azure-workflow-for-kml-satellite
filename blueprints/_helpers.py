@@ -23,8 +23,12 @@ logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_FIELD_LEN = 2000
-OrgLookupPolicy = Literal["fail_closed", "best_effort"]
+OrgPolicy = Literal["required", "optional", "skip"]
 AuthEndpoint = Callable[..., func.HttpResponse]
+
+
+class OrgMembershipRequiredError(ValueError):
+    """Raised when a required organization policy resolves no membership."""
 
 
 def _track_req(
@@ -113,6 +117,12 @@ def error_response(
     )
 
 
+def auth_error_response(req: func.HttpRequest, exc: ValueError) -> func.HttpResponse:
+    """Map auth failures to 401, except missing required membership to 403."""
+    status = 403 if isinstance(exc, OrgMembershipRequiredError) else 401
+    return error_response(status, str(exc), req=req)
+
+
 def cors_headers(req: func.HttpRequest) -> dict[str, str]:
     """Build CORS response headers scoped to the request Origin."""
     origin = _cors_origin(req)
@@ -194,6 +204,21 @@ def _resolve_active_org(
     )
 
 
+def _resolve_org_for_policy(
+    req: func.HttpRequest,
+    user_id: str,
+    claims: dict[str, Any],
+    policy: OrgPolicy,
+) -> dict[str, Any] | None:
+    """Apply the shared skip/optional/required organization lookup policy."""
+    if policy == "skip":
+        return None
+    active_org = _resolve_active_org(req, user_id, claims, raise_on_error=True)
+    if policy == "required" and active_org is None:
+        raise OrgMembershipRequiredError("Organisation membership required")
+    return active_org
+
+
 def _invoke_endpoint_with_auth(
     fn: Any,
     req: func.HttpRequest,
@@ -211,21 +236,19 @@ def _invoke_endpoint_with_auth(
 
 
 @overload
-def require_auth(fn: AuthEndpoint, *, org_lookup: OrgLookupPolicy = "fail_closed") -> AuthEndpoint:
+def require_auth(fn: AuthEndpoint, *, policy: OrgPolicy) -> AuthEndpoint:
     raise NotImplementedError
 
 
 @overload
-def require_auth(
-    fn: None = None, *, org_lookup: OrgLookupPolicy = "fail_closed"
-) -> Callable[[AuthEndpoint], AuthEndpoint]:
+def require_auth(fn: None = None, *, policy: OrgPolicy) -> Callable[[AuthEndpoint], AuthEndpoint]:
     raise NotImplementedError
 
 
 def require_auth(
     fn: AuthEndpoint | None = None,
     *,
-    org_lookup: OrgLookupPolicy = "fail_closed",
+    policy: OrgPolicy,
 ) -> AuthEndpoint | Callable[[AuthEndpoint], AuthEndpoint]:
     """Decorator that validates bearer JWT auth on the request.
 
@@ -236,15 +259,15 @@ def require_auth(
         auth_claims  — verified bearer JWT claims
         user_id      — stable user identifier (<tid>:<oid>)
 
-    Org lookup failures return 503 by default, independent of handler shape.
-    Explicit best_effort policy permits no-org operation on lookup failure,
-    never legacy fallback after a failed membership read. Neither policy
-    requires membership when lookup genuinely succeeds with no org.
+    ``required`` and ``optional`` perform a strict active-organization lookup;
+    lookup failures return 503. ``required`` also rejects a successful lookup
+    with no membership, while ``optional`` permits it. ``skip`` never resolves
+    an organization.
     """
-    if org_lookup not in ("fail_closed", "best_effort"):
-        raise ValueError("Invalid organisation lookup policy")
+    if policy not in ("required", "optional", "skip"):
+        raise ValueError("Invalid organisation policy")
     if fn is None:
-        return partial(require_auth, org_lookup=org_lookup)
+        return partial(require_auth, policy=policy)
 
     accepts_active_org = "active_org" in inspect.signature(fn).parameters
 
@@ -265,7 +288,9 @@ def require_auth(
             uid = get_user_id_from_bearer_claims(claims)
             logger.info("auth_path=bearer")
             try:
-                active_org = _resolve_active_org(req, uid, claims, raise_on_error=org_lookup == "fail_closed")
+                active_org = _resolve_org_for_policy(req, uid, claims, policy)
+            except OrgMembershipRequiredError as exc:
+                return error_response(403, str(exc), req=req)
             except Exception:
                 logger.exception("Active organisation lookup unavailable")
                 return error_response(503, "Organisation lookup unavailable", req=req)
@@ -280,7 +305,7 @@ def require_auth(
             _track_req(req, resp, uid, _t0)
             return resp
 
-        if os.environ.get("REQUIRE_AUTH", "").lower() not in ("true", "1", "yes"):
+        if policy == "skip" and os.environ.get("REQUIRE_AUTH", "").lower() not in ("true", "1", "yes"):
             resp = _invoke_endpoint_with_auth(
                 fn,
                 req,
@@ -301,39 +326,30 @@ def require_auth(
     return wrapper
 
 
-@overload
-def check_auth(req: func.HttpRequest, *, include_active_org: Literal[False] = False) -> tuple[dict, str]:
-    """Overload: returns (claims, user_id) when active org is not requested."""
-
-
-@overload
-def check_auth(req: func.HttpRequest, *, include_active_org: Literal[True]) -> tuple[dict, str, dict[str, Any] | None]:
-    """Overload: returns (claims, user_id, active_org) when requested."""
-
-
 def check_auth(
     req: func.HttpRequest,
     *,
-    include_active_org: bool = False,
-) -> tuple[dict, str] | tuple[dict, str, dict[str, Any] | None]:
-    """Parse bearer JWT, return (claims, user_id).
+    org_policy: OrgPolicy,
+) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
+    """Parse bearer JWT and return (claims, user_id, active_org).
 
-    Returns ({}, "anonymous") when no principal header is present and
-    REQUIRE_AUTH is not set.
-    Raises ValueError with a user-safe message on auth failure.
+    Returns ({}, "anonymous", None) when no principal header is present and
+    REQUIRE_AUTH is not set. A required policy with no membership raises
+    ``OrgMembershipRequiredError``; token failures raise ``ValueError`` and
+    org lookup failures propagate for the caller to map to 503. Every caller
+    must choose an organization policy explicitly; ``skip`` returns no org.
     """
+    if org_policy not in ("required", "optional", "skip"):
+        raise ValueError("Invalid organisation policy")
     claims = _resolve_bearer_claims(req)
     if claims:
         uid = get_user_id_from_bearer_claims(claims)
         logger.info("auth_path=bearer")
-        if include_active_org:
-            return claims, uid, _resolve_active_org(req, uid, claims, raise_on_error=True)
-        return claims, uid
+        active_org = _resolve_org_for_policy(req, uid, claims, org_policy)
+        return claims, uid, active_org
 
     if os.environ.get("REQUIRE_AUTH", "").lower() not in ("true", "1", "yes"):
-        if include_active_org:
-            return {}, "anonymous", None
-        return {}, "anonymous"
+        return {}, "anonymous", None
     raise ValueError("Authentication required")
 
 
@@ -449,9 +465,9 @@ async def fetch_enrichment_manifest(
     extracting the manifest path.
     """
     try:
-        _, caller_user_id, active_org = check_auth(req, include_active_org=True)
+        _, caller_user_id, active_org = check_auth(req, org_policy="required")
     except ValueError as exc:
-        return None, error_response(401, str(exc), req=req)
+        return None, auth_error_response(req, exc)
     except Exception:
         return None, error_response(503, "Organisation lookup unavailable", req=req)
     if caller_user_id == "anonymous":

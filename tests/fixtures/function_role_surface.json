@@ -958,8 +958,24 @@
         "methods": [
           "GET",
           "POST",
-          "PATCH",
           "OPTIONS"
+        ],
+        "name": "req",
+        "route": "org",
+        "type": "httpTrigger"
+      },
+      {
+        "direction": "OUT",
+        "name": "$return",
+        "type": "http"
+      }
+    ],
+    "org_update_endpoint": [
+      {
+        "authLevel": "ANONYMOUS",
+        "direction": "IN",
+        "methods": [
+          "PATCH"
         ],
         "name": "req",
         "route": "org",

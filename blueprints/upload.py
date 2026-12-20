@@ -32,7 +32,6 @@ from treesight.billing.accounting import (
 )
 from treesight.config import STORAGE_ACCOUNT_NAME, STORAGE_CONNECTION_STRING
 from treesight.constants import DEFAULT_INPUT_CONTAINER, DEFAULT_PROVIDER, SAS_TOKEN_EXPIRY_MINUTES
-from treesight.security.orgs import create_org, get_user_org
 from treesight.security.redact import redact_user_id as _redact
 from treesight.storage import cosmos as _cosmos_mod
 from treesight.storage.client import get_blob_service_client
@@ -169,39 +168,6 @@ def _resolve_provider(body: dict, submission_context: dict) -> str:
     if isinstance(top_level, str) and top_level.strip():
         return top_level.strip()[:80]
     return submission_context.get("provider_name", DEFAULT_PROVIDER)
-
-
-def _personal_org_id(user_id: str) -> str:
-    """Return deterministic org id for a user's auto-created personal org."""
-    return f"personal-{user_id.replace('/', '_')}"
-
-
-def _create_org_with_retry(
-    user_id: str,
-    org_name: str,
-    email: str,
-    *,
-    org_id: str | None = None,
-) -> dict:
-    """Call create_org with one retry on transient Cosmos failures."""
-    import time
-
-    last_exc: Exception | None = None
-    for attempt in range(2):
-        try:
-            return create_org(user_id, name=org_name, email=email, org_id=org_id)
-        except Exception as exc:
-            last_exc = exc
-            logger.warning(
-                "create_org attempt %d failed for user=%s: %s: %s",
-                attempt + 1,
-                _redact(user_id),
-                type(exc).__name__,
-                exc,
-            )
-            if attempt == 0:
-                time.sleep(0.5)
-    raise last_exc  # type: ignore[misc]
 
 
 def _build_ticket(body: dict, user_id: str, submission_context: dict, org_id: str = "") -> dict:
@@ -341,91 +307,21 @@ def _release_reservation(*, org_id: str, instance_id: str, status: FinalizeStatu
     finalize_run(org_id=org_id, instance_id=instance_id, status=status)
 
 
-def _resolve_user_org_from_auth(
-    req: func.HttpRequest,
-    user_id: str,
-    active_org: dict | None,
-) -> tuple[dict | None, func.HttpResponse | None]:
-    requested_org_id = _requested_org_id(req) or ""
-    if requested_org_id and not active_org:
-        return None, error_response(403, "Selected organisation is not accessible", req=req)
-
-    try:
-        return active_org or get_user_org(user_id), None
-    except Exception:
-        logger.exception(
-            "Failed to resolve org for run reservation",
-            extra={"user_id": _redact(user_id)},
-        )
-        return None, error_response(
-            503,
-            "Unable to reserve runs right now. Please retry shortly.",
-            req=req,
-        )
-
-
 def _ensure_user_org(
     req: func.HttpRequest,
     user_id: str,
     active_org: dict | None,
 ) -> tuple[dict | None, func.HttpResponse | None]:
-    """Resolve or auto-create a personal org for the user.
-
-    Combines :func:`_resolve_user_org_from_auth` with auto-creation so the
-    route only needs a single injected callable.  Returns ``(org, None)`` on
-    success or ``(None, error_response)`` on failure.
-    """
-    user_org, org_resolution_err = _resolve_user_org_from_auth(req, user_id, active_org)
-    if org_resolution_err:
-        return None, org_resolution_err
-
-    if user_org:
-        return user_org, None
-
-    # Auto-create a personal org so existing users aren't blocked.
-    try:
-        from treesight.security.users import get_user
-
-        user_doc = get_user(user_id) or {}
-        email = user_doc.get("email", "")
-        display_name = user_doc.get("display_name", "")
-        org_name = f"{display_name}'s Organisation" if display_name else "My Organisation"
-        new_org = _create_org_with_retry(
-            user_id,
-            org_name,
-            email,
-            org_id=_personal_org_id(user_id),
-        )
-        # Re-read to handle concurrent submissions: if a racing request already
-        # stamped a different org on the user record, adopt that org rather than
-        # the one we just created (avoids split reservations).
-        # Fall back to new_org if the membership query lags the write — Cosmos
-        # cross-partition queries can briefly trail a direct upsert, causing
-        # get_user_org's slow path to return None even though the org exists.
-        user_org = get_user_org(user_id) or new_org
-        if not user_org:
-            logger.error(
-                "Auto-created org for user=%s but association was not persisted",
-                _redact(user_id),
-            )
-            return None, error_response(
-                503,
-                "Unable to set up your organisation. Please try again or contact support.",
-                req=req,
-            )
-        logger.info(
-            "Auto-created personal org for user=%s org_id=%s",
-            _redact(user_id),
-            user_org["org_id"],
-        )
-        return user_org, None
-    except Exception:
-        logger.exception("Failed to auto-create org for user=%s", _redact(user_id))
-        return None, error_response(
-            503,
-            "Unable to set up your organisation. Please try again or contact support.",
-            req=req,
-        )
+    del user_id
+    requested_org_id = _requested_org_id(req) or ""
+    if not active_org:
+        return None, error_response(403, "Organisation membership required", req=req)
+    org_id = str(active_org.get("org_id", "")).strip()
+    if not org_id:
+        return None, error_response(503, "Organisation lookup unavailable", req=req)
+    if requested_org_id and requested_org_id != org_id:
+        return None, error_response(403, "Selected organisation is not accessible", req=req)
+    return active_org, None
 
 
 def _build_run_record(
@@ -461,7 +357,7 @@ def _build_run_record(
 
 
 @bp.route(route="upload/token", methods=["POST", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
+@require_auth(policy="required")
 def upload_token(
     req: func.HttpRequest,
     *,
@@ -521,7 +417,7 @@ def upload_token(
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="required")
 def upload_status(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Poll the status of a pipeline submission from Cosmos."""
     if not user_id:

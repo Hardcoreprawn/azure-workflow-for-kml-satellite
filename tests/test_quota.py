@@ -129,7 +129,6 @@ class TestOrgPooledReaders:
         assert fields["billing_type"] == "included"
         assert fields["overage_unit_price"] is None
 
-    @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-1"})
     @patch("treesight.storage.cosmos.read_item", return_value=None)
     @patch(
         "treesight.billing.accounting.get_pool_status",
@@ -141,9 +140,9 @@ class TestOrgPooledReaders:
             "available": 22,
         },
     )
-    def test_billing_status_payload_reads_org_pool_usage(self, _mock_pool, _mock_read, _mock_org):
+    def test_billing_status_payload_reads_org_pool_usage(self, _mock_pool, _mock_read):
         from blueprints.billing import _billing_status_payload
 
-        payload = _billing_status_payload("user-1")
+        payload = _billing_status_payload("user-1", {"org_id": "org-1"})
         assert payload["runs_used"] == 18
         assert payload["runs_remaining"] == 22

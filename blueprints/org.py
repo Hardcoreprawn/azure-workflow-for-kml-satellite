@@ -39,26 +39,41 @@ def _require_org_owner(user_id: str, org_id: str) -> tuple[dict[str, Any] | None
 
 @bp.route(
     route="org",
-    methods=["GET", "POST", "PATCH", "OPTIONS"],
+    methods=["GET", "POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
-def org_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
-    """Org CRUD: GET (my org), POST (create), PATCH (rename)."""
+@require_auth(policy="optional")
+def org_endpoint(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
+    """Org discovery/setup: GET the active org or POST to create one."""
     del auth_claims  # unused
     if req.method == "GET":
-        return _get_org(req, user_id)
+        return _get_org(req, active_org)
     if req.method == "POST":
-        return _create_org(req, user_id)
-    if req.method == "PATCH":
-        return _update_org(req, user_id)
+        return _create_org(req, user_id, active_org)
     return error_response(405, "Method not allowed", req=req)
 
 
-def _get_org(req: func.HttpRequest, user_id: str) -> func.HttpResponse:
-    from treesight.security.orgs import get_user_org
+@bp.route(route="org", methods=["PATCH"], auth_level=func.AuthLevel.ANONYMOUS)
+@require_auth(policy="required")
+def org_update_endpoint(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
+    """Rename an organization after required membership resolution."""
+    del auth_claims  # unused
+    return _update_org(req, user_id, active_org)
 
-    org = get_user_org(user_id)
+
+def _get_org(req: func.HttpRequest, org: dict[str, Any] | None) -> func.HttpResponse:
     if not org:
         return func.HttpResponse(
             json.dumps({"org": None}),
@@ -73,12 +88,11 @@ def _get_org(req: func.HttpRequest, user_id: str) -> func.HttpResponse:
     )
 
 
-def _create_org(req: func.HttpRequest, user_id: str) -> func.HttpResponse:
-    from treesight.security.orgs import create_org, get_user_org
+def _create_org(req: func.HttpRequest, user_id: str, existing: dict[str, Any] | None) -> func.HttpResponse:
+    from treesight.security.orgs import create_org
     from treesight.security.users import get_user
 
     # Check user doesn't already have an org
-    existing = get_user_org(user_id)
     if existing:
         return error_response(409, "You already belong to an organisation", req=req)
 
@@ -100,21 +114,16 @@ def _create_org(req: func.HttpRequest, user_id: str) -> func.HttpResponse:
     )
 
 
-def _update_org(req: func.HttpRequest, user_id: str) -> func.HttpResponse:
-    from treesight.security.orgs import get_user_org, update_org_name
-    from treesight.security.users import get_user
+def _update_org(req: func.HttpRequest, user_id: str, org: dict[str, Any] | None) -> func.HttpResponse:
+    from treesight.security.orgs import update_org_name
 
-    user = get_user(user_id)
-    org_id = user.get("org_id") if user else None
-    if not org_id:
-        return error_response(404, "You do not belong to an organisation", req=req)
-
-    # Owner check
-    org = get_user_org(user_id)
     if not org:
-        return error_response(404, "Organisation not found", req=req)
+        return error_response(403, "Organisation membership required", req=req)
+    org_id = str(org.get("org_id", "")).strip()
+    if not org_id:
+        return error_response(503, "Organisation not found", req=req)
     members = org.get("members", [])
-    me = next((m for m in members if m["user_id"] == user_id), None)
+    me = next((m for m in members if isinstance(m, dict) and m.get("user_id") == user_id), None)
     if not me or me.get("role") != "owner":
         return error_response(403, "Only owners can rename the organisation", req=req)
 
@@ -140,24 +149,24 @@ def _update_org(req: func.HttpRequest, user_id: str) -> func.HttpResponse:
 
 
 @bp.route(route="org/invite", methods=["POST", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
-def org_invite(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def org_invite(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
     """POST /api/org/invite — owner invites a member by email."""
     del auth_claims  # unused
-    from treesight.security.orgs import create_invite, get_user_org
-    from treesight.security.users import get_user
+    from treesight.security.orgs import create_invite
 
-    user = get_user(user_id)
-    if not user:
-        return error_response(404, "User not found", req=req)
-    org_id = user.get("org_id")
-    if not org_id:
-        return error_response(404, "You do not belong to an organisation", req=req)
-
-    # Read ownership from the org document — user doc org_role can be stale.
-    org = get_user_org(user_id)
+    org = active_org
     if not org:
-        return error_response(404, "Organisation not found", req=req)
+        return error_response(403, "Organisation membership required", req=req)
+    org_id = str(org.get("org_id", "")).strip()
+    if not org_id:
+        return error_response(503, "Organisation not found", req=req)
     _members = org.get("members", [])
     _me = next((m for m in _members if m["user_id"] == user_id), None)
     if not _me or _me.get("role") != "owner":
@@ -185,17 +194,21 @@ def org_invite(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> fun
 
 
 @bp.route(route="org/members", methods=["GET", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
-def org_members_list(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def org_members_list(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
     """GET /api/org/members — list org members."""
     del auth_claims  # unused
     from treesight.security.orgs import list_members
-    from treesight.security.users import get_user
 
-    user = get_user(user_id)
-    org_id = user.get("org_id") if user else None
+    org_id = str((active_org or {}).get("org_id", "")).strip()
     if not org_id:
-        return error_response(404, "You do not belong to an organisation", req=req)
+        return error_response(403, "Organisation membership required", req=req)
 
     members = list_members(org_id)
     return func.HttpResponse(
@@ -213,30 +226,28 @@ def org_members_list(req: func.HttpRequest, *, auth_claims: dict, user_id: str) 
     methods=["DELETE", "PATCH", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
-def org_member_manage(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def org_member_manage(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
     """DELETE (remove) or PATCH (change role) a member."""
     del auth_claims  # unused
     member_id = req.route_params.get("member_id", "")
     if not member_id:
         return error_response(400, "member_id is required", req=req)
 
-    from treesight.security.users import get_user
-
-    user = get_user(user_id)
-    if not user:
-        return error_response(404, "You do not belong to an organisation", req=req)
-    org_id = user.get("org_id")
+    org = active_org
+    if org is None:
+        return error_response(403, "Organisation membership required", req=req)
+    org_id = str(org.get("org_id", "")).strip()
     if not org_id:
-        return error_response(404, "You do not belong to an organisation", req=req)
-    # Read ownership from the org document — user doc org_role can be stale.
-    from treesight.security.orgs import get_org
-
-    _org = get_org(org_id)
-    if not _org:
-        return error_response(404, "Organisation not found", req=req)
-    _members = _org.get("members", [])
-    _me = next((m for m in _members if m["user_id"] == user_id), None)
+        return error_response(403, "Organisation membership required", req=req)
+    _members = org.get("members", [])
+    _me = next((m for m in _members if isinstance(m, dict) and m.get("user_id") == user_id), None)
     if not _me or _me.get("role") != "owner":
         return error_response(403, "Only owners can manage members", req=req)
 
@@ -291,25 +302,26 @@ def _change_role(req: func.HttpRequest, org_id: str, member_id: str) -> func.Htt
 
 
 @bp.route(route="org/invites", methods=["GET", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
-def org_invites_list(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def org_invites_list(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
     """GET /api/org/invites — list pending invitations for the org."""
     del auth_claims  # unused
     from treesight.security.orgs import list_pending_invites
-    from treesight.security.users import get_user
 
-    user = get_user(user_id)
-    org_id = user.get("org_id") if user else None
+    org = active_org
+    if org is None:
+        return error_response(403, "Organisation membership required", req=req)
+    org_id = str(org.get("org_id", "")).strip()
     if not org_id:
-        return error_response(404, "You do not belong to an organisation", req=req)
-
-    from treesight.security.orgs import get_org
-
-    _org = get_org(org_id)
-    if not _org:
-        return error_response(404, "Organisation not found", req=req)
-    _members = _org.get("members", [])
-    _me = next((m for m in _members if m["user_id"] == user_id), None)
+        return error_response(403, "Organisation membership required", req=req)
+    _members = org.get("members", [])
+    _me = next((m for m in _members if isinstance(m, dict) and m.get("user_id") == user_id), None)
     if not _me or _me.get("role") != "owner":
         return error_response(403, "Only owners can view pending invitations", req=req)
 
@@ -331,8 +343,14 @@ def org_invites_list(req: func.HttpRequest, *, auth_claims: dict, user_id: str) 
     methods=["PATCH", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
-def org_invite_revoke(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def org_invite_revoke(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict[str, Any] | None = None,
+) -> func.HttpResponse:
     """PATCH /api/org/invites/{email}/revoke — revoke a pending invitation."""
     del auth_claims  # unused
     email = req.route_params.get("email", "")
@@ -340,21 +358,15 @@ def org_invite_revoke(req: func.HttpRequest, *, auth_claims: dict, user_id: str)
         return error_response(400, "email is required", req=req)
 
     from treesight.security.orgs import revoke_invite
-    from treesight.security.users import get_user
 
-    user = get_user(user_id)
-    org_id = user.get("org_id") if user else None
+    org = active_org
+    if org is None:
+        return error_response(403, "Organisation membership required", req=req)
+    org_id = str(org.get("org_id", "")).strip()
     if not org_id:
-        return error_response(404, "You do not belong to an organisation", req=req)
-
-    # Read ownership from the org document — user doc org_role can be stale.
-    from treesight.security.orgs import get_org
-
-    _org = get_org(org_id)
-    if not _org:
-        return error_response(404, "Organisation not found", req=req)
-    _members = _org.get("members", [])
-    _me = next((m for m in _members if m["user_id"] == user_id), None)
+        return error_response(403, "Organisation membership required", req=req)
+    _members = org.get("members", [])
+    _me = next((m for m in _members if isinstance(m, dict) and m.get("user_id") == user_id), None)
     if not _me or _me.get("role") != "owner":
         return error_response(403, "Only owners can revoke invitations", req=req)
 
@@ -378,7 +390,7 @@ def org_invite_revoke(req: func.HttpRequest, *, auth_claims: dict, user_id: str)
     methods=["POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="optional")
 def org_invite_accept(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """POST /api/org/invites/{token}/accept — accept an invitation by token."""
     del auth_claims  # unused

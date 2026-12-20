@@ -251,9 +251,10 @@ class TestCheckAuth:
             import os
 
             os.environ.pop("REQUIRE_AUTH", None)
-            claims, user_id = check_auth(mock_req)
+            claims, user_id, active_org = check_auth(mock_req, org_policy="skip")
             assert claims == {}
             assert user_id == "anonymous"
+            assert active_org is None
 
     def test_raises_when_no_header_and_auth_required(self):
         from blueprints._helpers import check_auth
@@ -263,7 +264,7 @@ class TestCheckAuth:
 
         with patch.dict("os.environ", {"REQUIRE_AUTH": "1"}):
             with pytest.raises(ValueError, match="Authentication required"):
-                check_auth(mock_req)
+                check_auth(mock_req, org_policy="skip")
 
     def test_accepts_valid_bearer_token(self):
         """check_auth accepts bearer JWT when verification succeeds (#709)."""
@@ -276,10 +277,11 @@ class TestCheckAuth:
 
         with patch("blueprints._helpers.verify_bearer_token") as verify:
             verify.return_value = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
-            claims, user_id = check_auth(mock_req)
+            claims, user_id, active_org = check_auth(mock_req, org_policy="skip")
 
         assert claims["oid"] == "object-id"
         assert user_id == "tenant-id:object-id"
+        assert active_org is None
 
     def test_rejects_invalid_bearer_token(self):
         """check_auth rejects invalid bearer JWT with a user-safe message (#709)."""
@@ -293,7 +295,7 @@ class TestCheckAuth:
         with patch("blueprints._helpers.verify_bearer_token") as verify:
             verify.side_effect = ValueError("Invalid bearer token")
             with pytest.raises(ValueError, match="Invalid bearer token"):
-                check_auth(mock_req)
+                check_auth(mock_req, org_policy="skip")
 
     def test_returns_active_org_when_requested(self):
         from blueprints._helpers import check_auth
@@ -309,7 +311,7 @@ class TestCheckAuth:
         ):
             verify.return_value = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
             resolve_org.return_value = {"org_id": "org-b"}
-            claims, user_id, active_org = check_auth(mock_req, include_active_org=True)
+            claims, user_id, active_org = check_auth(mock_req, org_policy="optional")
 
         assert claims["oid"] == "object-id"
         assert user_id == "tenant-id:object-id"
@@ -317,6 +319,53 @@ class TestCheckAuth:
         resolve_org.assert_called_once_with(
             "tenant-id:object-id", requested_org_id="org-b", verified_email="", raise_on_error=True
         )
+
+    def test_required_org_policy_rejects_successful_empty_membership(self):
+        from blueprints._helpers import OrgMembershipRequiredError, check_auth
+
+        mock_req = MagicMock()
+        mock_req.headers = {"Authorization": "Bearer valid.jwt.token"}
+        mock_req.params = {}
+        claims = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
+
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value=claims),
+            patch("blueprints._helpers._resolve_active_org", return_value=None) as resolve_org,
+            pytest.raises(OrgMembershipRequiredError, match="Organisation membership required"),
+        ):
+            check_auth(mock_req, org_policy="required")
+
+        resolve_org.assert_called_once_with(mock_req, "tenant-id:object-id", claims, raise_on_error=True)
+
+    def test_required_org_policy_propagates_membership_lookup_failure(self):
+        from blueprints._helpers import check_auth
+
+        mock_req = MagicMock()
+        mock_req.headers = {"Authorization": "Bearer valid.jwt.token"}
+        claims = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
+
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value=claims),
+            patch("blueprints._helpers._resolve_active_org", side_effect=RuntimeError("membership unavailable")),
+            pytest.raises(RuntimeError, match="membership unavailable"),
+        ):
+            check_auth(mock_req, org_policy="required")
+
+    def test_skip_org_policy_does_not_resolve_membership(self):
+        from blueprints._helpers import check_auth
+
+        mock_req = MagicMock()
+        mock_req.headers = {"Authorization": "Bearer valid.jwt.token"}
+        claims = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
+
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value=claims),
+            patch("blueprints._helpers._resolve_active_org") as resolve_org,
+        ):
+            result = check_auth(mock_req, org_policy="skip")
+
+        assert result == (claims, "tenant-id:object-id", None)
+        resolve_org.assert_not_called()
 
     def test_rejects_test_principal_when_auth_required(self):
         from blueprints._helpers import check_auth
@@ -329,7 +378,7 @@ class TestCheckAuth:
 
         with patch.dict("os.environ", {"CANOPEX_TEST_MODE": "1", "REQUIRE_AUTH": "1"}):
             with pytest.raises(ValueError, match="Authentication required"):
-                check_auth(mock_req)
+                check_auth(mock_req, org_policy="skip")
 
     def test_accepts_test_principal_via_allow_test_principal_without_test_mode(self):
         """CANOPEX_ALLOW_TEST_PRINCIPAL accepts X-MS-CLIENT-PRINCIPAL independently of
@@ -348,10 +397,11 @@ class TestCheckAuth:
 
             os.environ.pop("CANOPEX_TEST_MODE", None)
             os.environ.pop("REQUIRE_AUTH", None)
-            claims, user_id = check_auth(mock_req)
+            claims, user_id, active_org = check_auth(mock_req, org_policy="skip")
 
         assert user_id == "real-acquisition-runner"
         assert claims["auth_path"] == "test_principal"
+        assert active_org is None
 
     def test_ignores_test_principal_when_neither_flag_set(self):
         """Without CANOPEX_TEST_MODE or CANOPEX_ALLOW_TEST_PRINCIPAL, the
@@ -370,10 +420,11 @@ class TestCheckAuth:
             os.environ.pop("CANOPEX_TEST_MODE", None)
             os.environ.pop("CANOPEX_ALLOW_TEST_PRINCIPAL", None)
             os.environ.pop("REQUIRE_AUTH", None)
-            claims, user_id = check_auth(mock_req)
+            claims, user_id, active_org = check_auth(mock_req, org_policy="skip")
 
         assert user_id == "anonymous"
         assert claims == {}
+        assert active_org is None
 
 
 # ---------------------------------------------------------------------------
@@ -382,12 +433,118 @@ class TestCheckAuth:
 
 
 class TestRequireAuth:
+    def test_skip_policy_does_not_resolve_active_org(self):
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+
+        handler = MagicMock(return_value=func.HttpResponse("OK"))
+
+        def endpoint(req, *, auth_claims, user_id, active_org=None):
+            return handler(req, active_org=active_org)
+
+        req = func.HttpRequest(
+            method="GET",
+            url="https://example.test/api/profile",
+            headers={"Authorization": "Bearer valid.jwt.token"},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch(
+                "blueprints._helpers._resolve_active_org",
+                side_effect=AssertionError("unexpected org lookup"),
+            ) as resolve,
+        ):
+            response = require_auth(policy="skip")(endpoint)(req)
+
+        assert response.status_code == 200
+        handler.assert_called_once_with(req, active_org=None)
+        resolve.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("policy", "expected_status", "expected_calls"), [("required", 403, 0), ("optional", 200, 1)]
+    )
+    def test_membership_policy_distinguishes_empty_membership(self, policy, expected_status, expected_calls):
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+
+        handler = MagicMock(return_value=func.HttpResponse("OK"))
+
+        def endpoint(req, *, auth_claims, user_id, active_org=None):
+            return handler(req, active_org=active_org)
+
+        req = func.HttpRequest(
+            method="GET",
+            url="https://example.test/api/org",
+            headers={"Authorization": "Bearer valid.jwt.token"},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("blueprints._helpers._resolve_active_org", return_value=None) as resolve,
+        ):
+            response = require_auth(policy=policy)(endpoint)(req)
+
+        assert response.status_code == expected_status
+        assert resolve.call_args.kwargs["raise_on_error"] is True
+        assert handler.call_count == expected_calls
+        if expected_calls:
+            handler.assert_called_once_with(req, active_org=None)
+
+    @pytest.mark.parametrize("policy", ["required", "optional"])
+    def test_membership_lookup_failure_returns_503_for_lookup_policies(self, policy):
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+
+        handler = MagicMock(return_value=func.HttpResponse("OK"))
+
+        def endpoint(req, *, auth_claims, user_id):
+            return handler(req)
+
+        req = func.HttpRequest(
+            method="GET",
+            url="https://example.test/api/org",
+            headers={"Authorization": "Bearer valid.jwt.token"},
+            body=b"",
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("blueprints._helpers._resolve_active_org", side_effect=RuntimeError("membership unavailable")),
+        ):
+            response = require_auth(policy=policy)(endpoint)(req)
+
+        assert response.status_code == 503
+        assert json.loads(response.get_body()) == {"error": "Organisation lookup unavailable"}
+        handler.assert_not_called()
+
+    @pytest.mark.parametrize("policy", ["required", "optional"])
+    def test_lookup_policies_require_an_authenticated_principal(self, policy):
+        import azure.functions as func
+
+        from blueprints._helpers import require_auth
+
+        handler = MagicMock(return_value=func.HttpResponse("OK"))
+
+        def endpoint(req, *, auth_claims, user_id):
+            return handler(req)
+
+        req = func.HttpRequest(method="GET", url="https://example.test/api/org", headers={}, body=b"")
+        with (
+            patch.dict("os.environ", {"REQUIRE_AUTH": ""}),
+            patch("blueprints._helpers._resolve_active_org") as resolve,
+        ):
+            response = require_auth(policy=policy)(endpoint)(req)
+
+        assert response.status_code == 401
+        handler.assert_not_called()
+        resolve.assert_not_called()
+
     @pytest.mark.parametrize("accepts_active_org", [False, True])
     @pytest.mark.parametrize("requested_org", ["", "org-stale"])
-    @pytest.mark.parametrize("explicit_policy", [False, True])
-    def test_membership_failure_is_fail_closed_for_both_handler_shapes(
-        self, accepts_active_org, requested_org, explicit_policy
-    ):
+    def test_membership_failure_is_fail_closed_for_both_handler_shapes(self, accepts_active_org, requested_org):
         import azure.functions as func
 
         from blueprints._helpers import require_auth
@@ -417,7 +574,7 @@ class TestRequireAuth:
             patch("treesight.security.orgs.get_org", return_value={"org_id": "org-stale"}) as get_org,
             patch("treesight.security.orgs._heal_membership_from_verified_email") as heal,
         ):
-            wrapped = require_auth(org_lookup="fail_closed")(endpoint) if explicit_policy else require_auth(endpoint)
+            wrapped = require_auth(policy="required")(endpoint)
             response = wrapped(req)
 
         assert response.status_code == 503
@@ -426,43 +583,6 @@ class TestRequireAuth:
         handler.assert_not_called()
         read.assert_not_called()
         get_org.assert_not_called()
-        heal.assert_not_called()
-
-    @pytest.mark.parametrize("accepts_active_org", [False, True])
-    def test_explicit_best_effort_never_falls_back_after_membership_failure(self, accepts_active_org):
-        import azure.functions as func
-
-        from blueprints._helpers import require_auth
-
-        handler = MagicMock(return_value=func.HttpResponse("OK"))
-        if accepts_active_org:
-
-            def endpoint(req, *, auth_claims, user_id, active_org=None):
-                return handler(req, active_org=active_org)
-        else:
-
-            def endpoint(req, *, auth_claims, user_id):
-                return handler(req)
-
-        req = func.HttpRequest(
-            method="GET",
-            url="https://example.test/api/test",
-            headers={"Authorization": "Bearer " + "valid.jwt.token"},
-            body=b"",
-        )
-        with (
-            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
-            patch("treesight.storage.cosmos.query_items", side_effect=RuntimeError("membership unavailable")),
-            patch("treesight.storage.cosmos.read_item") as read,
-            patch("treesight.security.orgs._heal_membership_from_verified_email") as heal,
-        ):
-            response = require_auth(org_lookup="best_effort")(endpoint)(req)
-
-        assert response.status_code == 200
-        handler.assert_called_once()
-        if accepts_active_org:
-            assert handler.call_args.kwargs == {"active_org": None}
-        read.assert_not_called()
         heal.assert_not_called()
 
     @pytest.mark.parametrize("route", ["org", "eudr/usage"])
@@ -515,7 +635,7 @@ class TestRequireAuth:
             def endpoint(req, *, auth_claims, user_id):
                 return func.HttpResponse("OK")
 
-        wrapped = require_auth(org_lookup="fail_closed")(endpoint)
+        wrapped = require_auth(policy="optional")(endpoint)
         req = func.HttpRequest(
             method="GET",
             url="https://example.test/api/test",
@@ -539,7 +659,7 @@ class TestRequireAuth:
     def test_passes_through_when_no_header_and_auth_not_required(self):
         from blueprints._helpers import require_auth
 
-        @require_auth
+        @require_auth(policy="skip")
         def my_endpoint(req, auth_claims=None, user_id=None):
             import azure.functions as func
 
@@ -560,7 +680,7 @@ class TestRequireAuth:
     def test_returns_401_when_no_header_and_auth_required(self):
         from blueprints._helpers import require_auth
 
-        @require_auth
+        @require_auth(policy="skip")
         def my_endpoint(req, auth_claims=None, user_id=None):
             import azure.functions as func
 
@@ -577,7 +697,7 @@ class TestRequireAuth:
     def test_handles_options_preflight(self):
         from blueprints._helpers import require_auth
 
-        @require_auth
+        @require_auth(policy="skip")
         def my_endpoint(req, auth_claims=None, user_id=None):
             import azure.functions as func
 
@@ -592,7 +712,7 @@ class TestRequireAuth:
     def test_accepts_valid_bearer_token(self):
         from blueprints._helpers import require_auth
 
-        @require_auth
+        @require_auth(policy="skip")
         def my_endpoint(req, auth_claims=None, user_id=None):
             import azure.functions as func
 
@@ -622,7 +742,7 @@ class TestRequireAuth:
     def test_rejects_invalid_bearer_token(self):
         from blueprints._helpers import require_auth
 
-        @require_auth
+        @require_auth(policy="skip")
         def my_endpoint(req, auth_claims=None, user_id=None):
             import azure.functions as func
 

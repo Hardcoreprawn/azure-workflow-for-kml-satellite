@@ -14,6 +14,7 @@ import azure.functions as func
 from azure.core.exceptions import ResourceNotFoundError
 
 from blueprints._helpers import (
+    OrgMembershipRequiredError,
     _requested_org_id,
     check_auth,
     cors_headers,
@@ -144,25 +145,17 @@ def _reserve_admission_or_response(req: func.HttpRequest, submission_id: str) ->
     )
 
 
-def _normalize_auth_result(
-    auth_result: tuple[dict, str] | tuple[dict, str, dict[str, Any] | None],
-) -> tuple[dict, str, dict[str, Any] | None]:
-    """Normalise auth tuple shape for test mocks that still return 2 values."""
-    if len(auth_result) == 3:
-        claims, user_id, active_org = auth_result
-        return claims, user_id, active_org
-    claims, user_id = auth_result
-    return claims, user_id, None
-
-
 def _submission_auth_context(req: func.HttpRequest) -> tuple[str, dict[str, Any] | None, func.HttpResponse | None]:
     try:
-        result = check_auth(req, include_active_org=True)
+        _claims, user_id, active_org = check_auth(req, org_policy="required")
+    except OrgMembershipRequiredError as exc:
+        return "", None, error_response(403, str(exc), req=req)
     except ValueError as exc:
         return "", None, error_response(401, str(exc), req=req)
     except Exception:
         return "", None, error_response(503, "Organisation lookup unavailable", req=req)
-    _claims, user_id, active_org = _normalize_auth_result(result)
+    if user_id == "anonymous":
+        return "", None, error_response(401, "Authentication required", req=req)
     try:
         assert_run_write_access(
             {"org_id": active_org.get("org_id") if active_org else None}, user_id, active_org=active_org
