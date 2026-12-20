@@ -744,7 +744,8 @@ class TestResolveActiveOrgForUser:
         ):
             resolve_active_org_for_user("user-1", raise_on_error=True)
 
-    def test_prefers_requested_org_id_when_user_is_member(self):
+    @pytest.mark.parametrize("raise_on_error", [False, True])
+    def test_prefers_requested_org_id_when_user_is_member(self, raise_on_error):
         from treesight.security.orgs import create_org, resolve_active_org_for_user
 
         store, upsert, read, delete, query = _mock_cosmos()
@@ -753,14 +754,17 @@ class TestResolveActiveOrgForUser:
             _apply_patches(stack, store, upsert, read, delete, query)
             org_a = create_org("user-1", org_id="org-a", name="Org A")
             org_b = create_org("user-1", org_id="org-b", name="Org B")
+            store["users:user-1"] = {**store["users:user-1"], "org_id": "org-a"}
 
-            selected = resolve_active_org_for_user("user-1", requested_org_id="org-b")
+            selected = resolve_active_org_for_user("user-1", requested_org_id="org-b", raise_on_error=raise_on_error)
+            assert store["users:user-1"]["org_id"] == "org-a"
 
         assert selected is not None
         assert selected["org_id"] == org_b["org_id"]
         assert selected["org_id"] != org_a["org_id"]
 
-    def test_legacy_user_doc_org_id_fallback_when_membership_query_empty(self):
+    @pytest.mark.parametrize("raise_on_error", [False, True])
+    def test_legacy_user_doc_org_id_fallback_when_membership_query_empty(self, raise_on_error):
         from treesight.security.orgs import resolve_active_org_for_user
 
         store, upsert, read, delete, query = _mock_cosmos()
@@ -776,7 +780,7 @@ class TestResolveActiveOrgForUser:
 
         with ExitStack() as stack:
             _apply_patches(stack, store, upsert, read, delete, query)
-            selected = resolve_active_org_for_user("user-1")
+            selected = resolve_active_org_for_user("user-1", raise_on_error=raise_on_error)
 
         assert selected is not None
         assert selected["org_id"] == "org-legacy"
@@ -817,16 +821,9 @@ class TestResolveActiveOrgForUser:
         assert selected is None
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestOrgInviteListEndpoint:
     """S1 + Q2 — GET /api/org/invites is owner-only."""
-
-    @pytest.fixture(autouse=True)
-    def successful_empty_auth_lookup(self):
-        with (
-            patch(f"{_COSMOS_PKG}.query_items", return_value=[]),
-            patch(f"{_COSMOS_PKG}.read_item", return_value=None),
-        ):
-            yield
 
     def _make_req(self, user_id: str) -> func.HttpRequest:
         from tests.conftest import TEST_LOCAL_ORIGIN, make_test_request

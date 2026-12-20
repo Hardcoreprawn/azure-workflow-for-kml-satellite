@@ -68,8 +68,9 @@ registration and obtain a real delegated token; local signed tests do not certif
 that live configuration. No new permission or app registration is provisioned here.
 
 `require_auth` uses the typed `org_lookup="fail_closed"` policy by default,
-whether or not the handler accepts `active_org`. Organization lookup failures
-return `503` with `{"error": "Organisation lookup unavailable"}` before handler
+whether or not the handler accepts `active_org`; `authenticated_http_route`
+forwards the same policy unchanged. Organization lookup failures return `503`
+with `{"error": "Organisation lookup unavailable"}` before handler
 execution. An explicitly configured `best_effort` policy permits no-org operation
 on membership-query failure, but never healing or legacy-pointer fallback.
 Successful empty membership reads remain distinct from outages and do not

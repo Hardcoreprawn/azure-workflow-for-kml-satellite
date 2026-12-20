@@ -43,7 +43,7 @@ from typing import Any
 
 import azure.functions as func
 
-from blueprints._helpers import error_response, require_auth
+from blueprints._helpers import OrgLookupPolicy, error_response, require_auth
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,7 @@ def authenticated_http_route(
     *,
     rate_limiter: Any = None,
     max_body_bytes: int | None = None,
+    org_lookup: OrgLookupPolicy = "fail_closed",
 ) -> Callable:
     """Unified decorator combining CORS, auth, optional rate-limit, and body-size.
 
@@ -137,6 +138,7 @@ def authenticated_http_route(
 
     On success the handler receives ``user_id`` and ``auth_claims`` as keyword
     arguments (the same contract as ``@require_auth``).
+    ``org_lookup`` forwards the explicit organization failure policy unchanged.
 
     Example::
 
@@ -157,7 +159,7 @@ def authenticated_http_route(
             wrapped = rate_limit(rate_limiter)(wrapped)
         # require_auth handles OPTIONS/CORS + auth and deletes __wrapped__
         # to hide injected parameters from the Azure Functions worker.
-        wrapped = require_auth(wrapped)
+        wrapped = require_auth(wrapped, org_lookup=org_lookup)
         # Restore the original function's identity so Azure Functions can
         # resolve the route binding by function name.
         wrapped.__name__ = fn.__name__

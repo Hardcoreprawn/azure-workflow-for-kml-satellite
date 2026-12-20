@@ -14,6 +14,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import pytest
 
 from blueprints._decorators import authenticated_http_route, rate_limit, validate_body_size
 from blueprints._helpers import require_auth
@@ -196,6 +197,7 @@ class TestValidateBodySize:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestComposableStack:
     def test_options_returns_cors_preflight(self):
         limiter = MagicMock()
@@ -275,6 +277,42 @@ class TestComposableStack:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("accepts_active_org", [False, True])
+@pytest.mark.parametrize(("policy", "expected_status"), [("fail_closed", 503), ("best_effort", 200)])
+def test_composed_route_declares_org_failure_policy_independent_of_handler_shape(
+    accepts_active_org, policy, expected_status
+):
+    handler = MagicMock(return_value=func.HttpResponse("ok"))
+    if accepts_active_org:
+
+        def endpoint(req, *, user_id, auth_claims, active_org=None):
+            return handler(req, active_org=active_org)
+    else:
+
+        def endpoint(req, *, user_id, auth_claims):
+            return handler(req)
+
+    limiter = MagicMock()
+    limiter.is_allowed.return_value = True
+    wrapped = authenticated_http_route(org_lookup=policy, rate_limiter=limiter, max_body_bytes=1000)(endpoint)
+    with (
+        patch("treesight.storage.cosmos.query_items", side_effect=RuntimeError("membership unavailable")),
+        patch("treesight.storage.cosmos.read_item") as read,
+    ):
+        response = wrapped(_make_req())
+
+    assert response.status_code == expected_status
+    if policy == "fail_closed":
+        handler.assert_not_called()
+        limiter.is_allowed.assert_not_called()
+    else:
+        handler.assert_called_once()
+        if accepts_active_org:
+            assert handler.call_args.kwargs == {"active_org": None}
+    read.assert_not_called()
+
+
+@pytest.mark.usefixtures("empty_org_storage")
 class TestAuthenticatedHttpRoute:
     def test_options_returns_cors_preflight(self):
         limiter = MagicMock()

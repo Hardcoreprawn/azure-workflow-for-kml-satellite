@@ -339,6 +339,7 @@ class TestListEntriesForAoi:
 # ===========================================================================
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestCatalogueListEndpoint:
     @patch("blueprints.catalogue.list_entries")
     def test_returns_200(self, mock_list):
@@ -405,6 +406,7 @@ class TestCatalogueListEndpoint:
         assert resp.headers.get("Access-Control-Allow-Origin") == TEST_ORIGIN
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestCatalogueDetailEndpoint:
     @patch("blueprints.catalogue.get_entry")
     def test_returns_200(self, mock_get):
@@ -435,6 +437,7 @@ class TestCatalogueDetailEndpoint:
         assert resp.status_code == 404
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestCatalogueByRunEndpoint:
     @patch("blueprints.catalogue.list_entries_for_run")
     def test_returns_200(self, mock_list):
@@ -452,6 +455,7 @@ class TestCatalogueByRunEndpoint:
         assert body["total"] == 1
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestCatalogueByAoiEndpoint:
     @patch("blueprints.catalogue.list_entries_for_aoi")
     def test_returns_200(self, mock_list):

@@ -346,6 +346,7 @@ def test_eudr_billing_payload_matches_openapi_schema() -> None:
     validate_json_schema(json.loads(response.get_body()), response_schema)
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 def test_user_profile_openapi_contract_matches_live_request_response_and_auth() -> None:
     from unittest.mock import patch
 

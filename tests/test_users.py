@@ -769,6 +769,7 @@ def _make_account_req(
     )
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestAccountProfileEndpoint:
     """Tests for PATCH /api/user/profile"""
 
@@ -867,6 +868,7 @@ class TestAccountProfileEndpoint:
                     assert resp.status_code == 503
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestAccountDeleteEndpoint:
     """Tests for DELETE /api/user"""
 

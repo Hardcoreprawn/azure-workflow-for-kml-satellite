@@ -193,6 +193,7 @@ class TestBillingCheckout:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestBillingPortal:
     @patch("blueprints.billing.STRIPE_API_KEY", "sk_test_xxx")
     @patch("blueprints.billing.STRIPE_WEBHOOK_SECRET", "whsec_test_xxx")
@@ -219,6 +220,7 @@ class TestBillingPortal:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestBillingStatus:
     @patch("treesight.storage.cosmos.read_item", return_value=None)
     @patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-1"})
@@ -398,6 +400,7 @@ class TestBillingStatus:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestCosmosBillingAllowed:
     """Test tier emulation gate when user is allowlisted in Cosmos user record."""
 
