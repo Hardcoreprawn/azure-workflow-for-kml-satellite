@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+from importlib import import_module
+
 import numpy as np
 import pytest
 
-# All tests skip gracefully if Rust extension not installed.
-rs = pytest.importorskip("treesight_rs")
+try:
+    rs = import_module("treesight_rs")
+except ImportError as error:
+    pytest.fail(
+        "treesight_rs is required for native acceleration tests. "
+        "Run make build-rust in the active environment (requires a Rust toolchain), "
+        "or rebuild the dev image with its native wheel installed. "
+        "Then rerun: UV_NO_SYNC=1 uv run --no-sync pytest tests/test_rust_accel.py. "
+        f"Native import failed: {error}",
+        pytrace=False,
+    )
 
 
 # ---------------------------------------------------------------------------

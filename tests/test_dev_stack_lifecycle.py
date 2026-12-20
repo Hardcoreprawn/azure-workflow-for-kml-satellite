@@ -14,6 +14,44 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.dev"])
+def test_application_images_build_native_wheel(recipe: str) -> None:
+    source = (ROOT / recipe).read_text()
+    assert "COPY rust/ /build/rust/" in source, f"{recipe} must copy the native crate into a wheel builder"
+    assert "uv build --wheel --out-dir /wheels /build/rust" in source, (
+        f"{recipe} must build the treesight_rs wheel for the runtime interpreter"
+    )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "interpreter"), [("Dockerfile", "--system"), ("Dockerfile.dev", "--python /opt/venv")]
+)
+def test_application_images_install_native_wheel(recipe: str, interpreter: str) -> None:
+    source = (ROOT / recipe).read_text()
+    assert "COPY --from=rust-build /wheels/ /tmp/wheels/" in source, (
+        f"{recipe} must copy the built native wheel into its runtime stage"
+    )
+    assert f"uv pip install {interpreter} /tmp/wheels/*.whl" in source, (
+        f"{recipe} must install treesight_rs into the application interpreter"
+    )
+
+
+@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.dev"])
+def test_application_images_verify_native_import(recipe: str) -> None:
+    source = (ROOT / recipe).read_text()
+    assert 'python -c "import treesight_rs"' in source, (
+        f"{recipe} must fail its runtime build when treesight_rs cannot be imported"
+    )
+
+
+def test_setup_preserves_installed_native_wheel() -> None:
+    source = (ROOT / "Makefile").read_text()
+    setup = source.split("\nsetup:", 1)[1].split("\n\n", 1)[0]
+    assert "uv sync --all-extras --inexact" in setup, (
+        "make setup must use --inexact so sync does not prune the installed treesight_rs wheel"
+    )
+
+
 def test_editor_starts_without_application_services_and_owns_shutdown() -> None:
     config = json.loads((ROOT / ".devcontainer/devcontainer.json").read_text())
     assert config["shutdownAction"] == "stopCompose"

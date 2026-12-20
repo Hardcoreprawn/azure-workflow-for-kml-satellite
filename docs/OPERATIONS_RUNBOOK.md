@@ -221,6 +221,16 @@ Never kill unrelated port owners to make startup succeed.
    locked dependencies once, retaining the baked Rust extension; warm starts do
    not reinstall dependencies. Do not run Git,
    dependency installation, or tests as root against the workspace.
+- Both `Dockerfile` and `Dockerfile.dev` build `treesight_rs` in a throwaway
+   builder using the final image's `BASE_IMAGE` and system CPython 3.12, then
+   install the wheel and verify its import in the final runtime. Build these
+   images explicitly for `linux/amd64` today; ARM support is deferred. Do not
+   copy laptop-built binaries, compile on application startup, or use
+   `target-cpu=native`. The Rust toolchain stays in the builder, and the
+   orchestrator image remains native-free. `make setup` uses
+   `uv sync --all-extras --inexact` to retain an already installed wheel; it
+   does not build or install a missing extension. Native tests require that
+   wheel in the active interpreter and fail rather than skip when it is absent.
 - `DEV_WORKSPACE` is the host checkout path supplied by VS Code, not the
    container's `/workspace` path. Sibling bind mounts use that value. The editor
    reaches siblings through Compose DNS (`azurite`, `func`, `orch`, `web`). The
