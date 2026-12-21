@@ -130,6 +130,83 @@ class TestStripeProvider:
         )
         assert result is None
 
+    def test_eudr_usage_reports_typed_success_with_pinned_timestamp(self, monkeypatch):
+        from datetime import UTC, datetime
+
+        from treesight.security.payment_provider import EudrMeteringResult
+
+        provider = StripeProvider("sk_test_xxx")
+        calls = []
+
+        class _SubItem:
+            @staticmethod
+            def create_usage_record(item_id, **kwargs):
+                calls.append((item_id, kwargs))
+                return type("Record", (), {"id": "ur_456"})()
+
+        monkeypatch.setattr(provider, "_get_stripe", lambda: type("Stripe", (), {"SubscriptionItem": _SubItem})())
+        event_timestamp = datetime(2026, 12, 21, 12, tzinfo=UTC).isoformat()
+
+        result = provider.report_eudr_usage(
+            user_id="org-1",
+            subscription_item_id="si_original",
+            quantity=3,
+            idempotency_key="instance-1",
+            event_timestamp=event_timestamp,
+        )
+
+        assert result == EudrMeteringResult(status="reported", record_id="ur_456")
+        assert calls == [
+            (
+                "si_original",
+                {
+                    "quantity": 3,
+                    "action": "increment",
+                    "timestamp": int(datetime.fromisoformat(event_timestamp).timestamp()),
+                    "idempotency_key": "instance-1",
+                },
+            )
+        ]
+
+    def test_eudr_usage_classifies_missing_sdk_api_as_permanent(self, monkeypatch):
+        from treesight.security.payment_provider import EudrMeteringResult
+
+        provider = StripeProvider("sk_test_xxx")
+        monkeypatch.setattr(provider, "_get_stripe", lambda: type("Stripe", (), {"SubscriptionItem": object})())
+
+        result = provider.report_eudr_usage(
+            user_id="org-1",
+            subscription_item_id="si_original",
+            quantity=3,
+            idempotency_key="instance-1",
+            event_timestamp="2026-12-21T12:00:00+00:00",
+        )
+
+        assert result.status == "permanent_failure"
+        assert "create_usage_record" in result.reason
+        assert result != EudrMeteringResult(status="reported", record_id="ur_456")
+
+    def test_eudr_reported_result_requires_nonempty_record_id(self):
+        from treesight.security.payment_provider import EudrMeteringResult
+
+        with pytest.raises(ValueError, match="record_id"):
+            EudrMeteringResult(status="reported", record_id="")
+
+
+class TestNullProviderEudrUsage:
+    def test_unconfigured_provider_is_not_success(self):
+        from treesight.security.payment_provider import EudrMeteringResult
+
+        result = NullProvider().report_eudr_usage(
+            user_id="org-1",
+            subscription_item_id="si_original",
+            quantity=1,
+            idempotency_key="instance-1",
+            event_timestamp="2026-12-21T12:00:00+00:00",
+        )
+
+        assert result == EudrMeteringResult(status="retryable_failure", reason="provider_unconfigured")
+
 
 class TestProviderFactory:
     def test_returns_null_without_stripe_key(self, monkeypatch):

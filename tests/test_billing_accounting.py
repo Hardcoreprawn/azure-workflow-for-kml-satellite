@@ -23,6 +23,7 @@ from treesight.billing.accounting import (
     OrgNotFoundError,
     QuotaExhaustedError,
     Reservation,
+    _current_period_bounds,
     compute_pool_allowance,
     finalize_run,
     get_pool_status,
@@ -625,11 +626,12 @@ class TestEtagConcurrency:
 class TestFinalizeRun:
     def _seed(self):
         """Return an org doc with one in-flight reservation."""
+        period_start, period_end = _current_period_bounds(datetime.now(UTC))
         return _org(
             members=[{"user_id": "u-pro", "role": "owner"}],
             usage={
-                "period_start": "2026-05-01T00:00:00+00:00",
-                "period_end": "2026-06-01T00:00:00+00:00",
+                "period_start": period_start,
+                "period_end": period_end,
                 "runs_reserved": 7,
                 "runs_completed": 0,
                 "runs_refunded": 0,
@@ -638,7 +640,9 @@ class TestFinalizeRun:
                         "user_id": "u-pro",
                         "parcel_count": 7,
                         "is_eudr": True,
-                        "ts": "2026-05-14T10:00:00+00:00",
+                        "ts": datetime.now(UTC).isoformat(),
+                        "period_start": period_start,
+                        "period_end": period_end,
                     }
                 },
                 "finalized_instance_ids": [],
@@ -714,15 +718,22 @@ class TestFinalizeRun:
             patch(_REPLACE_ETAG, side_effect=_replace),
             patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as mock_report,
         ):
+            from treesight.security.payment_provider import EudrMeteringResult
+
+            mock_report.return_value = EudrMeteringResult(status="reported", record_id="ur_1")
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
         assert org["eudr_assessments_used"] == 9
         assert org["billing"]["eudr_period_parcels"] == 12
-        mock_report.assert_called_once_with(
-            "org-1",
-            parcel_count=7,
-            idempotency_key="inst-1",
-            org=ANY,
+        outbox = org["pending_eudr_metering"]
+        record = outbox["inst-1"]
+        assert record["quantity"] == 7
+        assert record["subscription_item_id"] == "si_123"
+        assert record["idempotency_key"] == "inst-1"
+        assert record["period_start"] == org["usage"]["period_start"]
+        assert record["event_timestamp"] == org["usage"]["reservations"].get("inst-1", {}).get(
+            "ts", record["event_timestamp"]
         )
+        mock_report.assert_called_once()
 
     def test_completed_eudr_run_without_active_subscription_skips_period_and_metering(self):
         org = self._seed()
@@ -807,7 +818,7 @@ class TestFinalizeRun:
             org=ANY,
         )
 
-    def test_completed_eudr_metering_failure_retries_on_idempotent_replay(self):
+    def test_completed_eudr_metering_failure_retries_without_finalize_replay(self):
         org = self._seed()
         org["eudr_assessments_used"] = 2
         org["billing"] = {
@@ -822,16 +833,110 @@ class TestFinalizeRun:
             patch(_REPLACE_ETAG, side_effect=_replace),
             patch(
                 "treesight.security.eudr_billing.report_eudr_stripe_usage",
-                side_effect=[RuntimeError("stripe down"), None],
+                side_effect=[
+                    None,
+                    __import__(
+                        "treesight.security.payment_provider",
+                        fromlist=["EudrMeteringResult"],
+                    ).EudrMeteringResult(status="reported", record_id="ur_2"),
+                ],
             ) as mock_report,
         ):
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
-            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
 
         assert org["eudr_assessments_used"] == 9
         assert org["billing"]["eudr_period_parcels"] == 12
-        assert (org["usage"].get("pending_eudr_metering") or {}).get("inst-1") is None
+        assert "inst-1" not in org.get("pending_eudr_metering", {})
         assert mock_report.call_count == 2
+
+    def test_completed_outbox_is_committed_before_provider_call(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        state, _read, _replace = _stub_storage(org, conflict_then_succeed=1)
+        calls_after_commit: list[bool] = []
+
+        def _report(*_args, **_kwargs):
+            calls_after_commit.append(
+                "inst-1" in org.get("pending_eudr_metering", {})
+                and state["replace_calls"] == 2
+            )
+            return None
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage", side_effect=_report) as report,
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        assert calls_after_commit == [True]
+        assert report.call_count == 1
+        assert org["pending_eudr_metering"]["inst-1"]["subscription_item_id"] == "si_original"
+
+    def test_retry_uses_pinned_subscription_item_after_subscription_changes(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        _state, _read, _replace = _stub_storage(org)
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=None,
+            ),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        org["billing"]["eudr_status"] = "canceled"
+        org["billing"]["stripe_subscription_item_id"] = "si_new"
+        from treesight.security.payment_provider import EudrMeteringResult
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="reported", record_id="ur_3"),
+            ) as report,
+        ):
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
+
+        assert report.call_args.kwargs["subscription_item_id"] == "si_original"
+
+    def test_expired_idempotency_window_retains_manual_hold_without_reporting(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        _state, _read, _replace = _stub_storage(org)
+        event_time = datetime.now(UTC).replace(year=datetime.now(UTC).year - 1)
+        org["usage"]["reservations"]["inst-1"]["ts"] = event_time.isoformat()
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.billing.accounting._now", return_value=datetime.now(UTC)),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as report,
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        report.assert_not_called()
+        assert org["pending_eudr_metering"]["inst-1"]["status"] == "manual_hold"
+        assert "expired" in org["pending_eudr_metering"]["inst-1"]["last_error"]
 
     def test_unknown_reservation_is_noop(self):
         org = self._seed()
