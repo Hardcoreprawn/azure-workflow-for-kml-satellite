@@ -187,17 +187,20 @@ def check_storage() -> list[Result]:
 
 
 def check_cosmos() -> list[Result]:
-    print("\n[4/9] Cosmos (via billing/status)")
+    print("\n[4/9] Cosmos (via user profile)")
     results: list[Result] = []
     with httpx.Client() as client:
         for label, base in (("orchestrator", ORCH_BASE),):
             try:
-                resp = client.get(f"{base}/api/billing/status", timeout=10.0)
-                ok = resp.status_code == 200 and "tier" in resp.json()
+                resp = client.get(f"{base}/api/user", timeout=10.0)
+                payload = decode(resp.content)
+                ok = (resp.status_code == 200 and isinstance(payload, dict)) or (
+                    resp.status_code == 404 and payload == {"error": "User not found"}
+                )
             except (httpx.TransportError, ValueError) as exc:
-                print(f"  ... {label} billing/status failed: {exc}")
+                print(f"  ... {label} user profile read failed: {exc}")
                 ok = False
-            _print_result(f"billing/status via {label}", ok)
+            _print_result(f"user profile via {label}", ok)
             results.append((f"cosmos:{label}", ok))
     return results
 
@@ -439,6 +442,19 @@ def _is_canonical_run_denial(response: httpx.Response, expected_message: str) ->
     return isinstance(payload, dict) and payload == {"error": expected_message}
 
 
+def _is_org_membership_denial(response: httpx.Response) -> bool:
+    if response.status_code != 403:
+        return False
+    content_type = response.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
+    if content_type != "application/json":
+        return False
+    try:
+        payload = decode(response.content)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload == {"error": "Organisation membership required"}
+
+
 def _check_api_access_denials(
     client: httpx.Client,
     api_base: str,
@@ -459,10 +475,16 @@ def _check_api_access_denials(
                 headers=_bearer_headers(token) if token else {},
                 timeout=30.0,
             )
-            denied = (
-                response.status_code == 401 if token is None else _is_canonical_run_denial(response, denial_message)
-            )
-            _print_result(f"{identity} {name} denied ({401 if token is None else 404})", denied)
+            if token is None:
+                expected_status = 401
+                denied = response.status_code == expected_status
+            elif identity == "wrong-user":
+                expected_status = 403
+                denied = _is_org_membership_denial(response)
+            else:
+                expected_status = 404
+                denied = _is_canonical_run_denial(response, denial_message)
+            _print_result(f"{identity} {name} denied ({expected_status})", denied)
             identity_results.append((f"api-only:{identity}-{name}-denied", denied))
         results.extend(identity_results)
         results.append((f"api-only:{identity}-denied", all(ok for _, ok in identity_results)))

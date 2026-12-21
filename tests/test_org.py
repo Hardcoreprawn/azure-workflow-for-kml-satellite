@@ -638,6 +638,127 @@ class TestOrgInvites:
                     os.environ["INVITE_TOKEN_SECRET"] = saved
 
 
+class TestOrgInviteAcceptEndpoint:
+    def test_records_verified_profile_before_accepting_invite(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import org_invite_accept
+
+        claims = {
+            "tid": "tenant-1",
+            "oid": "invitee-1",
+            "email": "bob@test.com",
+            "email_verified": True,
+            "identityProvider": "email",
+        }
+        events = []
+        req = SimpleNamespace(method="POST", headers={}, route_params={"token": "invite-token"})
+
+        with (
+            patch("blueprints._helpers._resolve_bearer_claims", return_value=claims),
+            patch("blueprints._helpers._resolve_org_for_policy", return_value=None),
+            patch("blueprints._helpers._track_req"),
+            patch(
+                "treesight.security.users.record_user_sign_in",
+                side_effect=lambda user_id, **kwargs: events.append(("profile", user_id, kwargs)),
+            ),
+            patch(
+                "treesight.security.orgs.accept_invite_by_token",
+                side_effect=lambda token, user_id: events.append(("accept", token, user_id)) or {"org_id": "org-1"},
+            ),
+        ):
+            response = org_invite_accept(req)
+
+        assert response.status_code == 200
+        assert events[0] == (
+            "profile",
+            "tenant-1:invitee-1",
+            {"email": "bob@test.com", "display_name": "", "identity_provider": "email"},
+        )
+        assert events[1] == ("accept", "invite-token", "tenant-1:invitee-1")
+
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            {"tid": "tenant-1", "oid": "invitee-1", "email": "bob@test.com"},
+            {
+                "tid": "tenant-1",
+                "oid": "invitee-1",
+                "email": "bob@test.com",
+                "email_verified": False,
+            },
+        ],
+    )
+    def test_rejects_unverified_email_before_profile_or_invite_write(self, claims):
+        from types import SimpleNamespace
+
+        from blueprints.org import org_invite_accept
+
+        req = SimpleNamespace(method="POST", headers={}, route_params={"token": "invite-token"})
+        with (
+            patch("blueprints._helpers._resolve_bearer_claims", return_value=claims),
+            patch("blueprints._helpers._resolve_org_for_policy", return_value=None),
+            patch("blueprints._helpers._track_req"),
+            patch("treesight.security.users.record_user_sign_in") as record_profile,
+            patch("treesight.security.orgs.accept_invite_by_token") as accept,
+        ):
+            response = org_invite_accept(req)
+
+        assert response.status_code == 403
+        record_profile.assert_not_called()
+        accept.assert_not_called()
+
+    def test_returns_service_unavailable_when_profile_write_fails(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import org_invite_accept
+
+        claims = {
+            "tid": "tenant-1",
+            "oid": "invitee-1",
+            "email": "bob@test.com",
+            "email_verified": True,
+        }
+        req = SimpleNamespace(method="POST", headers={}, route_params={"token": "invite-token"})
+        with (
+            patch("blueprints._helpers._resolve_bearer_claims", return_value=claims),
+            patch("blueprints._helpers._resolve_org_for_policy", return_value=None),
+            patch("blueprints._helpers._track_req"),
+            patch("treesight.security.users.record_user_sign_in", side_effect=RuntimeError("Cosmos down")),
+            patch("treesight.security.orgs.accept_invite_by_token") as accept,
+        ):
+            response = org_invite_accept(req)
+
+        assert response.status_code == 503
+        accept.assert_not_called()
+
+
+class TestOrgCreationEndpoint:
+    def test_uses_verified_claim_email_for_new_workspace_owner(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _create_org
+
+        req = SimpleNamespace(
+            headers={},
+            params={},
+            get_json=lambda: {"name": "My Workspace"},
+        )
+        claims = {"email": "owner@example.test", "email_verified": True}
+        with (
+            patch(
+                "treesight.security.orgs.create_org",
+                return_value={"org_id": "org-1", "name": "My Workspace", "members": []},
+            ) as create_org,
+            patch("treesight.security.users.get_user") as get_user,
+        ):
+            response = _create_org(req, "tenant:owner", None, claims)
+
+        assert response.status_code == 201
+        create_org.assert_called_once_with("tenant:owner", name="My Workspace", email="owner@example.test")
+        get_user.assert_not_called()
+
+
 class TestListOrgsForUser:
     """F1 — list_orgs_for_user uses correct Cosmos SQL with quoted property names."""
 
@@ -756,28 +877,59 @@ class TestResolveActiveOrgForUser:
             )
 
     def test_strict_resolution_propagates_legacy_org_read_failure(self):
-        from treesight.security.orgs import resolve_active_org_for_user
+        from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
 
         with (
             patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=[]),
             patch(f"{_COSMOS_PKG}.read_item", side_effect=RuntimeError("Cosmos down")),
-            pytest.raises(RuntimeError, match="Cosmos down"),
+            pytest.raises(OrganizationMembershipLookupError) as raised,
         ):
             resolve_active_org_for_user("user-1", raise_on_error=True)
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert str(raised.value.__cause__) == "Cosmos down"
 
-    def test_strict_resolution_propagates_verified_email_lookup_failure(self):
-        from treesight.security.orgs import resolve_active_org_for_user
+    @pytest.mark.parametrize("raise_on_error", [False, True])
+    def test_verified_email_lookup_failure_is_typed_and_never_uses_legacy_fallback(self, raise_on_error):
+        from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
 
         with (
             patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=[]),
-            patch(f"{_COSMOS_PKG}.query_items", side_effect=RuntimeError("email membership lookup failed")),
-            pytest.raises(RuntimeError, match="email membership lookup failed"),
+            patch(f"{_COSMOS_PKG}.query_items", side_effect=ValueError("email membership lookup failed")),
+            patch(f"{_COSMOS_PKG}.read_item") as read,
         ):
-            resolve_active_org_for_user(
-                "user-1",
-                verified_email="user@example.com",
-                raise_on_error=True,
-            )
+            if raise_on_error:
+                with pytest.raises(OrganizationMembershipLookupError) as raised:
+                    resolve_active_org_for_user(
+                        "user-1",
+                        verified_email="user@example.com",
+                        raise_on_error=True,
+                    )
+                assert isinstance(raised.value.__cause__, ValueError)
+                assert str(raised.value.__cause__) == "email membership lookup failed"
+            else:
+                assert (
+                    resolve_active_org_for_user(
+                        "user-1",
+                        verified_email="user@example.com",
+                    )
+                    is None
+                )
+        read.assert_not_called()
+
+    def test_strict_resolution_wraps_org_document_read_failure(self):
+        from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
+
+        memberships = [{"org_id": "org-a", "org_role": "owner", "created_at": "2026-01-01"}]
+        with (
+            patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=memberships),
+            patch(f"{_COSMOS_PKG}.read_item", return_value={}),
+            patch("treesight.security.orgs.get_org", side_effect=ValueError("org read failed")),
+            pytest.raises(OrganizationMembershipLookupError) as raised,
+        ):
+            resolve_active_org_for_user("user-1", raise_on_error=True)
+
+        assert isinstance(raised.value.__cause__, ValueError)
+        assert str(raised.value.__cause__) == "org read failed"
 
     def test_strict_resolution_preserves_membership_lookup_failure_cause(self):
         from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
@@ -792,7 +944,7 @@ class TestResolveActiveOrgForUser:
         assert str(raised.value.__cause__) == "membership store unavailable"
 
     def test_strict_resolution_propagates_org_preference_read_failure(self):
-        from treesight.security.orgs import resolve_active_org_for_user
+        from treesight.security.orgs import OrganizationMembershipLookupError, resolve_active_org_for_user
 
         memberships = [
             {"org_id": "org-a", "org_role": "owner", "created_at": "2026-01-01"},
@@ -802,9 +954,11 @@ class TestResolveActiveOrgForUser:
             patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=memberships),
             patch(f"{_COSMOS_PKG}.read_item", side_effect=RuntimeError("preference read failed")),
             patch("treesight.security.orgs.get_org", return_value={"org_id": "org-a"}),
-            pytest.raises(RuntimeError, match="preference read failed"),
+            pytest.raises(OrganizationMembershipLookupError) as raised,
         ):
             resolve_active_org_for_user("user-1", raise_on_error=True)
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert str(raised.value.__cause__) == "preference read failed"
 
     @pytest.mark.parametrize("raise_on_error", [False, True])
     def test_prefers_requested_org_id_when_user_is_member(self, raise_on_error):
@@ -965,7 +1119,10 @@ class TestOrgSetupAndRenamePolicies:
         created_org = {"org_id": "org-new", "name": "New Org"}
         with (
             patch("blueprints._helpers._resolve_active_org", return_value=None) as resolve,
-            patch("treesight.security.users.get_user", return_value={"email": "new@example.com"}),
+            patch(
+                "blueprints._helpers._resolve_bearer_claims",
+                return_value={"sub": "new-user", "email": "new@example.com", "email_verified": True},
+            ),
             patch("treesight.security.orgs.create_org", return_value=created_org) as create,
         ):
             response = org_endpoint(req)
@@ -974,6 +1131,30 @@ class TestOrgSetupAndRenamePolicies:
         assert json.loads(response.get_body()) == {"org": created_org}
         resolve.assert_called_once()
         create.assert_called_once_with("new-user", name="New Org", email="new@example.com")
+
+    def test_org_setup_rejects_inaccessible_selector_for_existing_member(self):
+        from blueprints.org import org_endpoint
+        from tests.conftest import make_test_request
+
+        req = make_test_request(
+            url="/api/org",
+            method="POST",
+            body={"name": "Unexpected Org"},
+            params={"org_id": "org-inaccessible"},
+            auth_header="Bearer fake-token",
+            principal_user_id=None,
+        )
+        memberships = [{"org_id": "org-existing", "org_role": "owner", "created_at": "2026-01-01"}]
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "member"}),
+            patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=memberships),
+            patch("treesight.security.users.get_user", return_value={"email": "member@example.com"}),
+            patch("treesight.security.orgs.create_org") as create,
+        ):
+            response = org_endpoint(req)
+
+        assert response.status_code == 403
+        create.assert_not_called()
 
     def test_org_rename_uses_required_membership(self):
         from blueprints.org import org_update_endpoint
@@ -1254,31 +1435,38 @@ class TestMembershipHealingFromVerifiedEmail:
 
 
 class TestGetEmailFromBearerClaims:
-    """get_email_from_bearer_claims extracts verified email from JWT payload."""
+    """Only an explicitly verified email claim may drive identity healing."""
 
     def _get_email(self, claims: dict) -> str:
         from treesight.security.auth import get_email_from_bearer_claims
 
         return get_email_from_bearer_claims(claims)
 
-    def test_preferred_username(self):
-        assert self._get_email({"preferred_username": "user@example.com"}) == "user@example.com"
+    def test_returns_normalized_email_only_when_explicitly_verified(self):
+        claims = {"email": "USER@Example.COM", "email_verified": True}
+        assert self._get_email(claims) == "user@example.com"
 
-    def test_email_claim(self):
-        assert self._get_email({"email": "USER@Example.COM"}) == "user@example.com"
-
-    def test_emails_array(self):
-        assert self._get_email({"emails": ["alice@test.com"]}) == "alice@test.com"
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            {"email": "user@example.com"},
+            {"preferred_username": "user@example.com"},
+            {"emails": ["user@example.com"]},
+            {"email": "user@example.com", "email_verified": False},
+            {"email": "user@example.com", "email_verified": "true"},
+        ],
+    )
+    def test_ignores_unverified_or_ambiguous_email_claims(self, claims):
+        assert self._get_email(claims) == ""
 
     def test_returns_empty_when_no_email(self):
         assert self._get_email({"tid": "t1", "oid": "o1"}) == ""
 
     def test_returns_empty_when_value_has_no_at_sign(self):
-        assert self._get_email({"preferred_username": "notanemail"}) == ""
+        assert self._get_email({"email": "notanemail", "email_verified": True}) == ""
 
-    def test_prefers_preferred_username_over_email(self):
-        claims = {"preferred_username": "first@example.com", "email": "second@example.com"}
-        assert self._get_email(claims) == "first@example.com"
+    def test_requires_boolean_true_verification_signal(self):
+        assert self._get_email({"email": "user@example.com", "email_verified": 1}) == ""
 
 
 class TestResolveLegacyUserOrgLogging:

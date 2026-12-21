@@ -16,7 +16,7 @@ from treesight.security.billing_ledger import (
 _COSMOS_READ = "treesight.storage.cosmos.read_item"
 _COSMOS_UPSERT = "treesight.storage.cosmos.upsert_item"
 _GET_SUB = "treesight.security.billing.get_effective_subscription"
-_GET_USER_ORG = "treesight.security.orgs.get_user_org"
+_GET_USER_ORG_STRICT = "treesight.security.orgs.get_user_org_strict"
 _COMPUTE_POOL_ALLOWANCE = "treesight.billing.accounting.compute_pool_allowance"
 _GET_PROVIDER = "treesight.security.payment_provider.get_payment_provider"
 
@@ -80,7 +80,7 @@ class TestClassifyRun:
 
 class TestBillingFieldsForSubmission:
     @patch(_COMPUTE_POOL_ALLOWANCE, return_value=10)
-    @patch(_GET_USER_ORG, return_value={"org_id": "org-1", "usage": {"runs_reserved": 1}})
+    @patch(_GET_USER_ORG_STRICT, return_value={"org_id": "org-1", "usage": {"runs_reserved": 1}})
     @patch(_GET_SUB)
     def test_free_user_classification_after_reservation(self, mock_sub, _mock_org, _mock_allowance):
         mock_sub.return_value = {"tier": "free", "status": "none"}
@@ -93,7 +93,7 @@ class TestBillingFieldsForSubmission:
         assert fields["billing_status"] == "pending"
 
     @patch(_COMPUTE_POOL_ALLOWANCE, return_value=50)
-    @patch(_GET_USER_ORG, return_value={"org_id": "org-1", "usage": {"runs_reserved": 10}})
+    @patch(_GET_USER_ORG_STRICT, return_value={"org_id": "org-1", "usage": {"runs_reserved": 10}})
     @patch(_GET_SUB)
     def test_pro_included_run(self, mock_sub, _mock_org, _mock_allowance):
         mock_sub.return_value = {"tier": "pro", "status": "active"}
@@ -105,7 +105,7 @@ class TestBillingFieldsForSubmission:
         assert fields["billing_status"] == "pending"
 
     @patch(_COMPUTE_POOL_ALLOWANCE, return_value=50)
-    @patch(_GET_USER_ORG, return_value={"org_id": "org-1", "usage": {"runs_reserved": 51}})
+    @patch(_GET_USER_ORG_STRICT, return_value={"org_id": "org-1", "usage": {"runs_reserved": 51}})
     @patch(_GET_SUB)
     def test_pro_overage_run(self, mock_sub, _mock_org, _mock_allowance):
         mock_sub.return_value = {"tier": "pro", "status": "active"}
@@ -115,20 +115,24 @@ class TestBillingFieldsForSubmission:
         assert fields["billing_type"] == "overage"
         assert fields["overage_unit_price"] == 0.80
 
-    @patch(_GET_USER_ORG, return_value=None)
+    @patch(_GET_USER_ORG_STRICT, return_value=None)
     @patch(_GET_SUB)
-    def test_org_less_user_classifies_against_plan_limit(self, mock_sub, _mock_org):
-        """No org → usage is zero and the limit comes from the plan, not a pool."""
+    def test_orgless_pipeline_billing_is_rejected(self, mock_sub, _mock_org):
         mock_sub.return_value = {"tier": "pro", "status": "active"}
 
-        fields = billing_fields_for_submission("u-orgless")
+        with pytest.raises(ValueError, match="Organization membership required"):
+            billing_fields_for_submission("u-orgless")
 
-        assert fields["tier_at_submission"] == "pro"
-        assert fields["billing_type"] == "included"
-        assert fields["billing_status"] == "pending"
+    @patch(_GET_USER_ORG_STRICT, side_effect=RuntimeError("membership store unavailable"))
+    @patch(_GET_SUB)
+    def test_membership_lookup_failure_stops_billing_classification(self, mock_sub, _mock_org):
+        mock_sub.return_value = {"tier": "pro", "status": "active"}
+
+        with pytest.raises(RuntimeError, match="membership store unavailable"):
+            billing_fields_for_submission("u-pro")
 
     @patch(_COMPUTE_POOL_ALLOWANCE, return_value=50)
-    @patch(_GET_USER_ORG, return_value={"org_id": "org-1", "usage": [1, 2, 3]})
+    @patch(_GET_USER_ORG_STRICT, return_value={"org_id": "org-1", "usage": [1, 2, 3]})
     @patch(_GET_SUB)
     def test_malformed_usage_falls_back_to_zeroed(self, mock_sub, _mock_org, _mock_allowance, caplog):
         """Non-dict ``usage`` must not crash — zeroed fallback plus a warning."""

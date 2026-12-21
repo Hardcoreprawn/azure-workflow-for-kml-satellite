@@ -91,33 +91,30 @@ def record_user_sign_in(
     from treesight.storage.cosmos import cosmos_available, read_item, upsert_item
 
     if not cosmos_available():
-        return
+        raise RuntimeError("Cosmos DB is not available")
 
-    try:
-        existing = read_item("users", user_id, user_id) or {}
-        now = datetime.now(UTC).isoformat()
+    existing = read_item("users", user_id, user_id) or {}
+    now = datetime.now(UTC).isoformat()
 
-        existing.setdefault("id", user_id)
-        existing.setdefault("user_id", user_id)
-        existing.setdefault("first_seen", now)
-        existing.setdefault("created_at", now)
-        existing["last_seen"] = now
+    existing.setdefault("id", user_id)
+    existing.setdefault("user_id", user_id)
+    existing.setdefault("first_seen", now)
+    existing.setdefault("created_at", now)
+    existing["last_seen"] = now
 
-        if email:
-            existing["email"] = email
-        if display_name:
-            existing["display_name"] = display_name
-        if identity_provider:
-            existing["identity_provider"] = identity_provider
+    if email:
+        existing["email"] = email
+    if display_name:
+        existing["display_name"] = display_name
+    if identity_provider:
+        existing["identity_provider"] = identity_provider
 
-        from treesight.models.records import UserRecord
+    from treesight.models.records import UserRecord
 
-        UserRecord.model_validate(existing)
-        latest = read_item("users", user_id, user_id)
-        _preserve_quota_fields(existing, latest)
-        upsert_item("users", existing)
-    except Exception:
-        logger.warning("Failed to record sign-in for user=%s", user_id, exc_info=True)
+    UserRecord.model_validate(existing)
+    latest = read_item("users", user_id, user_id)
+    _preserve_quota_fields(existing, latest)
+    upsert_item("users", existing)
 
 
 def get_user(user_id: str) -> dict[str, Any] | None:

@@ -80,9 +80,12 @@ class TestExportFormats:
         assert set(EXPORT_FORMATS) == {"eudr-pdf", "eudr-geojson", "eudr-csv"}
 
 
-def _api_denial_response(url: str, *, authenticated: bool) -> httpx.Response:
+def _api_denial_response(url: str, *, headers: object) -> httpx.Response:
+    auth_headers = headers if isinstance(headers, dict) else {}
+    if auth_headers.get("Authorization") == "Bearer wrong-user-token":
+        return httpx.Response(403, json={"error": "Organisation membership required"})
     message = "Run not found" if "/api/orchestrator/" in url else "Pipeline not found or not complete"
-    return httpx.Response(404 if authenticated else 401, json={"error": message})
+    return httpx.Response(404 if auth_headers else 401, json={"error": message})
 
 
 def test_exports_use_authenticated_owned_run() -> None:
@@ -213,6 +216,67 @@ def test_authenticated_run_denial_requires_non_disclosing_404(status_code: int, 
     from verify_local_stack import _run_denial_is_hidden
 
     assert _run_denial_is_hidden(status_code) is expected
+
+
+def test_orgless_run_denial_requires_exact_membership_403() -> None:
+    from verify_local_stack import _is_org_membership_denial
+
+    response = httpx.Response(403, json={"error": "Organisation membership required"})
+    assert _is_org_membership_denial(response)
+
+    unexpected_error = httpx.Response(403, json={"error": "Run not found"})
+    assert not _is_org_membership_denial(unexpected_error)
+
+    wrong_status = httpx.Response(404, json={"error": "Organisation membership required"})
+    assert not _is_org_membership_denial(wrong_status)
+
+
+def test_api_access_denials_distinguish_orgless_and_wrong_org_identities() -> None:
+    from verify_local_stack import _check_api_access_denials
+
+    def get_response(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
+        del timeout
+        authorization = headers.get("Authorization", "")
+        if "wrong-user-token" in authorization:
+            return httpx.Response(403, json={"error": "Organisation membership required"})
+        if "wrong-org-token" in authorization:
+            message = "Run not found" if "/orchestrator/" in url else "Pipeline not found or not complete"
+            return httpx.Response(404, json={"error": message})
+        return httpx.Response(401)
+
+    client = SimpleNamespace(get=get_response)
+    results = _check_api_access_denials(
+        client,
+        "http://orch.test",
+        "run-1",
+        "wrong-user-token",
+        "wrong-org-token",
+    )
+
+    assert results
+    assert all(passed for _, passed in results)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "expected"),
+    [
+        (200, {"user_id": "anonymous"}, True),
+        (404, {"error": "User not found"}, True),
+        (404, {"error": "Route not found"}, False),
+        (503, {"error": "Cosmos DB is not available"}, False),
+    ],
+)
+def test_cosmos_probe_uses_org_independent_profile_read(status_code, payload, expected):
+    from verify_local_stack import ORCH_BASE, check_cosmos
+
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get.return_value = httpx.Response(status_code, json=payload)
+    with patch("verify_local_stack.httpx.Client", return_value=client):
+        results = check_cosmos()
+
+    assert results == [("cosmos:orchestrator", expected)]
+    client.get.assert_called_once_with(f"{ORCH_BASE}/api/user", timeout=10.0)
 
 
 def test_get_history_requires_org_identity() -> None:
@@ -467,7 +531,7 @@ def api_journey_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespa
     ]
 
     def denied_response(url: str, **kwargs: object) -> httpx.Response:
-        return _api_denial_response(url, authenticated=bool(kwargs["headers"]))
+        return _api_denial_response(url, headers=kwargs.get("headers"))
 
     with (
         patch("verify_local_stack.httpx.Client") as client_factory,
@@ -663,7 +727,7 @@ def test_api_only_journey_checks_owned_run_and_negative_controls(monkeypatch: py
         ) as exports,
     ):
         client = client_factory.return_value.__enter__.return_value
-        client.get.side_effect = lambda url, **kwargs: _api_denial_response(url, authenticated=bool(kwargs["headers"]))
+        client.get.side_effect = lambda url, **kwargs: _api_denial_response(url, headers=kwargs["headers"])
         results = verifier.check_api_only_journey()
 
     assert all(ok for _, ok in results)
@@ -724,7 +788,7 @@ def test_api_only_journey_uses_local_issuer_and_distinct_membership_controls(
         patch("verify_local_stack.check_exports", return_value=[(f"export:{fmt}", True) for fmt in EXPORT_FORMATS]),
     ):
         client = client_factory.return_value.__enter__.return_value
-        client.get.side_effect = lambda url, **kwargs: _api_denial_response(url, authenticated=bool(kwargs["headers"]))
+        client.get.side_effect = lambda url, **kwargs: _api_denial_response(url, headers=kwargs["headers"])
         results = verifier.check_api_only_journey()
 
     assert all(ok for _, ok in results)

@@ -256,6 +256,17 @@ class TestCheckAuth:
             assert user_id == "anonymous"
             assert active_org is None
 
+    @pytest.mark.parametrize("org_policy", ["required", "optional"])
+    def test_requires_auth_for_non_skip_policy_when_auth_not_required(self, org_policy):
+        from blueprints._helpers import check_auth
+
+        mock_req = MagicMock()
+        mock_req.headers = {}
+
+        with patch.dict("os.environ", {}, clear=True):
+            with pytest.raises(ValueError, match="Authentication required"):
+                check_auth(mock_req, org_policy=org_policy)
+
     def test_raises_when_no_header_and_auth_required(self):
         from blueprints._helpers import check_auth
 
@@ -350,6 +361,37 @@ class TestCheckAuth:
             pytest.raises(RuntimeError, match="membership unavailable"),
         ):
             check_auth(mock_req, org_policy="required")
+
+    def test_org_lookup_value_error_is_not_treated_as_token_validation(self):
+        from blueprints._helpers import check_auth
+        from treesight.security.orgs import OrganizationMembershipLookupError
+
+        mock_req = MagicMock()
+        mock_req.headers = {"Authorization": "Bearer valid.jwt.token"}
+        claims = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
+
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value=claims),
+            patch("blueprints._helpers._resolve_active_org", side_effect=ValueError("org read failed")),
+            pytest.raises(OrganizationMembershipLookupError, match="lookup failed"),
+        ):
+            check_auth(mock_req, org_policy="required")
+
+    def test_direct_route_maps_org_lookup_value_error_to_503(self):
+        from blueprints.pipeline.annotations import _check_standard_guards
+
+        mock_req = MagicMock()
+        mock_req.headers = {"Authorization": "Bearer valid.jwt.token"}
+        claims = {"tid": "tenant-id", "oid": "object-id", "ver": "2.0"}
+
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value=claims),
+            patch("blueprints._helpers._resolve_active_org", side_effect=ValueError("org read failed")),
+        ):
+            _, _, response = _check_standard_guards(mock_req, "analysis notes")
+
+        assert response is not None
+        assert response.status_code == 503
 
     def test_skip_org_policy_does_not_resolve_membership(self):
         from blueprints._helpers import check_auth

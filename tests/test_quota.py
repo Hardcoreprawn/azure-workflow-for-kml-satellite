@@ -97,7 +97,7 @@ class TestOrgPooledQuotaGate:
 
 class TestOrgPooledReaders:
     @patch("treesight.billing.accounting.compute_pool_allowance", return_value=50)
-    @patch("treesight.security.orgs.get_user_org")
+    @patch("treesight.security.orgs.get_user_org_strict")
     @patch("treesight.security.billing.get_effective_subscription")
     def test_submission_billing_fields_classify_from_org_usage(self, mock_sub, mock_get_org, _mock_allowance):
         mock_sub.return_value = {"tier": "pro", "status": "active"}
@@ -113,7 +113,7 @@ class TestOrgPooledReaders:
         assert fields["overage_unit_price"] == 0.80
 
     @patch("treesight.billing.accounting.compute_pool_allowance", return_value=50)
-    @patch("treesight.security.orgs.get_user_org")
+    @patch("treesight.security.orgs.get_user_org_strict")
     @patch("treesight.security.billing.get_effective_subscription")
     def test_submission_billing_fields_treat_allowance_boundary_as_included(
         self, mock_sub, mock_get_org, _mock_allowance

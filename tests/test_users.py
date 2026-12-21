@@ -29,14 +29,11 @@ class TestRecordUserSignIn:
             ca.assert_not_called()
 
     def test_skips_when_cosmos_unavailable(self):
-        with (
-            patch("treesight.storage.cosmos.cosmos_available", return_value=False),
-            patch("treesight.storage.cosmos.upsert_item") as upsert,
-        ):
+        with patch("treesight.storage.cosmos.cosmos_available", return_value=False):
             from treesight.security.users import record_user_sign_in
 
-            record_user_sign_in("u1", email="a@b.com")
-            upsert.assert_not_called()
+            with pytest.raises(RuntimeError, match="Cosmos DB is not available"):
+                record_user_sign_in("u1", email="a@b.com")
 
     def test_creates_new_user_record(self):
         with (
@@ -78,15 +75,15 @@ class TestRecordUserSignIn:
             assert doc["quota"] == {"used": 3, "runs": []}
             assert doc["email"] == "new@b.com"
 
-    def test_tolerates_cosmos_error(self):
+    def test_propagates_cosmos_error(self):
         with (
             patch("treesight.storage.cosmos.cosmos_available", return_value=True),
             patch("treesight.storage.cosmos.read_item", side_effect=RuntimeError("boom")),
         ):
             from treesight.security.users import record_user_sign_in
 
-            # Should not raise
-            record_user_sign_in("u1", email="a@b.com")
+            with pytest.raises(RuntimeError, match="boom"):
+                record_user_sign_in("u1", email="a@b.com")
 
 
 class TestIsBillingAllowed:

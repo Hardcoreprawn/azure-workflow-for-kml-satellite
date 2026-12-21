@@ -73,29 +73,26 @@ def billing_fields_for_submission(user_id: str) -> dict[str, Any]:
     from treesight.security.billing import (
         get_effective_subscription,
         normalize_tier,
-        plan_capabilities,
     )
-    from treesight.security.orgs import get_user_org
+    from treesight.security.orgs import get_user_org_strict
 
     sub = get_effective_subscription(user_id)
     tier = normalize_tier(sub.get("tier"))
-    org = get_user_org(user_id)
+    org = get_user_org_strict(user_id)
+    if org is None:
+        raise ValueError("Organization membership required")
 
-    if org:
-        usage_raw = org.get("usage")
-        malformed_usage = usage_raw is not None and not isinstance(usage_raw, dict)
-        if malformed_usage:
-            logger.warning(
-                "Unexpected org usage shape for billing classification user=%s type=%s; using zeroed fallback",
-                _redact(user_id),
-                type(usage_raw).__name__,
-            )
-        usage: dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
-        used_now = int(usage.get("runs_reserved", 0)) + int(usage.get("runs_completed", 0))
-        included_limit = compute_pool_allowance(org)
-    else:
-        used_now = 0
-        included_limit = int(plan_capabilities(tier)["run_limit"])
+    usage_raw = org.get("usage")
+    malformed_usage = usage_raw is not None and not isinstance(usage_raw, dict)
+    if malformed_usage:
+        logger.warning(
+            "Unexpected org usage shape for billing classification user=%s type=%s; using zeroed fallback",
+            _redact(user_id),
+            type(usage_raw).__name__,
+        )
+    usage: dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
+    used_now = int(usage.get("runs_reserved", 0)) + int(usage.get("runs_completed", 0))
+    included_limit = compute_pool_allowance(org)
 
     # ``reserve_run`` has already debited the current submission, so classify
     # using the run count immediately before this reservation. The ``-1``

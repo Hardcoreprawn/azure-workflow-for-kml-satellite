@@ -71,7 +71,7 @@ def _validate_convert_request(
         return error_response(429, "Too many requests — please wait before trying again", req=req)
 
     try:
-        _claims, _user_id, _active_org = check_auth(req, org_policy="skip")
+        check_auth(req, org_policy="skip")
     except ValueError as exc:
         return error_response(401, str(exc), req=req)
 

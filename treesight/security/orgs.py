@@ -183,6 +183,33 @@ def resolve_active_org_for_user(
     verified_email: str = "",
     raise_on_error: bool = False,
 ) -> dict[str, Any] | None:
+    """Resolve an active org and apply the requested storage-failure policy."""
+    try:
+        return _resolve_active_org_for_user(
+            user_id,
+            requested_org_id=requested_org_id,
+            verified_email=verified_email,
+            raise_on_error=raise_on_error,
+        )
+    except OrganizationMembershipLookupError:
+        if raise_on_error:
+            raise
+        logger.warning("Organization lookup unavailable for user=%s", user_id, exc_info=True)
+        return None
+    except Exception as exc:
+        if raise_on_error:
+            raise OrganizationMembershipLookupError("Organization membership lookup failed") from exc
+        logger.warning("Organization lookup unavailable for user=%s", user_id, exc_info=True)
+        return None
+
+
+def _resolve_active_org_for_user(
+    user_id: str,
+    *,
+    requested_org_id: str | None = None,
+    verified_email: str = "",
+    raise_on_error: bool = False,
+) -> dict[str, Any] | None:
     """Resolve the active org for *user_id* from membership data.
 
     Membership on org documents is authoritative. Legacy ``users.org_id`` is
@@ -310,16 +337,8 @@ def _heal_membership_from_verified_email(
             " AND EXISTS(SELECT VALUE m FROM m IN c.members WHERE LOWER(m.email) = @email)",
             parameters=[{"name": "@email", "value": email_lower}],
         )
-    except Exception:
-        if raise_on_error:
-            raise
-        logger.warning(
-            "Email-based org lookup failed for user=%s email=%s",
-            user_id,
-            verified_email,
-            exc_info=True,
-        )
-        return None
+    except Exception as exc:
+        raise OrganizationMembershipLookupError("Verified-email organization lookup failed") from exc
 
     if not results:
         return None
@@ -421,10 +440,10 @@ def _select_membership_org(
     try:
         user = read_item("users", user_id, user_id) or {}
     except Exception:
-        logger.warning("Failed to read legacy org preference for user=%s", user_id, exc_info=True)
         if raise_on_error:
             raise
-        user = {}
+        logger.warning("Failed to read legacy org preference for user=%s", user_id, exc_info=True)
+        return None
     preferred_org_id = str(user.get("org_id", "")).strip()
     if preferred_org_id:
         selected = next((o for o in orgs if o.get("org_id") == preferred_org_id), None)

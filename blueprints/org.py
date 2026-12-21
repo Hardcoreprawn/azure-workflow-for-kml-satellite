@@ -13,7 +13,7 @@ from typing import Any
 
 import azure.functions as func
 
-from blueprints._helpers import cors_headers, error_response, require_auth
+from blueprints._helpers import _requested_org_id, cors_headers, error_response, require_auth
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +51,10 @@ def org_endpoint(
     active_org: dict[str, Any] | None = None,
 ) -> func.HttpResponse:
     """Org discovery/setup: GET the active org or POST to create one."""
-    del auth_claims  # unused
     if req.method == "GET":
         return _get_org(req, active_org)
     if req.method == "POST":
-        return _create_org(req, user_id, active_org)
+        return _create_org(req, user_id, active_org, auth_claims)
     return error_response(405, "Method not allowed", req=req)
 
 
@@ -88,9 +87,17 @@ def _get_org(req: func.HttpRequest, org: dict[str, Any] | None) -> func.HttpResp
     )
 
 
-def _create_org(req: func.HttpRequest, user_id: str, existing: dict[str, Any] | None) -> func.HttpResponse:
+def _create_org(
+    req: func.HttpRequest,
+    user_id: str,
+    existing: dict[str, Any] | None,
+    auth_claims: dict[str, Any],
+) -> func.HttpResponse:
+    from treesight.security.auth import get_email_from_bearer_claims
     from treesight.security.orgs import create_org
-    from treesight.security.users import get_user
+
+    if _requested_org_id(req) and existing is None:
+        return error_response(403, "Requested organisation is unavailable or not accessible", req=req)
 
     # Check user doesn't already have an org
     if existing:
@@ -102,8 +109,7 @@ def _create_org(req: func.HttpRequest, user_id: str, existing: dict[str, Any] | 
         body = {}
 
     name = body.get("name", "My Organisation") if isinstance(body, dict) else "My Organisation"
-    user = get_user(user_id)
-    email = user.get("email", "") if user else ""
+    email = get_email_from_bearer_claims(auth_claims)
 
     org = create_org(user_id, name=str(name)[:200], email=email)
     safe = {k: v for k, v in org.items() if not k.startswith("_")}
@@ -393,10 +399,29 @@ def org_invite_revoke(
 @require_auth(policy="optional")
 def org_invite_accept(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """POST /api/org/invites/{token}/accept — accept an invitation by token."""
-    del auth_claims  # unused
     token = req.route_params.get("token", "")
     if not token:
         return error_response(400, "token is required", req=req)
+
+    from treesight.security.auth import get_email_from_bearer_claims
+    from treesight.security.users import record_user_sign_in
+
+    email = get_email_from_bearer_claims(auth_claims)
+    if not email:
+        return error_response(403, "A verified email is required to accept an invitation", req=req)
+
+    try:
+        record_user_sign_in(
+            user_id,
+            email=email,
+            display_name=auth_claims.get("name", "") if isinstance(auth_claims.get("name"), str) else "",
+            identity_provider=(
+                auth_claims.get("identityProvider", "") if isinstance(auth_claims.get("identityProvider"), str) else ""
+            ),
+        )
+    except Exception:
+        logger.exception("Unable to persist invitee profile user=%s", user_id)
+        return error_response(503, "User profile temporarily unavailable", req=req)
 
     from treesight.security.orgs import accept_invite_by_token
 
@@ -410,3 +435,6 @@ def org_invite_accept(req: func.HttpRequest, *, auth_claims: dict, user_id: str)
         )
     except ValueError as exc:
         return error_response(400, str(exc), req=req)
+    except Exception:
+        logger.exception("Unable to accept invitation user=%s", user_id)
+        return error_response(503, "Invitation service temporarily unavailable", req=req)

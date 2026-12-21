@@ -77,6 +77,13 @@ active organization. It does not weaken bearer authentication in production.
 There is no best-effort lookup mode: a failed store read is never treated as
 empty membership.
 
+Email-based identity recovery and invitation acceptance trust only the bearer
+claims `email` plus boolean `email_verified: true`. `preferred_username`, `upn`,
+and `emails` alone are not verification evidence. The CIAM access-token
+configuration must emit the verified email claim for those flows; when it does
+not, recovery is skipped and invite acceptance returns `403` rather than
+inferring verification from the token signature.
+
 | Policy | Routes | Why |
 | --- | --- | --- |
 | `required` | `PATCH /api/org`; `POST /api/org/invite`; `GET /api/org/members`; `PATCH`/`DELETE /api/org/members/{member_id}`; `GET /api/org/invites`; `PATCH /api/org/invites/{email}/revoke` | Org administration operates on membership or tenant state. |
@@ -107,6 +114,15 @@ routes use `skip` because their reads and writes are partitioned by `user_id`.
 Durable-bound routes keep auth in their handler-to-guard call path so Azure can
 resolve the Durable client binding against the route handler signature before
 the handler authorizes access.
+
+`REQUIRE_AUTH=false` permits anonymous access only on `skip` routes; `required`
+and `optional` routes still require a verified bearer token in local development.
+The browser upload flow calls `GET /api/org` before requesting an upload token.
+When that successful lookup returns `{ "org": null }`, it creates the caller's
+one-person workspace through `POST /api/org`; lookup failures never trigger
+workspace creation. Invite acceptance records the verified bearer email before
+the existing invitation-token/email match, and returns `503` if profile
+persistence is unavailable.
 
 Diagnostics require verified bearer identity, authoritative stored origin and
 current selected-org membership before Durable or telemetry reads. Anonymous
@@ -142,9 +158,11 @@ means the query completed successfully and found no runs.
 Run records and tickets preserve the authenticated reservation's originating
 `org_id`. History (`scope=user` and `scope=org`), parcel reviews/notes and saved
 analysis require the same selected org and current caller membership. Use the
-existing `org_id` query selector to choose an authorized workspace. Creator
-identity grants no bypass after leaving an org; unknown-origin records are
-excluded/denied. Origin filtering occurs before pagination, output and statistics.
+existing `org_id` query selector to choose an authorized workspace. An explicit
+selector that does not resolve to an authorized org returns `403` on
+`POST /api/org`; omit the selector when creating a new org. Creator identity
+grants no bypass after leaving an org; unknown-origin records are excluded/denied.
+Origin filtering occurs before pagination, output and statistics.
 
 Parcel notes and reviewer assessments are persisted on the run record and loaded
 with its evidence manifest. The evidence UI retains the draft and shows a visible

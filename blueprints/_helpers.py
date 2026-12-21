@@ -213,7 +213,12 @@ def _resolve_org_for_policy(
     """Apply the shared skip/optional/required organization lookup policy."""
     if policy == "skip":
         return None
-    active_org = _resolve_active_org(req, user_id, claims, raise_on_error=True)
+    try:
+        active_org = _resolve_active_org(req, user_id, claims, raise_on_error=True)
+    except ValueError as exc:
+        from treesight.security.orgs import OrganizationMembershipLookupError
+
+        raise OrganizationMembershipLookupError("Organization membership lookup failed") from exc
     if policy == "required" and active_org is None:
         raise OrgMembershipRequiredError("Organisation membership required")
     return active_org
@@ -333,11 +338,12 @@ def check_auth(
 ) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
     """Parse bearer JWT and return (claims, user_id, active_org).
 
-    Returns ({}, "anonymous", None) when no principal header is present and
-    REQUIRE_AUTH is not set. A required policy with no membership raises
-    ``OrgMembershipRequiredError``; token failures raise ``ValueError`` and
-    org lookup failures propagate for the caller to map to 503. Every caller
-    must choose an organization policy explicitly; ``skip`` returns no org.
+    Returns ({}, "anonymous", None) only for ``skip`` when no principal
+    header is present and REQUIRE_AUTH is not set. Required and optional
+    policies still require authentication. A required policy with no
+    membership raises ``OrgMembershipRequiredError``; token failures raise
+    ``ValueError`` and org lookup failures propagate for the caller to map to
+    503. Every caller must choose an organization policy explicitly.
     """
     if org_policy not in ("required", "optional", "skip"):
         raise ValueError("Invalid organisation policy")
@@ -348,7 +354,7 @@ def check_auth(
         active_org = _resolve_org_for_policy(req, uid, claims, org_policy)
         return claims, uid, active_org
 
-    if os.environ.get("REQUIRE_AUTH", "").lower() not in ("true", "1", "yes"):
+    if org_policy == "skip" and os.environ.get("REQUIRE_AUTH", "").lower() not in ("true", "1", "yes"):
         return {}, "anonymous", None
     raise ValueError("Authentication required")
 

@@ -547,7 +547,12 @@ def test_verified_email_lookup_failure_is_503_without_legacy_fallback(handler_na
     with (
         patch(
             "blueprints._helpers.verify_bearer_token",
-            return_value={"tid": "tenant", "oid": "user", "preferred_username": "user@example.com"},
+            return_value={
+                "tid": "tenant",
+                "oid": "user",
+                "email": "user@example.com",
+                "email_verified": True,
+            },
         ),
         patch("treesight.storage.cosmos.query_items", side_effect=query_items),
         patch("treesight.storage.cosmos.read_item", return_value={"org_id": "stale-org"}) as read_item,

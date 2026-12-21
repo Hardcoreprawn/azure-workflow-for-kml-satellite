@@ -144,6 +144,47 @@ def test_eudr_screening_contract_distinguishes_transient_results_from_saved_revi
         assert required in description, f"On-demand EUDR contract must state {required!r}"
 
 
+def test_org_scoped_billing_openapi_requires_membership_and_documents_outage() -> None:
+    spec = yaml.safe_load(OPENAPI.read_text())
+    paths = spec["paths"]
+    for path in ("/billing/status", "/billing/pool-status", "/eudr/billing", "/eudr/subscribe"):
+        method = "post" if path == "/eudr/subscribe" else "get"
+        responses = paths[path][method]["responses"]
+        assert "403" in responses
+        assert "503" in responses
+
+    pool_description = paths["/billing/pool-status"]["get"]["responses"]["200"]["description"].lower()
+    assert "no organisation" not in pool_description
+    eudr_description = paths["/eudr/billing"]["get"]["responses"]["200"]["description"].lower()
+    assert "no organisation" not in eudr_description
+    assert "404" not in paths["/eudr/subscribe"]["post"]["responses"]
+
+
+def test_optional_org_routes_document_setup_and_profile_bootstrap_failures() -> None:
+    paths = yaml.safe_load(OPENAPI.read_text())["paths"]
+    org_get = paths["/org"]["get"]["responses"]
+    org_post = paths["/org"]["post"]["responses"]
+    invite_accept = paths["/org/invites/{token}/accept"]["post"]["responses"]
+
+    assert "503" in org_get
+    assert {"403", "503"} <= org_post.keys()
+    assert {"403", "503"} <= invite_accept.keys()
+
+
+def test_required_org_admin_routes_document_membership_lookup_outages() -> None:
+    paths = yaml.safe_load(OPENAPI.read_text())["paths"]
+    operations = {
+        "/org/invite": ("post",),
+        "/org/members": ("get",),
+        "/org/members/{member_id}": ("patch", "delete"),
+        "/org/invites": ("get",),
+        "/org/invites/{email}/revoke": ("patch",),
+    }
+    for path, methods in operations.items():
+        for method in methods:
+            assert "503" in paths[path][method]["responses"], f"{method.upper()} {path} lacks 503"
+
+
 def _markdown_anchors(text: str) -> set[str]:
     """Return GitHub-style anchors for ATX headings in a Markdown document."""
     anchors: set[str] = set()
