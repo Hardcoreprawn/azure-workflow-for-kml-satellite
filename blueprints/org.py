@@ -20,6 +20,18 @@ logger = logging.getLogger(__name__)
 bp = func.Blueprint()
 
 
+def _safe_members(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{key: value for key, value in member.items() if not key.startswith("_")} for member in members]
+
+
+def _safe_org(org: dict[str, Any]) -> dict[str, Any]:
+    safe = {key: value for key, value in org.items() if not key.startswith("_")}
+    members = safe.get("members")
+    if isinstance(members, list):
+        safe["members"] = _safe_members([member for member in members if isinstance(member, dict)])
+    return safe
+
+
 def _require_org_owner(user_id: str, org_id: str) -> tuple[dict[str, Any] | None, func.HttpResponse | None]:
     """Return (org, None) if user is an owner, or (None, error_response)."""
     from treesight.security.orgs import get_org
@@ -79,7 +91,7 @@ def _get_org(req: func.HttpRequest, org: dict[str, Any] | None) -> func.HttpResp
             status_code=200,
             headers={**cors_headers(req), "Content-Type": "application/json"},
         )
-    safe = {k: v for k, v in org.items() if not k.startswith("_")}
+    safe = _safe_org(org)
     return func.HttpResponse(
         json.dumps({"org": safe}),
         status_code=200,
@@ -94,7 +106,11 @@ def _create_org(
     auth_claims: dict[str, Any],
 ) -> func.HttpResponse:
     from treesight.security.auth import get_email_from_bearer_claims
-    from treesight.security.orgs import create_org
+    from treesight.security.orgs import (
+        OrganizationIdCollisionError,
+        OrganizationMutationUnavailableError,
+        create_personal_org,
+    )
 
     if _requested_org_id(req) and existing is None:
         return error_response(403, "Requested organisation is unavailable or not accessible", req=req)
@@ -111,8 +127,13 @@ def _create_org(
     name = body.get("name", "My Organisation") if isinstance(body, dict) else "My Organisation"
     email = get_email_from_bearer_claims(auth_claims)
 
-    org = create_org(user_id, name=str(name)[:200], email=email)
-    safe = {k: v for k, v in org.items() if not k.startswith("_")}
+    try:
+        org = create_personal_org(user_id, name=str(name)[:200], email=email)
+    except OrganizationMutationUnavailableError:
+        return error_response(503, "Organization creation temporarily unavailable", req=req)
+    except OrganizationIdCollisionError as exc:
+        return error_response(409, str(exc), req=req)
+    safe = _safe_org(org)
     return func.HttpResponse(
         json.dumps({"org": safe}),
         status_code=201,
@@ -121,7 +142,7 @@ def _create_org(
 
 
 def _update_org(req: func.HttpRequest, user_id: str, org: dict[str, Any] | None) -> func.HttpResponse:
-    from treesight.security.orgs import update_org_name
+    from treesight.security.orgs import OrganizationMutationUnavailableError, update_org_name
 
     if not org:
         return error_response(403, "Organisation membership required", req=req)
@@ -142,8 +163,11 @@ def _update_org(req: func.HttpRequest, user_id: str, org: dict[str, Any] | None)
     if not name or not isinstance(name, str):
         return error_response(400, "name is required", req=req)
 
-    updated = update_org_name(org_id, name)
-    safe = {k: v for k, v in updated.items() if not k.startswith("_")}
+    try:
+        updated = update_org_name(org_id, name)
+    except OrganizationMutationUnavailableError:
+        return error_response(503, "Organization update temporarily unavailable", req=req)
+    safe = _safe_org(updated)
     return func.HttpResponse(
         json.dumps({"org": safe}),
         status_code=200,
@@ -216,7 +240,7 @@ def org_members_list(
     if not org_id:
         return error_response(403, "Organisation membership required", req=req)
 
-    members = list_members(org_id)
+    members = _safe_members(list_members(org_id))
     return func.HttpResponse(
         json.dumps({"members": members}),
         status_code=200,
@@ -265,10 +289,12 @@ def org_member_manage(
 
 
 def _remove_member(req: func.HttpRequest, org_id: str, member_id: str) -> func.HttpResponse:
-    from treesight.security.orgs import remove_member
+    from treesight.security.orgs import OrganizationMutationUnavailableError, remove_member
 
     try:
         remove_member(org_id, member_id)
+    except OrganizationMutationUnavailableError:
+        return error_response(503, "Organization update temporarily unavailable", req=req)
     except ValueError as exc:
         return error_response(400, str(exc), req=req)
 
@@ -280,7 +306,7 @@ def _remove_member(req: func.HttpRequest, org_id: str, member_id: str) -> func.H
 
 
 def _change_role(req: func.HttpRequest, org_id: str, member_id: str) -> func.HttpResponse:
-    from treesight.security.orgs import change_member_role
+    from treesight.security.orgs import OrganizationMutationUnavailableError, change_member_role
 
     try:
         body = req.get_json()
@@ -293,10 +319,12 @@ def _change_role(req: func.HttpRequest, org_id: str, member_id: str) -> func.Htt
 
     try:
         org = change_member_role(org_id, member_id, role)
+    except OrganizationMutationUnavailableError:
+        return error_response(503, "Organization update temporarily unavailable", req=req)
     except ValueError as exc:
         return error_response(400, str(exc), req=req)
 
-    safe = {k: v for k, v in org.items() if not k.startswith("_")}
+    safe = _safe_org(org)
     return func.HttpResponse(
         json.dumps({"org": safe}),
         status_code=200,
@@ -427,7 +455,7 @@ def org_invite_accept(req: func.HttpRequest, *, auth_claims: dict, user_id: str)
 
     try:
         org = accept_invite_by_token(token, user_id)
-        safe = {k: v for k, v in org.items() if not k.startswith("_")}
+        safe = _safe_org(org)
         return func.HttpResponse(
             json.dumps({"org": safe}),
             status_code=200,

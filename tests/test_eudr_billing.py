@@ -181,42 +181,38 @@ class TestEudrGraduatedOverage:
 class TestConsumeEudrTrial:
     """Consuming a trial assessment increments the org counter."""
 
-    @patch(_UPSERT_ITEM)
-    @patch(_GET_ORG)
-    def test_consumes_one_assessment(self, mock_get_org, mock_upsert):
+    @patch("treesight.security.orgs.update_org_with_etag")
+    def test_consumes_one_assessment(self, mock_mutate_org):
         from treesight.security.eudr_billing import consume_eudr_trial
 
-        mock_get_org.return_value = {
-            "id": "org-1",
-            "org_id": "org-1",
-            "eudr_assessments_used": 0,
-        }
+        updated: dict = {}
+
+        def mutate(_org_id, operation):
+            updated.update(operation({"id": "org-1", "org_id": "org-1", "eudr_assessments_used": 0}))
+            return updated
+
+        mock_mutate_org.side_effect = mutate
         consume_eudr_trial("org-1")
-        doc = mock_upsert.call_args[0][1]
-        assert doc["eudr_assessments_used"] == 1
+        assert updated["eudr_assessments_used"] == 1
 
-    @patch(_UPSERT_ITEM)
-    @patch(_GET_ORG)
-    def test_raises_when_trial_exhausted(self, mock_get_org, mock_upsert):
+    @patch("treesight.security.orgs.update_org_with_etag")
+    def test_raises_when_trial_exhausted(self, mock_mutate_org):
         from treesight.security.eudr_billing import consume_eudr_trial
 
-        mock_get_org.return_value = {
-            "id": "org-1",
-            "org_id": "org-1",
-            "eudr_assessments_used": EUDR_FREE_ASSESSMENTS,
-        }
+        mock_mutate_org.side_effect = lambda _org_id, operation: operation(
+            {"id": "org-1", "org_id": "org-1", "eudr_assessments_used": EUDR_FREE_ASSESSMENTS}
+        )
         with pytest.raises(ValueError, match=r"free.*exhausted"):
             consume_eudr_trial("org-1")
-        mock_upsert.assert_not_called()
+        mock_mutate_org.assert_called_once()
 
-    @patch(_UPSERT_ITEM)
-    @patch(_GET_ORG)
-    def test_raises_for_nonexistent_org(self, mock_get_org, mock_upsert):
+    @patch("treesight.security.orgs.update_org_with_etag", return_value=None)
+    def test_raises_for_nonexistent_org(self, mock_mutate_org):
         from treesight.security.eudr_billing import consume_eudr_trial
 
-        mock_get_org.return_value = None
         with pytest.raises(ValueError, match="not found"):
             consume_eudr_trial("missing")
+        mock_mutate_org.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -409,16 +405,17 @@ class TestGetEudrBillingStatus:
 class TestSaveEudrSubscription:
     """Saving an EUDR subscription updates the org billing fields."""
 
-    @patch(_UPSERT_ITEM)
-    @patch(_GET_ORG)
-    def test_saves_subscription_fields(self, mock_get_org, mock_upsert):
+    @patch("treesight.security.orgs.update_org_with_etag")
+    def test_saves_subscription_fields(self, mock_mutate_org):
         from treesight.security.eudr_billing import save_eudr_subscription
 
-        mock_get_org.return_value = {
-            "id": "org-1",
-            "org_id": "org-1",
-            "billing": {},
-        }
+        updated: dict = {}
+
+        def mutate(_org_id, operation):
+            updated.update(operation({"id": "org-1", "org_id": "org-1", "billing": {}}))
+            return updated
+
+        mock_mutate_org.side_effect = mutate
         save_eudr_subscription(
             "org-1",
             tier="eudr_pro",
@@ -426,20 +423,91 @@ class TestSaveEudrSubscription:
             stripe_customer_id="cus_abc",
             stripe_subscription_id="sub_123",
         )
-        doc = mock_upsert.call_args[0][1]
+        doc = updated
         assert doc["billing"]["eudr_tier"] == "eudr_pro"
         assert doc["billing"]["eudr_status"] == "active"
         assert doc["billing"]["stripe_customer_id"] == "cus_abc"
         assert doc["billing"]["stripe_subscription_id"] == "sub_123"
 
-    @patch(_UPSERT_ITEM)
-    @patch(_GET_ORG)
-    def test_raises_for_nonexistent_org(self, mock_get_org, mock_upsert):
+    @patch("treesight.security.orgs.update_org_with_etag", return_value=None)
+    def test_raises_for_nonexistent_org(self, mock_mutate_org):
         from treesight.security.eudr_billing import save_eudr_subscription
 
-        mock_get_org.return_value = None
         with pytest.raises(ValueError, match="not found"):
             save_eudr_subscription("missing", tier="eudr_pro", status="active")
+        mock_mutate_org.assert_called_once()
+
+
+@pytest.mark.parametrize("operation", ["consume_trial", "save_subscription"])
+def test_eudr_org_updates_retry_and_preserve_concurrent_membership_state(operation):
+    from copy import deepcopy
+
+    from treesight.security.eudr_billing import consume_eudr_trial, save_eudr_subscription
+    from treesight.storage.cosmos import EtagPreconditionFailedError
+
+    class OrgContainer:
+        def __init__(self):
+            self.document = {
+                "id": "org-race",
+                "org_id": "org-race",
+                "eudr_assessments_used": 0,
+                "billing": {},
+                "members": [{"user_id": "alias", "email": "shared@example.com"}],
+            }
+            self.version = 1
+            self.race_triggered = False
+            self.upsert_calls = 0
+            self.replace_calls = 0
+
+        def read_item(self, *, item, partition_key):
+            document = deepcopy(self.document)
+            document["_etag"] = str(self.version)
+            return document
+
+        def upsert_item(self, document):
+            self.upsert_calls += 1
+            self.document["members"][0]["_email_recovery_disabled"] = True
+            self.version += 1
+            self.document = deepcopy(document)
+            self.version += 1
+            return self.document
+
+    container = OrgContainer()
+
+    def read_item_with_etag(_container_name, _item_id, _partition_key):
+        document = deepcopy(container.document)
+        document["_etag"] = str(container.version)
+        return document, str(container.version)
+
+    def replace_item_with_etag(_container_name, document, *, etag):
+        container.replace_calls += 1
+        if not container.race_triggered:
+            container.race_triggered = True
+            container.document["members"][0]["_email_recovery_disabled"] = True
+            container.version += 1
+        if etag != str(container.version):
+            raise EtagPreconditionFailedError("Concurrent membership update won")
+        container.document = deepcopy(document)
+        container.version += 1
+        return container.document
+
+    with (
+        patch("treesight.storage.cosmos.get_container", return_value=container),
+        patch("treesight.storage.cosmos.read_item_with_etag", side_effect=read_item_with_etag),
+        patch("treesight.storage.cosmos.replace_item_with_etag", side_effect=replace_item_with_etag),
+    ):
+        if operation == "consume_trial":
+            consume_eudr_trial("org-race")
+        else:
+            save_eudr_subscription("org-race", tier="eudr_pro", status="active")
+
+    assert container.document["members"][0]["_email_recovery_disabled"] is True
+    assert container.upsert_calls == 0
+    assert container.replace_calls == 2
+    if operation == "consume_trial":
+        assert container.document["eudr_assessments_used"] == 1
+    else:
+        assert container.document["billing"]["eudr_tier"] == "eudr_pro"
 
 
 # ---------------------------------------------------------------------------

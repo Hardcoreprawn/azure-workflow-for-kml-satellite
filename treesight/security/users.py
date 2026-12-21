@@ -28,6 +28,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+class UserStoreUnavailableError(RuntimeError):
+    """Raised when the user profile store cannot distinguish absence from failure."""
+
+
 def _preserve_quota_fields(doc: dict[str, Any], latest: dict[str, Any] | None) -> None:
     """Merge quota fields from latest persisted user doc into *doc*.
 
@@ -128,6 +132,18 @@ def get_user(user_id: str) -> dict[str, Any] | None:
     except Exception:
         logger.warning("Failed to read user=%s", user_id, exc_info=True)
         return None
+
+
+def get_user_strict(user_id: str) -> dict[str, Any] | None:
+    """Read a user profile, raising when Cosmos is unavailable or the read fails."""
+    from treesight.storage.cosmos import cosmos_available, read_item
+
+    if not cosmos_available():
+        raise UserStoreUnavailableError("User profile store unavailable")
+    try:
+        return read_item("users", user_id, user_id)
+    except Exception as exc:
+        raise UserStoreUnavailableError("User profile store unavailable") from exc
 
 
 def is_billing_allowed(user_id: str) -> bool:

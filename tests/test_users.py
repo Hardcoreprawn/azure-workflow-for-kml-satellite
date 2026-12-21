@@ -770,6 +770,19 @@ def _make_account_req(
 class TestAccountProfileEndpoint:
     """Tests for PATCH /api/user/profile"""
 
+    def test_profile_probe_returns_503_on_cosmos_failure(self):
+        from treesight.security.users import UserStoreUnavailableError
+
+        with patch(
+            "treesight.security.users.get_user_strict",
+            side_effect=UserStoreUnavailableError("User profile store unavailable"),
+        ):
+            from blueprints.account import get_profile_endpoint
+
+            response = get_profile_endpoint(_make_account_req(method="GET", url="/api/user"))
+
+        assert response.status_code == 503
+
     def test_requires_auth(self, monkeypatch):
         monkeypatch.setenv("REQUIRE_AUTH", "true")
         from blueprints.account import update_profile_endpoint

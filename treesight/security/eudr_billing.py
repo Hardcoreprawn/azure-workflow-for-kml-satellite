@@ -123,20 +123,18 @@ def consume_eudr_trial(org_id: str) -> None:
 
     Raises ValueError if the org doesn't exist or the trial is exhausted.
     """
-    from treesight.security.orgs import get_org
-    from treesight.storage.cosmos import upsert_item
+    from treesight.security.orgs import update_org_with_etag
 
-    org = get_org(org_id)
-    if not org:
+    def consume(org: dict[str, Any]) -> dict[str, Any]:
+        used = org.get("eudr_assessments_used", 0)
+        if used >= EUDR_FREE_ASSESSMENTS:
+            raise ValueError(f"Org {org_id} free trial exhausted ({used}/{EUDR_FREE_ASSESSMENTS})")
+        return {**org, "eudr_assessments_used": used + 1}
+
+    org = update_org_with_etag(org_id, consume)
+    if org is None:
         raise ValueError(f"Org {org_id} not found")
-
-    used = org.get("eudr_assessments_used", 0)
-    if used >= EUDR_FREE_ASSESSMENTS:
-        raise ValueError(f"Org {org_id} free trial exhausted ({used}/{EUDR_FREE_ASSESSMENTS})")
-
-    org["eudr_assessments_used"] = used + 1
-    upsert_item("orgs", org)
-    logger.info("EUDR trial consumed org=%s used=%d", org_id, used + 1)
+    logger.info("EUDR trial consumed org=%s used=%d", org_id, org["eudr_assessments_used"])
 
 
 # ---------------------------------------------------------------------------
@@ -270,24 +268,28 @@ def save_eudr_subscription(
     stripe_subscription_item_id: str | None = None,
 ) -> None:
     """Persist EUDR subscription state on the org document."""
-    from treesight.security.orgs import get_org
-    from treesight.storage.cosmos import upsert_item
+    from treesight.security.orgs import update_org_with_etag
 
-    org = get_org(org_id)
-    if not org:
+    def save_subscription(org: dict[str, Any]) -> dict[str, Any]:
+        billing_raw = org.get("billing", {})
+        if not isinstance(billing_raw, dict):
+            raise ValueError(f"Org {org_id} billing state is malformed")
+        billing = {
+            **billing_raw,
+            "eudr_tier": tier,
+            "eudr_status": status,
+        }
+        if stripe_customer_id:
+            billing["stripe_customer_id"] = stripe_customer_id
+        if stripe_subscription_id:
+            billing["stripe_subscription_id"] = stripe_subscription_id
+        if stripe_subscription_item_id:
+            billing["stripe_subscription_item_id"] = stripe_subscription_item_id
+        return {**org, "billing": billing}
+
+    org = update_org_with_etag(org_id, save_subscription)
+    if org is None:
         raise ValueError(f"Org {org_id} not found")
-
-    billing = org.get("billing", {})
-    billing["eudr_tier"] = tier
-    billing["eudr_status"] = status
-    if stripe_customer_id:
-        billing["stripe_customer_id"] = stripe_customer_id
-    if stripe_subscription_id:
-        billing["stripe_subscription_id"] = stripe_subscription_id
-    if stripe_subscription_item_id:
-        billing["stripe_subscription_item_id"] = stripe_subscription_item_id
-    org["billing"] = billing
-    upsert_item("orgs", org)
     logger.info(
         "EUDR subscription saved org=%s tier=%s status=%s",
         org_id,

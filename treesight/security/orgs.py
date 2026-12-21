@@ -6,6 +6,7 @@ the Cosmos ``orgs`` container (partition key ``/org_id``).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from collections.abc import Callable
@@ -23,6 +24,36 @@ INVITE_TTL_DAYS = 7
 
 class OrganizationMembershipLookupError(RuntimeError):
     """Raised when the authoritative organization-membership query fails."""
+
+
+class OrganizationMutationUnavailableError(RuntimeError):
+    """Raised when a conditional org mutation cannot complete safely."""
+
+
+class OrganizationIdCollisionError(ValueError):
+    """Raised when an org ID exists but the caller is not a current member."""
+
+
+def update_org_with_etag(
+    org_id: str,
+    transform: Callable[[dict[str, Any]], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """Apply a pure org-document transform with bounded ETag/If-Match retries.
+
+    Transforms are reapplied to the latest document and must not perform I/O or
+    external side effects. Returning ``None`` means the document needs no
+    update. A missing org returns ``None``; exhausted conflicts fail closed.
+    """
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        ItemMutationUnavailableError,
+        update_item_with_etag,
+    )
+
+    try:
+        return update_item_with_etag("orgs", org_id, org_id, transform)
+    except (EtagPreconditionFailedError, ItemMutationUnavailableError) as exc:
+        raise OrganizationMutationUnavailableError("Organization update temporarily unavailable") from exc
 
 
 # ── Invite Token Helpers ──────────────────────────────────────
@@ -96,6 +127,24 @@ def validate_invite_token(token: str) -> dict[str, Any] | None:
 # ── Org CRUD ──────────────────────────────────────────────────
 
 
+def personal_org_id_for_user(user_id: str) -> str:
+    """Return the stable, opaque org ID reserved for one user's personal workspace."""
+    if not user_id:
+        raise ValueError("user_id is required")
+    digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+    return f"personal-{digest}"
+
+
+def create_personal_org(
+    user_id: str,
+    *,
+    name: str = "My Organisation",
+    email: str = "",
+) -> dict[str, Any]:
+    """Create or safely reuse the caller's single personal org using atomic create-if-absent."""
+    return create_org(user_id, name=name, email=email, org_id=personal_org_id_for_user(user_id))
+
+
 def create_org(
     user_id: str,
     *,
@@ -104,18 +153,9 @@ def create_org(
     org_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a new organisation with *user_id* as the initial owner."""
-    from treesight.storage.cosmos import read_item, upsert_item
+    from treesight.storage.cosmos import create_item_if_absent, read_item
 
     org_id = org_id or str(uuid.uuid4())
-
-    # Deterministic personal org ids may race on first submission. If the org
-    # already exists, return it as-is instead of overwriting billing/usage state.
-    existing = read_item("orgs", org_id, org_id)
-    if existing:
-        _set_user_org(user_id, org_id, "owner")
-        logger.info("Org already exists org_id=%s for user=%s", org_id, user_id)
-        return existing
-
     now = datetime.now(UTC).isoformat()
 
     doc: dict[str, Any] = {
@@ -136,10 +176,33 @@ def create_org(
         "billing": {},
     }
 
-    upsert_item("orgs", doc)
-    _set_user_org(user_id, org_id, "owner")
-    logger.info("Org created org_id=%s by user=%s", org_id, user_id)
-    return doc
+    created = create_item_if_absent("orgs", doc)
+    if created is not None:
+        _set_user_org(user_id, org_id, "owner")
+        logger.info("Org created org_id=%s by user=%s", org_id, user_id)
+        return created
+
+    try:
+        existing = read_item("orgs", org_id, org_id)
+    except Exception as exc:
+        raise OrganizationMutationUnavailableError("Organization creation temporarily unavailable") from exc
+    if existing is None:
+        raise OrganizationMutationUnavailableError("Organization creation conflicted but winner is unavailable")
+    members = existing.get("members", [])
+    member = (
+        next(
+            (entry for entry in members if isinstance(entry, dict) and entry.get("user_id") == user_id),
+            None,
+        )
+        if isinstance(members, list)
+        else None
+    )
+    if member is None:
+        raise OrganizationIdCollisionError("Organization already exists and caller is not a member")
+
+    _set_user_org(user_id, org_id, str(member.get("role", "member")))
+    logger.info("Existing org creation request reused org_id=%s for user=%s", org_id, user_id)
+    return existing
 
 
 def get_org(org_id: str) -> dict[str, Any] | None:
@@ -151,13 +214,13 @@ def get_org(org_id: str) -> dict[str, Any] | None:
 
 def update_org_name(org_id: str, name: str) -> dict[str, Any]:
     """Update the org display name."""
-    from treesight.storage.cosmos import upsert_item
 
-    org = get_org(org_id)
+    def rename(org: dict[str, Any]) -> dict[str, Any]:
+        return {**org, "name": name[:200]}
+
+    org = update_org_with_etag(org_id, rename)
     if not org:
         raise ValueError(f"Org {org_id} not found")
-    org["name"] = name[:200]
-    upsert_item("orgs", org)
     return org
 
 
@@ -243,6 +306,13 @@ def _resolve_active_org_for_user(
         if not org_id:
             return None
         org = get_org(org_id)
+        if not org:
+            return None
+        members = org.get("members")
+        if not isinstance(members, list) or not any(
+            isinstance(member, dict) and member.get("user_id") == user_id for member in members
+        ):
+            return None
         if org and not requested:
             # Self-heal the legacy ``users.org_id`` pointer only for the
             # default (non-requested) resolution, and only when it actually
@@ -343,6 +413,12 @@ def _heal_membership_from_verified_email(
     if not results:
         return None
 
+    eligible_sources = _eligible_verified_email_sources(results, email_lower)
+    if len(eligible_sources) != 1:
+        if len(eligible_sources) > 1:
+            logger.warning("Verified-email org recovery is ambiguous for user=%s", user_id)
+        return None
+
     # Sort deterministically: oldest org first (same tie-breaking as _select_membership_org).
     candidates = sorted(
         results,
@@ -355,7 +431,6 @@ def _heal_membership_from_verified_email(
             user_id,
             verified_email,
             email_lower,
-            raise_on_error=raise_on_error,
         )
         if handled:
             return org
@@ -363,64 +438,87 @@ def _heal_membership_from_verified_email(
     return None
 
 
+def _eligible_verified_email_sources(
+    orgs: list[dict[str, Any]],
+    email_lower: str,
+) -> set[tuple[str, str]]:
+    sources: set[tuple[str, str]] = set()
+    for org in orgs:
+        org_id = str(org.get("org_id", "")).strip()
+        members = org.get("members", [])
+        if not org_id or not isinstance(members, list):
+            continue
+        for member in members:
+            if not isinstance(member, dict) or member.get("_email_recovery_disabled", False):
+                continue
+            member_id = member.get("user_id")
+            member_email = member.get("email")
+            if (
+                isinstance(member_id, str)
+                and isinstance(member_email, str)
+                and member_email.strip().lower() == email_lower
+            ):
+                sources.add((org_id, member_id))
+    return sources
+
+
 def _heal_membership_candidate(
     candidate: dict[str, Any],
     user_id: str,
     verified_email: str,
     email_lower: str,
-    *,
-    raise_on_error: bool,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Try to heal one verified-email candidate; report whether it was decisive."""
-    members = candidate.get("members", [])
-    existing_uid_member = next((member for member in members if member.get("user_id") == user_id), None)
-    if existing_uid_member is not None:
-        uid_email = str(existing_uid_member.get("email", "")).strip().lower()
-        if uid_email == email_lower:
-            return True, get_org(str(candidate.get("org_id", "")))
-        return False, None
-
-    revoked_member_ids = candidate.get("_revoked_member_ids", [])
-    if not isinstance(revoked_member_ids, list) or user_id in revoked_member_ids:
-        return True, None
-
-    existing_member = next(
-        (
-            member
-            for member in members
-            if isinstance(member.get("email"), str) and member["email"].strip().lower() == email_lower
-        ),
-        None,
-    )
-    if existing_member is None:
-        return False, None
-
     org_id = str(candidate.get("org_id", "")).strip()
     if not org_id:
         return False, None
+    joined_at = datetime.now(UTC).isoformat()
 
-    role = str(existing_member.get("role", "member"))
-    try:
-        org = add_member(org_id, user_id, email=verified_email, role=role)
-        logger.info(
-            "Membership healed via verified email org=%s user=%s role=%s",
-            org_id,
-            user_id,
-            role,
+    def heal(org: dict[str, Any]) -> dict[str, Any] | None:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+            return None
+
+        existing_uid_member = next((member for member in members if member.get("user_id") == user_id), None)
+        if existing_uid_member is not None:
+            return None
+
+        source_member = next(
+            (
+                member
+                for member in members
+                if not member.get("_email_recovery_disabled", False)
+                and isinstance(member.get("email"), str)
+                and member["email"].strip().lower() == email_lower
+            ),
+            None,
         )
-        return True, org
-    except ValueError:
-        return True, get_org(org_id)
-    except Exception:
-        if raise_on_error:
-            raise
-        logger.warning(
-            "Failed to heal membership org=%s user=%s",
-            org_id,
-            user_id,
-            exc_info=True,
-        )
+        if source_member is None:
+            return None
+
+        role = str(source_member.get("role", "member"))
+        return {
+            **org,
+            "members": [
+                *members,
+                {
+                    "user_id": user_id,
+                    "email": verified_email,
+                    "role": role,
+                    "joined_at": joined_at,
+                    "_email_recovered": True,
+                },
+            ],
+        }
+
+    org = update_org_with_etag(org_id, heal)
+    if org is None:
         return False, None
+    member = next((entry for entry in org.get("members", []) if entry.get("user_id") == user_id), None)
+    if not isinstance(member, dict) or str(member.get("email", "")).strip().lower() != email_lower:
+        return False, None
+    logger.info("Membership healed via verified email org=%s user=%s role=%s", org_id, user_id, member.get("role"))
+    return True, org
 
 
 def _select_membership_org(
@@ -508,88 +606,93 @@ def add_member(
     role: str = "member",
 ) -> dict[str, Any]:
     """Add a member to an org."""
-    from treesight.storage.cosmos import upsert_item
+    joined_at = datetime.now(UTC).isoformat()
 
-    org = get_org(org_id)
-    if not org:
-        raise ValueError(f"Org {org_id} not found")
-
-    members = org.get("members", [])
-    if any(m["user_id"] == user_id for m in members):
-        raise ValueError(f"User {user_id} is already a member")
-
-    revoked_member_ids = org.get("_revoked_member_ids", [])
-    if not isinstance(revoked_member_ids, list):
-        revoked_member_ids = []
-    org["_revoked_member_ids"] = [revoked_id for revoked_id in revoked_member_ids if revoked_id != user_id]
-
-    members.append(
-        {
+    def add(org: dict[str, Any]) -> dict[str, Any]:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+            raise ValueError("Organization member list is malformed")
+        if any(member.get("user_id") == user_id for member in members):
+            raise ValueError(f"User {user_id} is already a member")
+        new_member = {
             "user_id": user_id,
             "email": email,
             "role": role,
-            "joined_at": datetime.now(UTC).isoformat(),
+            "joined_at": joined_at,
         }
-    )
-    org["members"] = members
-    upsert_item("orgs", org)
+        return {**org, "members": [*members, new_member]}
+
+    org = update_org_with_etag(org_id, add)
+    if org is None:
+        raise ValueError(f"Org {org_id} not found")
     _set_user_org(user_id, org_id, role)
     return org
 
 
 def remove_member(org_id: str, user_id: str) -> dict[str, Any]:
     """Remove a member from an org.  Cannot remove the last owner."""
-    from treesight.storage.cosmos import upsert_item
 
-    org = get_org(org_id)
-    if not org:
+    def remove(org: dict[str, Any]) -> dict[str, Any]:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+            raise ValueError("Organization member list is malformed")
+        target = next((member for member in members if member.get("user_id") == user_id), None)
+        if target is None:
+            raise ValueError(f"User {user_id} is not a member")
+
+        if target.get("role") == "owner":
+            owners = [member for member in members if member.get("role") == "owner"]
+            if len(owners) <= 1:
+                raise ValueError("Cannot remove the last owner — transfer ownership first")
+
+        target_email = str(target.get("email", "")).strip().lower()
+        remaining: list[dict[str, Any]] = []
+        for member in members:
+            if member.get("user_id") == user_id:
+                continue
+            member_email = str(member.get("email", "")).strip().lower()
+            same_email = bool(target_email) and member_email == target_email
+            if same_email and member.get("_email_recovered", False):
+                continue
+            if same_email:
+                remaining.append({**member, "_email_recovery_disabled": True})
+            else:
+                remaining.append(member)
+        return {**org, "members": remaining}
+
+    org = update_org_with_etag(org_id, remove)
+    if org is None:
         raise ValueError(f"Org {org_id} not found")
-
-    members = org.get("members", [])
-    target = next((m for m in members if m["user_id"] == user_id), None)
-    if not target:
-        raise ValueError(f"User {user_id} is not a member")
-
-    if target["role"] == "owner":
-        owners = [m for m in members if m["role"] == "owner"]
-        if len(owners) <= 1:
-            raise ValueError("Cannot remove the last owner — transfer ownership first")
-
-    org["members"] = [m for m in members if m["user_id"] != user_id]
-    revoked_member_ids = org.get("_revoked_member_ids", [])
-    if not isinstance(revoked_member_ids, list):
-        revoked_member_ids = []
-    if user_id not in revoked_member_ids:
-        revoked_member_ids.append(user_id)
-    org["_revoked_member_ids"] = revoked_member_ids
-    upsert_item("orgs", org)
     _clear_user_org(user_id)
     return org
 
 
 def change_member_role(org_id: str, user_id: str, new_role: str) -> dict[str, Any]:
     """Change a member's role.  Blocked if demoting the last owner."""
-    from treesight.storage.cosmos import upsert_item
-
     if new_role not in ("owner", "member"):
         raise ValueError(f"Invalid role: {new_role}")
 
-    org = get_org(org_id)
-    if not org:
+    def update_role(org: dict[str, Any]) -> dict[str, Any]:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+            raise ValueError("Organization member list is malformed")
+        target = next((member for member in members if member.get("user_id") == user_id), None)
+        if target is None:
+            raise ValueError(f"User {user_id} is not a member")
+
+        if target.get("role") == "owner" and new_role == "member":
+            owners = [member for member in members if member.get("role") == "owner"]
+            if len(owners) <= 1:
+                raise ValueError("Cannot demote the last owner — promote someone else first")
+
+        updated_members = [
+            {**member, "role": new_role} if member.get("user_id") == user_id else member for member in members
+        ]
+        return {**org, "members": updated_members}
+
+    org = update_org_with_etag(org_id, update_role)
+    if org is None:
         raise ValueError(f"Org {org_id} not found")
-
-    members = org.get("members", [])
-    target = next((m for m in members if m["user_id"] == user_id), None)
-    if not target:
-        raise ValueError(f"User {user_id} is not a member")
-
-    if target["role"] == "owner" and new_role == "member":
-        owners = [m for m in members if m["role"] == "owner"]
-        if len(owners) <= 1:
-            raise ValueError("Cannot demote the last owner — promote someone else first")
-
-    target["role"] = new_role
-    upsert_item("orgs", org)
     _set_user_org(user_id, org_id, new_role)
     return org
 

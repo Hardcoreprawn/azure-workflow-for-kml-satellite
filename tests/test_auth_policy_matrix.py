@@ -484,7 +484,7 @@ def test_org_independent_routes_do_not_resolve_active_org(route_kind):
         patch(
             "blueprints._helpers._resolve_active_org", side_effect=AssertionError("unexpected org lookup")
         ) as resolve,
-        patch("treesight.security.users.get_user", return_value={"user_id": "user"}),
+        patch("treesight.security.users.get_user_strict", return_value={"user_id": "user"}),
         patch("blueprints.catalogue.list_entries", return_value=([], 0)),
         patch("treesight.security.feature_gate.billing_allowed", return_value=False),
     ):

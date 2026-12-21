@@ -98,10 +98,36 @@ def _mock_cosmos():  # noqa: C901
 
 def _apply_patches(stack, store, upsert, read, delete, query):
     """Apply all Cosmos mock patches using an ExitStack."""
+    import copy
+
+    from treesight.storage.cosmos import EtagPreconditionFailedError
+
+    def read_with_etag(container: str, item_id: str, partition_key: str):
+        document = read(container, item_id, partition_key)
+        if document is None:
+            return None
+        return copy.deepcopy(document), json.dumps(document, sort_keys=True, default=str)
+
+    def replace_with_etag(container: str, item: dict, *, etag: str):
+        partition_key = str(item.get("org_id", item["id"]))
+        current = read(container, item["id"], partition_key)
+        current_etag = json.dumps(current, sort_keys=True, default=str) if current is not None else None
+        if current_etag != etag:
+            raise EtagPreconditionFailedError("The document changed during the test operation")
+        return upsert(container, item)
+
+    def create_if_absent(container: str, item: dict):
+        if f"{container}:{item['id']}" in store:
+            return None
+        return upsert(container, item)
+
     stack.enter_context(patch(f"{_COSMOS_PKG}.upsert_item", side_effect=upsert))
+    stack.enter_context(patch(f"{_COSMOS_PKG}.create_item_if_absent", side_effect=create_if_absent))
     stack.enter_context(patch(f"{_COSMOS_PKG}.read_item", side_effect=read))
     stack.enter_context(patch(f"{_COSMOS_PKG}.delete_item", side_effect=delete))
     stack.enter_context(patch(f"{_COSMOS_PKG}.query_items", side_effect=query))
+    stack.enter_context(patch(f"{_COSMOS_PKG}.read_item_with_etag", side_effect=read_with_etag))
+    stack.enter_context(patch(f"{_COSMOS_PKG}.replace_item_with_etag", side_effect=replace_with_etag))
     stack.enter_context(patch(f"{_COSMOS_PKG}.cosmos_available", return_value=True))
 
 
@@ -126,6 +152,94 @@ class TestOrgService:
         assert user_doc is not None
         assert user_doc["org_id"] == org["org_id"]
         assert user_doc["org_role"] == "owner"
+
+    def test_personal_org_creation_uses_one_opaque_stable_id_and_preserves_winner(self):
+        from treesight.security.orgs import create_personal_org
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            first = create_personal_org("tenant:user", name="First name", email="user@example.com")
+            store[f"orgs:{first['org_id']}"]["usage"] = {"runs_completed": 4}
+            second = create_personal_org("tenant:user", name="Different retry name", email="user@example.com")
+
+        assert first["org_id"] == second["org_id"]
+        assert first["org_id"].startswith("personal-")
+        assert "tenant:user" not in first["org_id"]
+        assert second["name"] == "First name"
+        assert second["usage"] == {"runs_completed": 4}
+        assert len([key for key in store if key.startswith("orgs:personal-")]) == 1
+        assert store["users:tenant:user"]["org_id"] == first["org_id"]
+
+    def test_create_org_uses_atomic_create_if_absent(self):
+        from treesight.security.orgs import create_org
+
+        created = {"id": "org-new", "org_id": "org-new", "members": [{"user_id": "owner", "role": "owner"}]}
+        with (
+            patch("treesight.storage.cosmos.create_item_if_absent", return_value=created) as create_item,
+            patch("treesight.storage.cosmos.upsert_item") as upsert,
+            patch("treesight.storage.cosmos.read_item", return_value=None),
+            patch("treesight.security.orgs._set_user_org") as set_pointer,
+        ):
+            result = create_org("owner", org_id="org-new")
+
+        assert result == created
+        create_item.assert_called_once()
+        upsert.assert_not_called()
+        set_pointer.assert_called_once_with("owner", "org-new", "owner")
+
+    def test_create_org_collision_only_reuses_existing_membership(self):
+        from treesight.security.orgs import create_org
+
+        existing = {
+            "id": "org-shared",
+            "org_id": "org-shared",
+            "name": "Existing org",
+            "members": [{"user_id": "owner", "role": "owner"}],
+            "billing": {"eudr_status": "active"},
+            "usage": {"runs_completed": 7},
+        }
+        with (
+            patch("treesight.storage.cosmos.create_item_if_absent", return_value=None) as create_item,
+            patch("treesight.storage.cosmos.read_item", return_value=existing),
+            patch("treesight.security.orgs._set_user_org") as set_pointer,
+        ):
+            result = create_org("owner", org_id="org-shared", name="retry name")
+
+        assert result is existing
+        assert result["name"] == "Existing org"
+        assert result["billing"] == {"eudr_status": "active"}
+        assert result["usage"] == {"runs_completed": 7}
+        create_item.assert_called_once()
+        set_pointer.assert_called_once_with("owner", "org-shared", "owner")
+
+    def test_create_org_collision_does_not_claim_another_users_org(self):
+        from treesight.security.orgs import create_org
+
+        existing = {
+            "id": "org-shared",
+            "org_id": "org-shared",
+            "members": [{"user_id": "different-owner", "role": "owner"}],
+        }
+        with (
+            patch("treesight.storage.cosmos.create_item_if_absent", return_value=None),
+            patch("treesight.storage.cosmos.read_item", return_value=existing),
+            patch("treesight.security.orgs._set_user_org") as set_pointer,
+            pytest.raises(ValueError, match="already exists and caller is not a member"),
+        ):
+            create_org("attacker", org_id="org-shared")
+
+        set_pointer.assert_not_called()
+
+    def test_create_org_conflict_read_failure_is_typed_unavailable(self):
+        from treesight.security.orgs import OrganizationMutationUnavailableError, create_org
+
+        with (
+            patch("treesight.storage.cosmos.create_item_if_absent", return_value=None),
+            patch("treesight.storage.cosmos.read_item", side_effect=RuntimeError("read unavailable")),
+            pytest.raises(OrganizationMutationUnavailableError, match="temporarily unavailable"),
+        ):
+            create_org("owner", org_id="org-race")
 
     def test_add_member(self):
         from treesight.security.orgs import add_member, create_org
@@ -747,16 +861,48 @@ class TestOrgCreationEndpoint:
         claims = {"email": "owner@example.test", "email_verified": True}
         with (
             patch(
-                "treesight.security.orgs.create_org",
+                "treesight.security.orgs.create_personal_org",
                 return_value={"org_id": "org-1", "name": "My Workspace", "members": []},
-            ) as create_org,
+            ) as create_personal_org,
             patch("treesight.security.users.get_user") as get_user,
         ):
             response = _create_org(req, "tenant:owner", None, claims)
 
         assert response.status_code == 201
-        create_org.assert_called_once_with("tenant:owner", name="My Workspace", email="owner@example.test")
+        create_personal_org.assert_called_once_with("tenant:owner", name="My Workspace", email="owner@example.test")
         get_user.assert_not_called()
+
+    def test_returns_conflict_when_atomic_create_loses_to_another_tenant(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _create_org
+        from treesight.security.orgs import OrganizationIdCollisionError
+
+        req = SimpleNamespace(headers={}, params={}, get_json=lambda: {"name": "My Workspace"})
+        claims = {"email": "user@example.test", "email_verified": True}
+        with patch(
+            "treesight.security.orgs.create_personal_org",
+            side_effect=OrganizationIdCollisionError("Organization already exists and caller is not a member"),
+        ):
+            response = _create_org(req, "tenant:user", None, claims)
+
+        assert response.status_code == 409
+
+    def test_returns_503_when_create_conflict_winner_cannot_be_read(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _create_org
+        from treesight.security.orgs import OrganizationMutationUnavailableError
+
+        req = SimpleNamespace(headers={}, params={}, get_json=lambda: {"name": "My Workspace"})
+        claims = {"email": "user@example.test", "email_verified": True}
+        with patch(
+            "treesight.security.orgs.create_personal_org",
+            side_effect=OrganizationMutationUnavailableError("winner unavailable"),
+        ):
+            response = _create_org(req, "tenant:user", None, claims)
+
+        assert response.status_code == 503
 
 
 class TestListOrgsForUser:
@@ -819,6 +965,24 @@ class TestListOrgsForUser:
 
 
 class TestResolveActiveOrgForUser:
+    def test_revalidates_membership_against_latest_org_document(self):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        membership = {"org_id": "org-a", "org_role": "owner", "created_at": "2026-01-01"}
+        latest_org = {
+            "org_id": "org-a",
+            "members": [{"user_id": "other-user", "role": "owner"}],
+        }
+        with (
+            patch("treesight.security.orgs.list_orgs_for_user_strict", return_value=[membership]),
+            patch(f"{_COSMOS_PKG}.read_item", return_value={}),
+            patch("treesight.security.orgs.get_org", return_value=latest_org),
+            patch("treesight.security.orgs._repair_user_org_if_changed") as repair,
+        ):
+            assert resolve_active_org_for_user("removed-user", raise_on_error=True) is None
+
+        repair.assert_not_called()
+
     @pytest.mark.parametrize("members", [None, "", {}, False, 0, ["invalid"]])
     def test_malformed_member_list_cannot_authorize_legacy_pointer(self, members):
         from treesight.security.orgs import resolve_active_org_for_user
@@ -1123,7 +1287,7 @@ class TestOrgSetupAndRenamePolicies:
                 "blueprints._helpers._resolve_bearer_claims",
                 return_value={"sub": "new-user", "email": "new@example.com", "email_verified": True},
             ),
-            patch("treesight.security.orgs.create_org", return_value=created_org) as create,
+            patch("treesight.security.orgs.create_personal_org", return_value=created_org) as create,
         ):
             response = org_endpoint(req)
 
@@ -1234,8 +1398,10 @@ class TestMembershipHealingFromVerifiedEmail:
         # new-uid should now be a member of the org.
         org_doc = store.get("orgs:personal-old-uid")
         assert org_doc is not None
+        new_member = next(m for m in org_doc.get("members", []) if m["user_id"] == "new-uid")
         member_ids = [m["user_id"] for m in org_doc.get("members", [])]
         assert "new-uid" in member_ids, "new user_id should be added to org members"
+        assert new_member.get("_email_recovered") is True
 
     def test_removed_identity_is_not_recreated_by_verified_email_healing(self):
         from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
@@ -1252,24 +1418,94 @@ class TestMembershipHealingFromVerifiedEmail:
                 "removed-identity",
                 verified_email="shared@example.com",
             )
+            newly_observed_identity = resolve_active_org_for_user(
+                "newly-observed-identity",
+                verified_email="shared@example.com",
+            )
 
         assert resolved is None
+        assert newly_observed_identity is None
         org_doc = store["orgs:org-shared"]
         assert "removed-identity" not in [member["user_id"] for member in org_doc["members"]]
-        assert "removed-identity" in org_doc["_revoked_member_ids"]
+        surviving_alias = next(member for member in org_doc["members"] if member["user_id"] == "old-identity")
+        assert surviving_alias.get("_email_recovery_disabled") is True
+        assert not any(item.get("doc_type") == "membership_revocation" for item in store.values())
 
-    def test_explicit_member_add_clears_identity_revocation(self):
-        from treesight.security.orgs import add_member, create_org, remove_member
+    def test_explicit_member_add_restores_a_recovery_source(self):
+        from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
 
         store, upsert, read, delete, query = _mock_cosmos()
         with ExitStack() as stack:
             _apply_patches(stack, store, upsert, read, delete, query)
-            org = create_org("owner")
+            org = create_org("old-identity", email="shared@example.com", org_id="org-shared")
+            add_member(org["org_id"], "removed-identity", email="shared@example.com")
+            remove_member(org["org_id"], "removed-identity")
+            blocked = resolve_active_org_for_user(
+                "newly-observed-identity",
+                verified_email="shared@example.com",
+            )
+            add_member(org["org_id"], "explicitly-added-identity", email="shared@example.com")
+
+            resolved = resolve_active_org_for_user(
+                "newly-observed-identity",
+                verified_email="shared@example.com",
+            )
+
+        assert blocked is None
+        assert resolved is not None
+        assert resolved["org_id"] == "org-shared"
+        org_doc = store["orgs:org-shared"]
+        explicitly_added = next(
+            member for member in org_doc["members"] if member["user_id"] == "explicitly-added-identity"
+        )
+        assert not explicitly_added.get("_email_recovery_disabled", False)
+
+    def test_revoked_candidate_does_not_block_recovery_in_another_org(self):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        revoked_org = self._org_with_member("org-a", "old-identity-a", "shared@example.com")
+        revoked_org["members"][0]["_email_recovery_disabled"] = True
+        revoked_org["created_at"] = "2026-01-01T00:00:00+00:00"
+        recoverable_org = self._org_with_member("org-b", "old-identity-b", "shared@example.com")
+        recoverable_org["created_at"] = "2026-02-01T00:00:00+00:00"
+        store["orgs:org-a"] = revoked_org
+        store["orgs:org-b"] = recoverable_org
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            resolved = resolve_active_org_for_user(
+                "new-identity",
+                verified_email="shared@example.com",
+            )
+
+        assert resolved is not None
+        assert resolved["org_id"] == "org-b"
+        assert "new-identity" not in [member["user_id"] for member in store["orgs:org-a"]["members"]]
+        assert "new-identity" in [member["user_id"] for member in store["orgs:org-b"]["members"]]
+
+    def test_explicit_member_add_restores_recovery_for_that_identity(self):
+        from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner", email="owner@example.com")
+            add_member(org["org_id"], "old-identity", email="shared@example.com")
             add_member(org["org_id"], "returning-identity", email="shared@example.com")
             remove_member(org["org_id"], "returning-identity")
             rejoined = add_member(org["org_id"], "returning-identity", email="shared@example.com")
+            healed = resolve_active_org_for_user(
+                "newly-observed-identity",
+                verified_email="shared@example.com",
+            )
 
-        assert "returning-identity" not in rejoined["_revoked_member_ids"]
+        old_alias = next(member for member in rejoined["members"] if member["user_id"] == "old-identity")
+        assert old_alias.get("_email_recovery_disabled") is True
+        returning_identity = next(member for member in rejoined["members"] if member["user_id"] == "returning-identity")
+        assert not returning_identity.get("_email_recovery_disabled", False)
+        assert healed is not None
+        assert healed["org_id"] == org["org_id"]
         assert "returning-identity" in [member["user_id"] for member in rejoined["members"]]
 
     def test_inherited_role_matches_original_member(self):
@@ -1373,65 +1609,363 @@ class TestMembershipHealingFromVerifiedEmail:
 
         mismatched_identity = self._org_with_member("org-a", "new-uid", "different@example.com", role="member")
         verified_email_member = self._org_with_member("org-b", "old-uid", "verified@example.com", role="owner")
+
+        orgs = {"org-a": mismatched_identity, "org-b": verified_email_member}
+
+        def update_org_with_etag(org_id, transform):
+            org = orgs[org_id]
+            updated = transform(org)
+            if updated is not None:
+                orgs[org_id] = updated
+            return orgs[org_id]
+
         with (
             patch(
                 f"{_COSMOS_PKG}.query_items",
                 return_value=[mismatched_identity, verified_email_member],
             ),
-            patch("treesight.security.orgs.add_member", return_value={"org_id": "org-b"}) as add_member,
+            patch("treesight.security.orgs.update_org_with_etag", side_effect=update_org_with_etag),
         ):
             result = _heal_membership_from_verified_email("new-uid", "verified@example.com", raise_on_error=True)
 
-        assert result == {"org_id": "org-b"}
-        add_member.assert_called_once_with("org-b", "new-uid", email="verified@example.com", role="owner")
+        assert result is not None
+        assert result["org_id"] == "org-b"
+        assert orgs["org-a"]["members"] == [
+            {
+                "user_id": "new-uid",
+                "email": "different@example.com",
+                "role": "member",
+                "joined_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+        assert "new-uid" in [member["user_id"] for member in orgs["org-b"]["members"]]
+
+    def test_ambiguous_verified_email_never_inherits_a_role(self):
+        from treesight.security.orgs import resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        store["orgs:org-a"] = self._org_with_member("org-a", "owner-a", "shared@example.com", role="owner")
+        store["orgs:org-b"] = self._org_with_member("org-b", "member-b", "shared@example.com", role="member")
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            resolved = resolve_active_org_for_user(
+                "new-identity",
+                verified_email="shared@example.com",
+                raise_on_error=True,
+            )
+
+        assert resolved is None
+        assert "new-identity" not in [m["user_id"] for m in store["orgs:org-a"]["members"]]
+        assert "new-identity" not in [m["user_id"] for m in store["orgs:org-b"]["members"]]
 
     def test_existing_matching_identity_returns_org_without_duplicate_add(self):
         from treesight.security.orgs import _heal_membership_candidate
 
-        org = {"org_id": "org-a"}
+        org = {
+            "org_id": "org-a",
+            "members": [{"user_id": "new-uid", "email": "Verified@example.com"}],
+        }
         candidate = {
             "org_id": "org-a",
             "members": [{"user_id": "new-uid", "email": "Verified@example.com"}],
         }
-        with (
-            patch("treesight.security.orgs.get_org", return_value=org),
-            patch("treesight.security.orgs.add_member") as add_member,
+        with patch(
+            "treesight.security.orgs.update_org_with_etag",
+            side_effect=lambda _org_id, transform: transform(org) or org,
         ):
             handled, resolved = _heal_membership_candidate(
                 candidate,
                 "new-uid",
                 "verified@example.com",
                 "verified@example.com",
-                raise_on_error=True,
             )
 
         assert handled is True
         assert resolved == org
-        add_member.assert_not_called()
 
     def test_add_member_race_rereads_org(self):
         from treesight.security.orgs import _heal_membership_candidate
 
-        org = {"org_id": "org-a"}
+        org = {
+            "org_id": "org-a",
+            "members": [
+                {"user_id": "old-uid", "email": "verified@example.com", "role": "member"},
+                {"user_id": "new-uid", "email": "verified@example.com", "role": "member"},
+            ],
+        }
         candidate = {
             "org_id": "org-a",
             "members": [{"user_id": "old-uid", "email": "verified@example.com", "role": "member"}],
         }
-        with (
-            patch("treesight.security.orgs.add_member", side_effect=ValueError("already a member")),
-            patch("treesight.security.orgs.get_org", return_value=org) as get_org,
+        with patch(
+            "treesight.security.orgs.update_org_with_etag",
+            side_effect=lambda _org_id, transform: transform(org) or org,
         ):
             handled, resolved = _heal_membership_candidate(
                 candidate,
                 "new-uid",
                 "verified@example.com",
                 "verified@example.com",
-                raise_on_error=True,
             )
 
         assert handled is True
         assert resolved == org
-        get_org.assert_called_once_with("org-a")
+        assert len([member for member in org["members"] if member["user_id"] == "new-uid"]) == 1
+
+
+class TestOrgMembershipMutationConcurrency:
+    def test_stale_role_change_cannot_restore_a_concurrently_removed_member(self):
+        from copy import deepcopy
+
+        from treesight.security.orgs import add_member, change_member_role, create_org
+        from treesight.storage.cosmos import EtagPreconditionFailedError
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner", org_id="org-race")
+            add_member(org["org_id"], "removed-user", email="removed@example.com")
+            conflict = {"raised": False}
+
+            def read_item_with_etag(container, item_id, partition_key):
+                document = store.get(f"{container}:{item_id}")
+                return (deepcopy(document), "etag-1") if document is not None else None
+
+            def replace_item_with_etag(container, item, *, etag):
+                if not conflict["raised"]:
+                    conflict["raised"] = True
+                    latest = deepcopy(store[f"{container}:org-race"])
+                    latest["members"] = [member for member in latest["members"] if member["user_id"] != "removed-user"]
+                    store[f"{container}:org-race"] = latest
+                    raise EtagPreconditionFailedError("concurrent removal won")
+                store[f"{container}:{item['id']}"] = item
+                return item
+
+            stack.enter_context(patch(f"{_COSMOS_PKG}.read_item_with_etag", side_effect=read_item_with_etag))
+            stack.enter_context(patch(f"{_COSMOS_PKG}.replace_item_with_etag", side_effect=replace_item_with_etag))
+
+            with pytest.raises(ValueError, match="not a member"):
+                change_member_role("org-race", "removed-user", "owner")
+
+        assert conflict["raised"]
+        assert "removed-user" not in [member["user_id"] for member in store["orgs:org-race"]["members"]]
+
+    def test_removal_wins_when_email_healing_commits_before_its_retry(self):
+        from copy import deepcopy
+
+        from treesight.security.orgs import add_member, create_org, remove_member
+        from treesight.storage.cosmos import EtagPreconditionFailedError
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner", email="shared@example.com", org_id="org-remove-race")
+            add_member(org["org_id"], "removed-alias", email="shared@example.com")
+            add_member(org["org_id"], "second-owner", email="owner@example.com", role="owner")
+            replace_calls = {"count": 0}
+
+            def replace_with_heal_race(container, item, *, etag):
+                replace_calls["count"] += 1
+                current = deepcopy(store[f"{container}:org-remove-race"])
+                current_etag = json.dumps(current, sort_keys=True, default=str)
+                if replace_calls["count"] == 1:
+                    current["members"].append(
+                        {
+                            "user_id": "concurrent-healed",
+                            "email": "shared@example.com",
+                            "role": "owner",
+                            "_email_recovered": True,
+                        }
+                    )
+                    store[f"{container}:org-remove-race"] = current
+                    raise EtagPreconditionFailedError("healing committed first")
+                if current_etag != etag:
+                    raise EtagPreconditionFailedError("document changed during retry")
+                return upsert(container, item)
+
+            stack.enter_context(patch(f"{_COSMOS_PKG}.replace_item_with_etag", side_effect=replace_with_heal_race))
+            remove_member("org-remove-race", "removed-alias")
+
+        assert replace_calls["count"] == 2
+        members = store["orgs:org-remove-race"]["members"]
+        member_ids = {member["user_id"] for member in members}
+        assert "removed-alias" not in member_ids
+        assert "concurrent-healed" not in member_ids
+        owner = next(member for member in members if member["user_id"] == "owner")
+        assert owner.get("_email_recovery_disabled") is True
+
+    def test_healing_retry_observes_removal_that_commits_first(self):
+        from copy import deepcopy
+
+        from treesight.security.orgs import _heal_membership_candidate
+        from treesight.storage.cosmos import EtagPreconditionFailedError
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        org = {
+            "id": "org-heal-race",
+            "org_id": "org-heal-race",
+            "doc_type": "org",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "members": [
+                {"user_id": "removed-owner", "email": "shared@example.com", "role": "owner"},
+                {"user_id": "surviving-alias", "email": "shared@example.com", "role": "member"},
+                {"user_id": "other-owner", "email": "other@example.com", "role": "owner"},
+            ],
+        }
+        store["orgs:org-heal-race"] = deepcopy(org)
+        candidate = deepcopy(org)
+        replacement_calls = {"count": 0}
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+
+            def remove_before_heal_replace(container, item, *, etag):
+                replacement_calls["count"] += 1
+                if replacement_calls["count"] == 1:
+                    latest = deepcopy(store[f"{container}:org-heal-race"])
+                    latest["members"] = [
+                        {**member, "_email_recovery_disabled": True}
+                        for member in latest["members"]
+                        if member["user_id"] != "removed-owner"
+                        and member.get("email", "").lower() == "shared@example.com"
+                    ] + [
+                        member
+                        for member in latest["members"]
+                        if member.get("email", "").lower() != "shared@example.com"
+                    ]
+                    store[f"{container}:org-heal-race"] = latest
+                    raise EtagPreconditionFailedError("removal committed before healing")
+
+                current = read(container, item["id"], item["org_id"])
+                current_etag = json.dumps(current, sort_keys=True, default=str)
+                if current_etag != etag:
+                    raise EtagPreconditionFailedError("document changed during healing retry")
+                return upsert(container, item)
+
+            stack.enter_context(patch(f"{_COSMOS_PKG}.replace_item_with_etag", side_effect=remove_before_heal_replace))
+            handled, resolved = _heal_membership_candidate(
+                candidate,
+                "new-healed-id",
+                "shared@example.com",
+                "shared@example.com",
+            )
+
+        assert replacement_calls["count"] == 1
+        assert handled is False
+        assert resolved is None
+        current_members = store["orgs:org-heal-race"]["members"]
+        assert "removed-owner" not in [member["user_id"] for member in current_members]
+        assert "new-healed-id" not in [member["user_id"] for member in current_members]
+        assert (
+            next(member for member in current_members if member["user_id"] == "surviving-alias").get(
+                "_email_recovery_disabled"
+            )
+            is True
+        )
+
+
+class TestMutateOrgDocument:
+    def test_storage_failures_are_typed_for_http_mapping(self):
+        from treesight.security.orgs import OrganizationMutationUnavailableError, update_org_with_etag
+        from treesight.storage.cosmos import ItemMutationUnavailableError
+
+        with (
+            patch(
+                "treesight.storage.cosmos.update_item_with_etag",
+                side_effect=ItemMutationUnavailableError("storage unavailable"),
+            ),
+            pytest.raises(OrganizationMutationUnavailableError, match="unavailable"),
+        ):
+            update_org_with_etag("org-a", lambda org: org)
+
+
+class TestOrgResponseRedaction:
+    def test_org_get_does_not_expose_internal_recovery_state(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _get_org
+
+        org = {
+            "org_id": "org-a",
+            "members": [{"user_id": "member-a", "_email_recovery_disabled": True}],
+        }
+        response = _get_org(SimpleNamespace(headers={}), org)
+        payload = json.loads(response.get_body())
+
+        assert "_email_recovery_disabled" not in payload["org"]["members"][0]
+
+    def test_org_member_list_does_not_expose_internal_recovery_state(self):
+        from blueprints.org import org_members_list
+        from tests.conftest import make_test_request
+
+        req = make_test_request(
+            url="/api/org/members",
+            method="GET",
+            auth_header=None,
+            principal_user_id="member-a",
+        )
+        active_org = {"org_id": "org-a", "members": [{"user_id": "member-a", "role": "owner"}]}
+        with (
+            patch("blueprints._helpers._resolve_org_for_policy", return_value=active_org),
+            patch(
+                "treesight.security.orgs.list_members",
+                return_value=[{"user_id": "member-a", "_email_recovery_disabled": True}],
+            ),
+        ):
+            response = org_members_list(req)
+
+        payload = json.loads(response.get_body())
+        assert response.status_code == 200
+        assert "_email_recovery_disabled" not in payload["members"][0]
+
+
+class TestOrgMutationConflictResponses:
+    def test_org_rename_conflict_returns_503(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _update_org
+        from treesight.security.orgs import OrganizationMutationUnavailableError
+
+        req = SimpleNamespace(headers={}, get_json=lambda: {"name": "Renamed"})
+        org = {"org_id": "org-a", "members": [{"user_id": "owner", "role": "owner"}]}
+        with patch(
+            "treesight.security.orgs.update_org_name",
+            side_effect=OrganizationMutationUnavailableError("CAS retries exhausted"),
+        ):
+            response = _update_org(req, "owner", org)
+
+        assert response.status_code == 503
+
+    def test_member_removal_conflict_returns_503(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _remove_member
+        from treesight.security.orgs import OrganizationMutationUnavailableError
+
+        req = SimpleNamespace(headers={})
+        with patch(
+            "treesight.security.orgs.remove_member",
+            side_effect=OrganizationMutationUnavailableError("CAS retries exhausted"),
+        ):
+            response = _remove_member(req, "org-a", "member")
+
+        assert response.status_code == 503
+
+    def test_role_change_conflict_returns_503(self):
+        from types import SimpleNamespace
+
+        from blueprints.org import _change_role
+        from treesight.security.orgs import OrganizationMutationUnavailableError
+
+        req = SimpleNamespace(headers={}, get_json=lambda: {"role": "member"})
+        with patch(
+            "treesight.security.orgs.change_member_role",
+            side_effect=OrganizationMutationUnavailableError("CAS retries exhausted"),
+        ):
+            response = _change_role(req, "org-a", "member")
+
+        assert response.status_code == 503
 
 
 class TestGetEmailFromBearerClaims:

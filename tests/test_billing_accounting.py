@@ -561,6 +561,51 @@ class TestEtagConcurrency:
         assert state["read_calls"] == 2
         assert state["replace_calls"] == 2
 
+    def test_reservation_retry_preserves_concurrent_membership_suppression(self):
+        org = _org(members=[{"user_id": "u-pro", "role": "owner", "email": "shared@example.com"}])
+        current = deepcopy(org)
+        version = [1]
+        calls = {"reads": 0, "replaces": 0}
+
+        def read_latest(_container: str, _item_id: str, _partition_key: str):
+            calls["reads"] += 1
+            return deepcopy(current), f"etag-{version[0]}"
+
+        def replace_latest(_container: str, item: dict[str, Any], *, etag: str):
+            calls["replaces"] += 1
+            if calls["replaces"] == 1:
+                current["members"][0]["_email_recovery_disabled"] = True
+                version[0] += 1
+                from treesight.storage.cosmos import EtagPreconditionFailedError
+
+                raise EtagPreconditionFailedError("concurrent member removal")
+            if etag != f"etag-{version[0]}":
+                from treesight.storage.cosmos import EtagPreconditionFailedError
+
+                raise EtagPreconditionFailedError("stale reservation etag")
+            current.clear()
+            current.update(item)
+            version[0] += 1
+            return item
+
+        with (
+            patch(_READ_ETAG, side_effect=read_latest),
+            patch(_REPLACE_ETAG, side_effect=replace_latest),
+            patch(_GET_SUB, return_value=_sub("pro")),
+        ):
+            reservation = reserve_run(
+                org_id="org-1",
+                user_id="u-pro",
+                parcel_count=1,
+                is_eudr=False,
+                instance_id="inst-preserve-member-state",
+            )
+
+        assert reservation.parcel_count == 1
+        assert current["members"][0]["_email_recovery_disabled"] is True
+        assert current["usage"]["runs_reserved"] == 1
+        assert calls == {"reads": 2, "replaces": 2}
+
     def test_persistent_conflict_raises_concurrency_error(self):
         org = _org(members=[{"user_id": "u-pro", "role": "owner"}])
         state, _read, _replace = _stub_storage(org, conflict_then_succeed=10)
