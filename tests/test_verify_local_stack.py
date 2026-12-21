@@ -258,6 +258,75 @@ def test_exports_accept_compressed_producer_responses() -> None:
     assert results == [(f"export:{fmt}", True) for fmt in EXPORT_FORMATS]
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_export_pdf_rejects_empty_or_encrypted_document(encrypted: bool) -> None:
+    from pypdf import PdfWriter
+    from verify_local_stack import _valid_export_response
+
+    writer = PdfWriter()
+    if encrypted:
+        writer.add_blank_page(width=100, height=100)
+        writer.encrypt("test-password")
+    buf = io.BytesIO()
+    writer.write(buf)
+    response = httpx.Response(
+        200,
+        content=buf.getvalue(),
+        headers={
+            "content-type": "application/pdf",
+            "content-disposition": 'attachment; filename="treesight_run-1_eudr_report.pdf"',
+        },
+    )
+    assert not _valid_export_response("eudr-pdf", "run-1", response, parcel_names=("parcel",))
+
+
+@pytest.mark.parametrize("payload", [[], {}, {"type": "FeatureCollection", "features": []}])
+def test_export_geojson_rejects_missing_collection_schema(payload: object) -> None:
+    from verify_local_stack import _valid_export_response
+
+    response = httpx.Response(
+        200,
+        json=payload,
+        headers={
+            "content-type": "application/geo+json",
+            "content-disposition": 'attachment; filename="treesight_run-1_eudr.geojson"',
+        },
+    )
+    assert not _valid_export_response("eudr-geojson", "run-1", response, parcel_names=("parcel",))
+
+
+@pytest.mark.parametrize(
+    "feature",
+    [
+        None,
+        {"type": "Feature"},
+        {"type": "Feature", "properties": {"parcel_name": "parcel"}, "geometry": "invalid"},
+        {"type": "Feature", "properties": {"parcel_name": "parcel", "error": ""}, "geometry": None},
+    ],
+)
+def test_export_geojson_rejects_missing_feature_schema(feature: object) -> None:
+    from verify_local_stack import _valid_export_response
+
+    response = httpx.Response(
+        200,
+        json={"type": "FeatureCollection", "features": [feature]},
+        headers={
+            "content-type": "application/geo+json",
+            "content-disposition": 'attachment; filename="treesight_run-1_eudr.geojson"',
+        },
+    )
+    assert not _valid_export_response("eudr-geojson", "run-1", response, parcel_names=("parcel",))
+
+
+def test_exports_report_transport_failure_without_accepting_evidence() -> None:
+    from verify_local_stack import check_exports
+
+    with patch("verify_local_stack.httpx.Client") as factory:
+        factory.return_value.__enter__.return_value.stream.side_effect = httpx.ConnectError("offline")
+        results = check_exports("run-1", token="verified-token", parcel_names=("parcel",))
+    assert results == [(f"export:{fmt}", False) for fmt in EXPORT_FORMATS]
+
+
 def test_exports_use_authenticated_owned_run() -> None:
     from verify_local_stack import DEFAULT_KML, check_exports
 

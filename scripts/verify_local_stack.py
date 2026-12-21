@@ -31,6 +31,9 @@ The API-only journey accepts only bearer tokens verified by the local API's
 configured CIAM issuer. It proves the local runtime and selected provider path;
 it does not prove deployed CIAM configuration, cloud identity, or production
 provider behavior. Keep token values in the environment, never in command args.
+Export acceptance parses at most LOCAL_AUDIT_MAX_ARTIFACT_BYTES per download
+and correlates producer contents with fresh submitted parcel names and the PDF
+report reference. This checks readable evidence, not scientific or legal validity.
 """
 
 from __future__ import annotations
