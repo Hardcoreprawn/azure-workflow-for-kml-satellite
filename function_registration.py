@@ -63,6 +63,13 @@ def _monitoring_scheduler_blueprint() -> Any:
     return monitoring_scheduler_bp
 
 
+def _eudr_metering_scheduler_blueprint() -> Any:
+    """Load the opt-in metering retry timer on compute only."""
+    from blueprints.eudr_metering_scheduler import bp as eudr_metering_scheduler_bp
+
+    return eudr_metering_scheduler_bp
+
+
 def register_function_blueprints(app: Any, *, role: PipelineRole = "compute") -> None:
     """Register only the role-owned surface; reject contradictory settings."""
     expected_roles = {"compute": "full", "orchestrator": "orchestrator"}
@@ -78,6 +85,10 @@ def register_function_blueprints(app: Any, *, role: PipelineRole = "compute") ->
         app.register_functions(probes_bp)
         app.register_functions(worker_bp)
         app.register_functions(_monitoring_scheduler_blueprint())
+        from treesight.config import EUDR_METERING_RETRY_ENABLED
+
+        if EUDR_METERING_RETRY_ENABLED:
+            app.register_functions(_eudr_metering_scheduler_blueprint())
         return
     for blueprint in _http_blueprints():
         app.register_functions(blueprint)

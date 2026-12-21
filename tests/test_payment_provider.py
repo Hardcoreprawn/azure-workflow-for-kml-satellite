@@ -1,5 +1,7 @@
 """Tests for treesight.security.payment_provider — provider abstraction."""
 
+import pytest
+
 from treesight.security.payment_provider import (
     NullProvider,
     PaymentProvider,
@@ -183,7 +185,7 @@ class TestStripeProvider:
         )
 
         assert result.status == "permanent_failure"
-        assert "create_usage_record" in result.reason
+        assert result.reason == "stripe_usage_record_api_unavailable"
         assert result != EudrMeteringResult(status="reported", record_id="ur_456")
 
     def test_eudr_reported_result_requires_nonempty_record_id(self):

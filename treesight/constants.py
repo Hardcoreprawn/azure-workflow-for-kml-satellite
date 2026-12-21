@@ -149,6 +149,9 @@ SUBSCRIPTIONS_PREFIX = "subscriptions"
 # --- EUDR Billing (org-scoped, per-parcel metered) ---
 EUDR_FREE_ASSESSMENTS = 2  # Lifetime free parcel assessments per org
 EUDR_INCLUDED_PARCELS = 10  # Parcels included in base subscription per period
+EUDR_METERING_SAFE_RETRY_HOURS = 23
+EUDR_METERING_PAGE_SIZE = 25
+EUDR_METERING_MAX_PAGES_PER_TICK = 2
 EUDR_BASE_PRICE_PENCE = 49_00  # £49/month base subscription
 
 # Graduated overage rates (GBP per parcel) by usage threshold.

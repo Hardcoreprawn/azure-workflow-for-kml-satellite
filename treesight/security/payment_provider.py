@@ -9,9 +9,43 @@ the ledger.
 from __future__ import annotations
 
 import logging
-from typing import Any, Protocol, runtime_checkable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
+
+EudrMeteringStatus = Literal["reported", "not_applicable", "retryable_failure", "permanent_failure"]
+
+
+@dataclass(frozen=True)
+class EudrMeteringResult:
+    """Explicit outcome for an EUDR usage-record attempt."""
+
+    status: EudrMeteringStatus
+    record_id: str | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in {"reported", "not_applicable", "retryable_failure", "permanent_failure"}:
+            raise ValueError(f"unsupported EUDR metering status: {self.status!r}")
+        if self.status == "reported" and not (isinstance(self.record_id, str) and self.record_id.strip()):
+            raise ValueError("reported EUDR metering result requires a nonempty record_id")
+
+
+@runtime_checkable
+class EudrMeteringProvider(Protocol):
+    """Required-result interface for org-owned EUDR metered billing."""
+
+    def report_eudr_usage(
+        self,
+        *,
+        user_id: str,
+        subscription_item_id: str,
+        quantity: int,
+        idempotency_key: str,
+        event_timestamp: str,
+    ) -> EudrMeteringResult: ...
 
 
 @runtime_checkable
@@ -95,6 +129,18 @@ class NullProvider:
         )
         return None
 
+    def report_eudr_usage(
+        self,
+        *,
+        user_id: str,
+        subscription_item_id: str,
+        quantity: int,
+        idempotency_key: str,
+        event_timestamp: str,
+    ) -> EudrMeteringResult:
+        del user_id, subscription_item_id, quantity, idempotency_key, event_timestamp
+        return EudrMeteringResult(status="retryable_failure", reason="provider_unconfigured")
+
 
 class StripeProvider:
     """Stripe metered billing provider.
@@ -143,6 +189,54 @@ class StripeProvider:
                 quantity,
             )
             return None
+
+    def report_eudr_usage(
+        self,
+        *,
+        user_id: str,
+        subscription_item_id: str,
+        quantity: int,
+        idempotency_key: str,
+        event_timestamp: str,
+    ) -> EudrMeteringResult:
+        from stripe import AuthenticationError, InvalidRequestError
+        from stripe import PermissionError as StripePermissionError
+
+        stripe = self._get_stripe()
+        if not hasattr(stripe.SubscriptionItem, "create_usage_record"):
+            reason = "stripe_usage_record_api_unavailable"
+            logger.error("Stripe EUDR usage API unavailable org=%s", user_id)
+            return EudrMeteringResult(status="permanent_failure", reason=reason)
+
+        try:
+            timestamp = int(datetime.fromisoformat(event_timestamp).timestamp())
+            record = stripe.SubscriptionItem.create_usage_record(
+                subscription_item_id,
+                quantity=quantity,
+                action="increment",
+                timestamp=timestamp,
+                idempotency_key=idempotency_key,
+            )
+            record_id = getattr(record, "id", None)
+            if not isinstance(record_id, str) or not record_id.strip():
+                return EudrMeteringResult(
+                    status="permanent_failure",
+                    reason="Stripe usage response did not contain a record ID",
+                )
+            logger.info("Stripe EUDR usage reported org=%s qty=%d record=%s", user_id, quantity, record_id)
+            return EudrMeteringResult(status="reported", record_id=record_id)
+        except Exception as exc:
+            if isinstance(exc, AuthenticationError):
+                logger.error("Stripe EUDR usage rejected org=%s error_type=%s", user_id, type(exc).__name__)
+                return EudrMeteringResult(status="permanent_failure", reason="stripe_authentication_failed")
+            if isinstance(exc, InvalidRequestError):
+                logger.error("Stripe EUDR usage rejected org=%s error_type=%s", user_id, type(exc).__name__)
+                return EudrMeteringResult(status="permanent_failure", reason="stripe_invalid_request")
+            if isinstance(exc, StripePermissionError):
+                logger.error("Stripe EUDR usage rejected org=%s error_type=%s", user_id, type(exc).__name__)
+                return EudrMeteringResult(status="permanent_failure", reason="stripe_permission_failed")
+            logger.error("Stripe EUDR usage unavailable org=%s error_type=%s", user_id, type(exc).__name__)
+            return EudrMeteringResult(status="retryable_failure", reason="stripe_transient_failure")
 
     def credit_usage(
         self,

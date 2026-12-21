@@ -10,9 +10,9 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import ANY, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -29,6 +29,7 @@ from treesight.billing.accounting import (
     get_pool_status,
     reserve_run,
 )
+from treesight.security.payment_provider import EudrMeteringResult
 
 # ── Module-level patch targets ───────────────────────────────────────────
 
@@ -91,7 +92,7 @@ def _stub_storage(
 
     def _read(_container: str, _item_id: str, _pk: str):
         state["read_calls"] += 1
-        return dict(org), etag  # return a copy so the module mutates its own copy
+        return deepcopy(org), etag  # return a copy so the module mutates its own copy
 
     def _replace(_container: str, item: dict[str, Any], *, etag: str):
         del etag  # ETag conflicts are simulated via conflicts_left
@@ -521,6 +522,7 @@ class TestPeriodRollover:
             },
         )
         org["usage_history"] = [{"period_end": f"2020-{m:02d}-01T00:00:00+00:00"} for m in range(2, 14)]
+        org["pending_eudr_metering"] = {"unresolved-run": {"status": "manual_hold"}}
         _state, _read, _replace = _stub_storage(org)
         with (
             patch(_READ_ETAG, side_effect=_read),
@@ -535,6 +537,65 @@ class TestPeriodRollover:
                 instance_id="inst-new",
             )
         assert len(org["usage_history"]) == 12
+        assert org["pending_eudr_metering"]["unresolved-run"]["status"] == "manual_hold"
+
+    def test_rollover_keeps_old_intent_and_holds_it_instead_of_retargeting(self):
+        org = _org(
+            usage={
+                "period_start": "2020-01-01T00:00:00+00:00",
+                "period_end": "2020-02-01T00:00:00+00:00",
+                "runs_reserved": 0,
+                "runs_completed": 1,
+                "runs_refunded": 0,
+                "reservations": {},
+                "finalized_instance_ids": [],
+            }
+        )
+        org["usage_history"] = [{"period_end": f"2020-{month:02d}-01T00:00:00+00:00"} for month in range(2, 14)]
+        org["pending_eudr_metering"] = {
+            "old-run": {
+                "org_id": "org-1",
+                "instance_id": "old-run",
+                "idempotency_key": "old-run",
+                "quantity": 2,
+                "subscription_item_id": "si_original",
+                "event_timestamp": "2020-01-15T12:00:00+00:00",
+                "period_start": "2020-01-01T00:00:00+00:00",
+                "period_end": "2020-02-01T00:00:00+00:00",
+                "status": "retryable_failure",
+                "attempts": 1,
+            }
+        }
+        org["eudr_metering_retryable"] = True
+        _state, _read, _replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(_GET_SUB, return_value=_sub("pro")),
+        ):
+            reserve_run(
+                org_id="org-1",
+                user_id="u-pro",
+                parcel_count=1,
+                is_eudr=False,
+                instance_id="new-run",
+            )
+
+        assert len(org["usage_history"]) == 12
+        assert org["pending_eudr_metering"]["old-run"]["period_start"] == "2020-01-01T00:00:00+00:00"
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as report,
+        ):
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="old-run")
+
+        report.assert_not_called()
+        assert org["pending_eudr_metering"]["old-run"]["status"] == "manual_hold"
+        assert org["pending_eudr_metering"]["old-run"]["last_error"] == "original_period_changed"
 
 
 # =========================================================================
@@ -713,26 +774,27 @@ class TestFinalizeRun:
             "stripe_subscription_item_id": "si_123",
         }
         _state, _read, _replace = _stub_storage(org)
+        persisted_at_report: list[dict[str, Any]] = []
+
+        def _report(*_args, **_kwargs):
+            persisted_at_report.append(deepcopy(org["pending_eudr_metering"]["inst-1"]))
+            return EudrMeteringResult(status="reported", record_id="ur_1")
+
         with (
             patch(_READ_ETAG, side_effect=_read),
             patch(_REPLACE_ETAG, side_effect=_replace),
-            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as mock_report,
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage", side_effect=_report) as mock_report,
         ):
-            from treesight.security.payment_provider import EudrMeteringResult
-
-            mock_report.return_value = EudrMeteringResult(status="reported", record_id="ur_1")
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
         assert org["eudr_assessments_used"] == 9
         assert org["billing"]["eudr_period_parcels"] == 12
-        outbox = org["pending_eudr_metering"]
-        record = outbox["inst-1"]
+        record = persisted_at_report[0]
         assert record["quantity"] == 7
         assert record["subscription_item_id"] == "si_123"
         assert record["idempotency_key"] == "inst-1"
         assert record["period_start"] == org["usage"]["period_start"]
-        assert record["event_timestamp"] == org["usage"]["reservations"].get("inst-1", {}).get(
-            "ts", record["event_timestamp"]
-        )
+        assert record["event_timestamp"]
+        assert "inst-1" not in org.get("pending_eudr_metering", {})
         mock_report.assert_called_once()
 
     def test_completed_eudr_run_without_active_subscription_skips_period_and_metering(self):
@@ -755,6 +817,24 @@ class TestFinalizeRun:
         assert org["eudr_assessments_used"] == 9
         assert org["billing"]["eudr_period_parcels"] == 5
         mock_report.assert_not_called()
+
+    def test_completed_active_eudr_without_original_item_stays_visible_as_permanent_failure(self):
+        org = self._seed()
+        org["billing"] = {"eudr_status": "active", "eudr_tier": "eudr_pro"}
+        _state, _read, _replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as report,
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        report.assert_not_called()
+        record = org["pending_eudr_metering"]["inst-1"]
+        assert record["status"] == "permanent_failure"
+        assert record["last_error"] == "missing_original_subscription_item"
+        assert org["eudr_metering_retryable"] is False
 
     def test_completed_non_eudr_run_skips_eudr_usage_recording(self):
         org = self._seed()
@@ -804,19 +884,18 @@ class TestFinalizeRun:
         with (
             patch(_READ_ETAG, side_effect=_read),
             patch(_REPLACE_ETAG, side_effect=_replace),
-            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as mock_report,
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="reported", record_id="ur_4"),
+            ) as mock_report,
         ):
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
 
         assert org["eudr_assessments_used"] == 9
         assert org["billing"]["eudr_period_parcels"] == 12
-        mock_report.assert_called_once_with(
-            "org-1",
-            parcel_count=7,
-            idempotency_key="inst-1",
-            org=ANY,
-        )
+        mock_report.assert_called_once()
+        assert "inst-1" not in org.get("pending_eudr_metering", {})
 
     def test_completed_eudr_metering_failure_retries_without_finalize_replay(self):
         org = self._seed()
@@ -834,11 +913,8 @@ class TestFinalizeRun:
             patch(
                 "treesight.security.eudr_billing.report_eudr_stripe_usage",
                 side_effect=[
-                    None,
-                    __import__(
-                        "treesight.security.payment_provider",
-                        fromlist=["EudrMeteringResult"],
-                    ).EudrMeteringResult(status="reported", record_id="ur_2"),
+                    EudrMeteringResult(status="retryable_failure", reason="temporary"),
+                    EudrMeteringResult(status="reported", record_id="ur_2"),
                 ],
             ) as mock_report,
         ):
@@ -852,6 +928,34 @@ class TestFinalizeRun:
         assert "inst-1" not in org.get("pending_eudr_metering", {})
         assert mock_report.call_count == 2
 
+    def test_repeated_metering_failures_keep_outbox_retryable(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_123",
+        }
+        _state, _read, _replace = _stub_storage(org)
+        failure = EudrMeteringResult(status="retryable_failure", reason="stripe_unavailable")
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=failure,
+            ) as report,
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
+
+        assert report.call_count == 3
+        assert org["pending_eudr_metering"]["inst-1"]["status"] == "retryable_failure"
+        assert org["pending_eudr_metering"]["inst-1"]["attempts"] == 3
+        assert org["eudr_metering_retryable"] is True
+
     def test_completed_outbox_is_committed_before_provider_call(self):
         org = self._seed()
         org["billing"] = {
@@ -863,10 +967,7 @@ class TestFinalizeRun:
         calls_after_commit: list[bool] = []
 
         def _report(*_args, **_kwargs):
-            calls_after_commit.append(
-                "inst-1" in org.get("pending_eudr_metering", {})
-                and state["replace_calls"] == 2
-            )
+            calls_after_commit.append("inst-1" in org.get("pending_eudr_metering", {}) and state["replace_calls"] == 2)
             return None
 
         with (
@@ -879,6 +980,58 @@ class TestFinalizeRun:
         assert calls_after_commit == [True]
         assert report.call_count == 1
         assert org["pending_eudr_metering"]["inst-1"]["subscription_item_id"] == "si_original"
+
+    def test_exhausted_enqueue_etag_conflicts_never_call_provider(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        state, _read, _replace = _stub_storage(org, conflict_then_succeed=10)
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as report,
+        ):
+            with pytest.raises(ConcurrencyError):
+                finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        assert state["replace_calls"] == 5
+        report.assert_not_called()
+        assert org["usage"]["runs_completed"] == 0
+        assert "pending_eudr_metering" not in org
+
+    def test_post_commit_result_store_failure_does_not_fail_completed_run(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        state, _read, real_replace = _stub_storage(org)
+        from treesight.storage.cosmos import EtagPreconditionFailedError
+
+        def _replace(_container: str, item: dict[str, Any], *, etag: str):
+            if state["replace_calls"] >= 1:
+                state["replace_calls"] += 1
+                raise EtagPreconditionFailedError("simulated repeated result-store conflict")
+            return real_replace(_container, item, etag=etag)
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="reported", record_id="ur_5"),
+            ),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        assert org["usage"]["runs_completed"] == 7
+        assert org["pending_eudr_metering"]["inst-1"]["status"] == "pending"
+        assert state["replace_calls"] == 6
 
     def test_retry_uses_pinned_subscription_item_after_subscription_changes(self):
         org = self._seed()
@@ -893,14 +1046,13 @@ class TestFinalizeRun:
             patch(_REPLACE_ETAG, side_effect=_replace),
             patch(
                 "treesight.security.eudr_billing.report_eudr_stripe_usage",
-                return_value=None,
+                return_value=EudrMeteringResult(status="retryable_failure", reason="temporary"),
             ),
         ):
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
 
         org["billing"]["eudr_status"] = "canceled"
         org["billing"]["stripe_subscription_item_id"] = "si_new"
-        from treesight.security.payment_provider import EudrMeteringResult
 
         with (
             patch(_READ_ETAG, side_effect=_read),
@@ -916,6 +1068,174 @@ class TestFinalizeRun:
 
         assert report.call_args.kwargs["subscription_item_id"] == "si_original"
 
+    def test_retry_update_conflict_preserves_other_outbox_entries_and_org_writes(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        state, _read, _replace = _stub_storage(org)
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="retryable_failure", reason="temporary"),
+            ),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        org["operator_note"] = "concurrent write"
+        org["pending_eudr_metering"]["inst-2"] = {
+            "idempotency_key": "inst-2",
+            "quantity": 1,
+            "subscription_item_id": "si_other",
+            "event_timestamp": org["pending_eudr_metering"]["inst-1"]["event_timestamp"],
+            "period_start": org["pending_eudr_metering"]["inst-1"]["period_start"],
+            "period_end": org["pending_eudr_metering"]["inst-1"]["period_end"],
+            "status": "retryable_failure",
+            "attempts": 0,
+        }
+        state["conflicts_left"] = 1
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="reported", record_id="ur_6"),
+            ),
+        ):
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
+
+        assert "inst-1" not in org["pending_eudr_metering"]
+        assert org["pending_eudr_metering"]["inst-2"]["subscription_item_id"] == "si_other"
+        assert org["operator_note"] == "concurrent write"
+        assert org["eudr_metering_retryable"] is True
+
+    def test_stale_retry_failure_does_not_overwrite_concurrent_manual_hold(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        _state, _read, _replace = _stub_storage(org)
+
+        def _report(*_args, **_kwargs):
+            entry = org["pending_eudr_metering"]["inst-1"]
+            entry["status"] = "manual_hold"
+            entry["last_error"] = "operator_review"
+            org["eudr_metering_retryable"] = False
+            return EudrMeteringResult(status="retryable_failure", reason="stale_result")
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage", side_effect=_report),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        assert org["pending_eudr_metering"]["inst-1"]["status"] == "manual_hold"
+        assert org["pending_eudr_metering"]["inst-1"]["last_error"] == "operator_review"
+        assert org["eudr_metering_retryable"] is False
+
+    def test_success_racing_manual_hold_retains_hold_and_stripe_receipt(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        _state, _read, _replace = _stub_storage(org)
+
+        def _report(*_args, **_kwargs):
+            entry = org["pending_eudr_metering"]["inst-1"]
+            entry["status"] = "manual_hold"
+            entry["last_error"] = "operator_review"
+            org["eudr_metering_retryable"] = False
+            return EudrMeteringResult(status="reported", record_id="ur-confirmed")
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage", side_effect=_report),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        entry = org["pending_eudr_metering"]["inst-1"]
+        assert entry["status"] == "manual_hold"
+        assert entry["last_error"] == "operator_review"
+        assert entry["reported_record_id"] == "ur-confirmed"
+        assert entry["reported_at"]
+        assert org["eudr_metering_retryable"] is False
+
+    def test_same_instance_id_is_isolated_between_orgs(self):
+        orgs = {
+            "org-a": {
+                "id": "org-a",
+                "org_id": "org-a",
+                "pending_eudr_metering": {
+                    "shared-instance": {
+                        "idempotency_key": "shared-instance",
+                        "quantity": 2,
+                        "subscription_item_id": "si_a",
+                        "event_timestamp": datetime.now(UTC).isoformat(),
+                        "period_start": _current_period_bounds(datetime.now(UTC))[0],
+                        "period_end": _current_period_bounds(datetime.now(UTC))[1],
+                        "status": "retryable_failure",
+                        "attempts": 1,
+                    }
+                },
+            },
+            "org-b": {
+                "id": "org-b",
+                "org_id": "org-b",
+                "pending_eudr_metering": {
+                    "shared-instance": {
+                        "idempotency_key": "shared-instance",
+                        "quantity": 5,
+                        "subscription_item_id": "si_b",
+                        "event_timestamp": datetime.now(UTC).isoformat(),
+                        "period_start": _current_period_bounds(datetime.now(UTC))[0],
+                        "period_end": _current_period_bounds(datetime.now(UTC))[1],
+                        "status": "retryable_failure",
+                        "attempts": 1,
+                    }
+                },
+            },
+        }
+
+        def _read(_container: str, org_id: str, _pk: str):
+            return deepcopy(orgs[org_id]), "etag"
+
+        def _replace(_container: str, item: dict[str, Any], *, etag: str):
+            del etag
+            orgs[item["org_id"]] = deepcopy(item)
+            return item
+
+        reported_orgs: list[str] = []
+
+        def _report(org_id: str, **_kwargs):
+            reported_orgs.append(org_id)
+            return EudrMeteringResult(status="reported", record_id=f"ur-{org_id}")
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage", side_effect=_report),
+        ):
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-a", instance_id="shared-instance")
+            retry_pending_eudr_metering(org_id="org-b", instance_id="shared-instance")
+
+        assert "shared-instance" not in orgs["org-a"].get("pending_eudr_metering", {})
+        assert "shared-instance" not in orgs["org-b"].get("pending_eudr_metering", {})
+        assert reported_orgs == ["org-a", "org-b"]
+
     def test_expired_idempotency_window_retains_manual_hold_without_reporting(self):
         org = self._seed()
         org["billing"] = {
@@ -924,19 +1244,187 @@ class TestFinalizeRun:
             "stripe_subscription_item_id": "si_original",
         }
         _state, _read, _replace = _stub_storage(org)
-        event_time = datetime.now(UTC).replace(year=datetime.now(UTC).year - 1)
-        org["usage"]["reservations"]["inst-1"]["ts"] = event_time.isoformat()
+        period_start = datetime.fromisoformat(org["usage"]["period_start"])
+        initial_now = period_start + timedelta(days=10)
         with (
             patch(_READ_ETAG, side_effect=_read),
             patch(_REPLACE_ETAG, side_effect=_replace),
-            patch("treesight.billing.accounting._now", return_value=datetime.now(UTC)),
-            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as report,
+            patch("treesight.billing.accounting._now", return_value=initial_now),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="retryable_failure", reason="temporary"),
+            ) as report,
         ):
             finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
 
+        assert report.call_count == 1
+        late_now = initial_now + timedelta(hours=25)
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.billing.accounting._now", return_value=late_now),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as retry_report,
+        ):
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
+
+        retry_report.assert_not_called()
+        assert org["pending_eudr_metering"]["inst-1"]["status"] == "manual_hold"
+        assert "window" in org["pending_eudr_metering"]["inst-1"]["last_error"]
+
+    def test_timezone_naive_period_is_manual_hold_not_worker_error(self):
+        org = self._seed()
+        org["billing"] = {
+            "eudr_tier": "eudr_pro",
+            "eudr_status": "active",
+            "stripe_subscription_item_id": "si_original",
+        }
+        _state, _read, _replace = _stub_storage(org)
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(
+                "treesight.security.eudr_billing.report_eudr_stripe_usage",
+                return_value=EudrMeteringResult(status="retryable_failure", reason="temporary"),
+            ),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-1", status="completed")
+
+        org["pending_eudr_metering"]["inst-1"]["period_start"] = "2026-12-01T00:00:00"
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch("treesight.security.eudr_billing.report_eudr_stripe_usage") as report,
+        ):
+            from treesight.billing.accounting import retry_pending_eudr_metering
+
+            retry_pending_eudr_metering(org_id="org-1", instance_id="inst-1")
+
         report.assert_not_called()
         assert org["pending_eudr_metering"]["inst-1"]["status"] == "manual_hold"
-        assert "expired" in org["pending_eudr_metering"]["inst-1"]["last_error"]
+        assert org["pending_eudr_metering"]["inst-1"]["last_error"] == "invalid_original_period_or_timestamp"
+
+    def test_drain_continues_after_one_org_retry_raises(self):
+        from treesight.billing.accounting import drain_pending_eudr_metering
+
+        orgs = [
+            {"org_id": "org-a", "pending_eudr_metering": {"a": {"status": "pending"}}},
+            {"org_id": "org-b", "pending_eudr_metering": {"b": {"status": "pending"}}},
+        ]
+        retried: list[tuple[str, str]] = []
+
+        def _retry(*, org_id: str, instance_id: str) -> bool:
+            retried.append((org_id, instance_id))
+            if org_id == "org-a":
+                raise RuntimeError("simulated storage failure")
+            return True
+
+        with (
+            patch("treesight.storage.cosmos.read_item", return_value=None),
+            patch("treesight.storage.cosmos.query_items_page", return_value=(orgs, None)),
+            patch("treesight.storage.cosmos.upsert_item"),
+            patch("treesight.billing.accounting._advance_metering_fairness_cursor", return_value=True),
+            patch("treesight.billing.accounting.retry_pending_eudr_metering", side_effect=_retry),
+        ):
+            attempted = drain_pending_eudr_metering(max_pages=1, page_size=2)
+
+        assert attempted == 2
+        assert retried == [("org-a", "a"), ("org-b", "b")]
+
+    def test_drain_rotates_retry_selection_within_one_org(self):
+        from treesight.billing.accounting import drain_pending_eudr_metering
+
+        org = _org()
+        org["eudr_metering_retryable"] = True
+        org["pending_eudr_metering"] = {
+            "instance-a": {"status": "retryable_failure"},
+            "instance-b": {"status": "retryable_failure"},
+        }
+        _state, _read, _replace = _stub_storage(org)
+        retried: list[str] = []
+
+        def _query_page(*_args, **_kwargs):
+            return [deepcopy(org)], None
+
+        def _retry(*, org_id: str, instance_id: str) -> bool:
+            del org_id
+            retried.append(instance_id)
+            raise RuntimeError("repeated provider/storage error")
+
+        for _ in range(2):
+            with (
+                patch(_READ_ETAG, side_effect=_read),
+                patch(_REPLACE_ETAG, side_effect=_replace),
+                patch("treesight.storage.cosmos.read_item", return_value=None),
+                patch("treesight.storage.cosmos.query_items_page", side_effect=_query_page),
+                patch("treesight.storage.cosmos.upsert_item"),
+                patch("treesight.billing.accounting.retry_pending_eudr_metering", side_effect=_retry),
+            ):
+                drain_pending_eudr_metering(max_pages=1, page_size=1)
+
+        assert retried == ["instance-a", "instance-b"]
+        assert org["eudr_metering_last_instance_id"] == "instance-b"
+
+    def test_drain_resumes_from_durable_cosmos_continuation(self):
+        from treesight.billing.accounting import drain_pending_eudr_metering
+
+        cursor: dict[str, Any] = {}
+        continuation_values: list[str | None] = []
+        reached_orgs: list[str] = []
+        pages = [
+            ([{"org_id": "org-first", "pending_eudr_metering": {"first": {"status": "pending"}}}], "token-page-2"),
+            ([{"org_id": "org-later", "pending_eudr_metering": {"later": {"status": "pending"}}}], None),
+        ]
+
+        def _read_cursor(*_args):
+            return {"continuation_token": cursor["token"]} if "token" in cursor else None
+
+        def _save_cursor(_container: str, item: dict[str, Any]):
+            cursor["token"] = item["continuation_token"]
+
+        def _query_page(*_args, continuation_token, **_kwargs):
+            continuation_values.append(continuation_token)
+            return pages.pop(0)
+
+        def _retry(*, org_id: str, instance_id: str) -> bool:
+            reached_orgs.append(org_id)
+            return True
+
+        with (
+            patch("treesight.storage.cosmos.read_item", side_effect=_read_cursor),
+            patch("treesight.storage.cosmos.query_items_page", side_effect=_query_page),
+            patch("treesight.storage.cosmos.upsert_item", side_effect=_save_cursor),
+            patch("treesight.billing.accounting._advance_metering_fairness_cursor", return_value=True),
+            patch("treesight.billing.accounting.retry_pending_eudr_metering", side_effect=_retry),
+        ):
+            drain_pending_eudr_metering(max_pages=1, page_size=1)
+            drain_pending_eudr_metering(max_pages=1, page_size=1)
+
+        assert continuation_values == [None, "token-page-2"]
+        assert cursor["token"] is None
+        assert reached_orgs == ["org-first", "org-later"]
+
+    def test_drain_enforces_hard_page_and_item_bounds(self):
+        from treesight.billing.accounting import drain_pending_eudr_metering
+
+        docs = [
+            {"org_id": f"org-{index}", "pending_eudr_metering": {f"i-{index}": {"status": "pending"}}}
+            for index in range(50)
+        ]
+        query_results = [(docs[:25], "page-two"), (docs[25:], None)]
+        with (
+            patch("treesight.storage.cosmos.read_item", return_value=None),
+            patch("treesight.storage.cosmos.query_items_page", side_effect=query_results) as query_page,
+            patch("treesight.storage.cosmos.upsert_item"),
+            patch("treesight.billing.accounting._advance_metering_fairness_cursor", return_value=True),
+            patch("treesight.billing.accounting.retry_pending_eudr_metering", return_value=True),
+        ):
+            attempted = drain_pending_eudr_metering(max_pages=100, page_size=100)
+
+        assert attempted == 50
+        assert query_page.call_count == 2
+        assert all(call.kwargs["max_item_count"] == 25 for call in query_page.call_args_list)
 
     def test_unknown_reservation_is_noop(self):
         org = self._seed()

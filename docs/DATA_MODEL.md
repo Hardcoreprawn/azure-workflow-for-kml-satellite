@@ -129,8 +129,22 @@ multiple parcels. Retained EUDR billing fields must not be silently reinterprete
 
 Accounting uses an ETag-conditional replacement of one org document, with bounded
 conflict retries. It does not atomically commit the run record, catalogue, blob
-artifacts and Stripe event together. External metering can precede the conditional
-replace; instance-keyed idempotency and retry state matter. See
+artifacts and Stripe event together. For completed paid EUDR runs, finalization
+adds a top-level `pending_eudr_metering` outbox entry in the same conditional
+replacement as the completion counters, before making any Stripe call. Each entry
+pins quantity, the original subscription item, instance-keyed idempotency key,
+completion-time event timestamp and the reservation's accounting period; that
+period may differ from the actual Stripe subscription cycle, which is not
+inferred. The outbox is independent of rollover and capped usage history.
+Confirmed reports are conditionally cleared; retryable, permanent
+and manual-hold outcomes remain visible without overwriting concurrent org writes.
+The compute-only retry timer is opt-in and disabled by default.
+
+Legacy quantity-only markers under historical `usage` blocks retain their
+instance-ID map key and quantity, but do not contain the original Stripe item
+or event timestamp. The worker does not infer those missing values from current
+billing state or migrate the markers automatically; they require operator
+inventory and explicit recovery. See
 [accounting tests](../tests/test_billing_accounting.py) for supported failure paths.
 
 `UserRecord` no longer declares the old per-user quota counter. Legacy stored

@@ -450,85 +450,63 @@ class TestSaveEudrSubscription:
 class TestReportEudrStripeUsage:
     """Metered usage reported to Stripe after parcel enrichment completes."""
 
-    @patch("treesight.security.payment_provider.get_payment_provider")
-    @patch(_UPSERT_ITEM)
-    @patch(_GET_ORG)
-    def test_reports_metered_usage_to_stripe(self, mock_get_org, mock_upsert, mock_provider):
+    @patch("treesight.security.eudr_billing.get_payment_provider")
+    def test_reports_metered_usage_to_pinned_stripe_item(self, mock_provider):
         from treesight.security.eudr_billing import report_eudr_stripe_usage
+        from treesight.security.payment_provider import EudrMeteringResult, StripeProvider
 
-        provider = MagicMock()
-        provider.report_usage.return_value = "ur_123"
+        provider = StripeProvider("sk_test_xxx")
+        provider.report_eudr_usage = MagicMock(return_value=EudrMeteringResult(status="reported", record_id="ur_123"))
         mock_provider.return_value = provider
-
-        mock_get_org.return_value = {
-            "id": "org-1",
-            "org_id": "org-1",
-            "billing": {
-                "eudr_tier": "eudr_pro",
-                "eudr_status": "active",
-                "stripe_subscription_item_id": "si_123",
-            },
-        }
-
         result = report_eudr_stripe_usage(
             "org-1",
+            subscription_item_id="si_original",
             parcel_count=3,
             idempotency_key="run-abc",
+            event_timestamp="2026-12-21T12:00:00+00:00",
         )
-        assert result == "ur_123"
-        provider.report_usage.assert_called_once_with(
+        assert result == EudrMeteringResult(status="reported", record_id="ur_123")
+        provider.report_eudr_usage.assert_called_once_with(
             user_id="org-1",
-            subscription_item_id="si_123",
+            subscription_item_id="si_original",
             quantity=3,
             idempotency_key="run-abc",
+            event_timestamp="2026-12-21T12:00:00+00:00",
         )
 
-    @patch("treesight.security.payment_provider.get_payment_provider")
-    @patch(_GET_ORG)
-    def test_skips_reporting_for_free_trial(self, mock_get_org, mock_provider):
+    @patch("treesight.security.eudr_billing.get_payment_provider")
+    def test_missing_original_item_is_permanent_not_not_applicable(self, mock_provider):
         from treesight.security.eudr_billing import report_eudr_stripe_usage
+        from treesight.security.payment_provider import EudrMeteringResult, StripeProvider
 
-        provider = MagicMock()
+        provider = StripeProvider("sk_test_xxx")
+        provider.report_eudr_usage = MagicMock()
         mock_provider.return_value = provider
-
-        mock_get_org.return_value = {
-            "id": "org-1",
-            "org_id": "org-1",
-            "billing": {},
-        }
-
         result = report_eudr_stripe_usage(
             "org-1",
+            subscription_item_id=None,
             parcel_count=1,
             idempotency_key="run-abc",
+            event_timestamp="2026-12-21T12:00:00+00:00",
         )
-        assert result is None
-        provider.report_usage.assert_not_called()
+        assert result == EudrMeteringResult(status="permanent_failure", reason="missing_original_subscription_item")
+        provider.report_eudr_usage.assert_not_called()
 
-    @patch("treesight.security.payment_provider.get_payment_provider")
-    @patch(_GET_ORG)
-    def test_skips_reporting_without_subscription_item(self, mock_get_org, mock_provider):
+    @patch("treesight.security.eudr_billing.get_payment_provider")
+    def test_null_provider_is_retryable_not_success(self, mock_provider):
         from treesight.security.eudr_billing import report_eudr_stripe_usage
+        from treesight.security.payment_provider import EudrMeteringResult, NullProvider
 
-        provider = MagicMock()
+        provider = NullProvider()
         mock_provider.return_value = provider
-
-        mock_get_org.return_value = {
-            "id": "org-1",
-            "org_id": "org-1",
-            "billing": {
-                "eudr_tier": "eudr_pro",
-                "eudr_status": "active",
-            },
-        }
-
         result = report_eudr_stripe_usage(
             "org-1",
+            subscription_item_id="si_123",
             parcel_count=1,
             idempotency_key="run-abc",
+            event_timestamp="2026-12-21T12:00:00+00:00",
         )
-        assert result is None
-        provider.report_usage.assert_not_called()
+        assert result == EudrMeteringResult(status="retryable_failure", reason="provider_unconfigured")
 
 
 # ---------------------------------------------------------------------------

@@ -34,14 +34,25 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+
+from treesight.constants import (
+    EUDR_METERING_MAX_PAGES_PER_TICK,
+    EUDR_METERING_PAGE_SIZE,
+    EUDR_METERING_SAFE_RETRY_HOURS,
+)
+from treesight.security.payment_provider import EudrMeteringResult
 
 logger = logging.getLogger(__name__)
 
 #: Maximum number of times ``reserve_run`` / ``finalize_run`` will retry
 #: on an ETag conflict before raising :class:`ConcurrencyError`.
 MAX_ETAG_RETRIES = 5
+EUDR_METERING_OUTBOX = "pending_eudr_metering"
+EUDR_METERING_RETRY_WINDOW = timedelta(hours=EUDR_METERING_SAFE_RETRY_HOURS)
+EUDR_METERING_CURSOR_ID = "__eudr_metering_retry_cursor__"
+EUDR_METERING_CURSOR_PARTITION = "__eudr_metering_system__"
 
 FinalizeStatus = Literal["completed", "failed"]
 
@@ -199,91 +210,135 @@ def _should_report_completed_eudr_metering(org: dict[str, Any]) -> bool:
     return isinstance(billing, dict) and billing.get("eudr_status") == "active"
 
 
-def _report_completed_eudr_metering(
+def _is_retryable_metering_record(record: dict[str, Any]) -> bool:
+    return record.get("status") in {"pending", "retryable_failure"}
+
+
+def _refresh_metering_retry_flag(org: dict[str, Any]) -> None:
+    pending = org.get(EUDR_METERING_OUTBOX) or {}
+    org["eudr_metering_retryable"] = any(
+        _is_retryable_metering_record(record) for record in pending.values() if isinstance(record, dict)
+    )
+
+
+def _metering_record(
     *,
     org: dict[str, Any],
+    reservation: dict[str, Any],
     org_id: str,
     instance_id: str,
     parcel_count: int,
-) -> bool:
-    """Report completed EUDR metering without failing finalization.
+    event_time: datetime,
+) -> dict[str, Any]:
+    billing = org.get("billing") or {}
+    record: dict[str, Any] = {
+        "org_id": org_id,
+        "instance_id": instance_id,
+        "idempotency_key": instance_id,
+        "quantity": parcel_count,
+        "subscription_item_id": billing.get("stripe_subscription_item_id"),
+        "event_timestamp": event_time.isoformat(),
+        "period_start": reservation.get("period_start"),
+        "period_end": reservation.get("period_end"),
+        "status": "pending",
+        "attempts": 0,
+        "created_at": event_time.isoformat(),
+    }
+    hold_reason = _metering_safety_hold_reason(record, event_time)
+    if hold_reason:
+        record["status"] = "manual_hold"
+        record["last_error"] = hold_reason
+    elif not record["subscription_item_id"]:
+        record["status"] = "permanent_failure"
+        record["last_error"] = "missing_original_subscription_item"
+    return record
 
-    Returns True when metering was reported, False when the call failed.
-    """
+
+def _metering_safety_hold_reason(record: dict[str, Any], now: datetime) -> str | None:
+    period_start = record.get("period_start")
+    period_end = record.get("period_end")
+    event_timestamp = record.get("event_timestamp")
+    if not isinstance(period_start, str) or not period_start:
+        return "missing_original_period_or_timestamp"
+    if not isinstance(period_end, str) or not period_end:
+        return "missing_original_period_or_timestamp"
+    if not isinstance(event_timestamp, str) or not event_timestamp:
+        return "missing_original_period_or_timestamp"
+    try:
+        start = datetime.fromisoformat(period_start)
+        end = datetime.fromisoformat(period_end)
+        event_time = datetime.fromisoformat(event_timestamp)
+    except ValueError:
+        return "invalid_original_period_or_timestamp"
+    if any(value.tzinfo is None or value.utcoffset() is None for value in (start, end, event_time)):
+        return "invalid_original_period_or_timestamp"
+    now = now.astimezone(UTC)
+    if not start <= event_time < end or not start <= now < end:
+        return "original_period_changed"
+    if now - event_time >= EUDR_METERING_RETRY_WINDOW:
+        return "stripe_idempotency_window_expired"
+    return None
+
+
+def _report_completed_eudr_metering(
+    *,
+    org_id: str,
+    record: dict[str, Any],
+) -> EudrMeteringResult:
+    """Attempt a pinned required EUDR usage report."""
     try:
         from treesight.security.eudr_billing import report_eudr_stripe_usage
 
-        report_eudr_stripe_usage(
+        result = report_eudr_stripe_usage(
             org_id,
-            parcel_count=parcel_count,
-            idempotency_key=instance_id,
-            org=org,
+            subscription_item_id=record.get("subscription_item_id"),
+            parcel_count=int(record["quantity"]),
+            idempotency_key=str(record["idempotency_key"]),
+            event_timestamp=str(record["event_timestamp"]),
         )
-        return True
-    except Exception:
-        logger.exception(
-            "finalize_run metering report failed org=%s instance=%s parcels=%d",
+        if isinstance(result, EudrMeteringResult):
+            return result
+        logger.error(
+            "EUDR metering provider returned an invalid result org=%s instance=%s",
             org_id,
-            instance_id,
-            parcel_count,
+            record["instance_id"],
         )
-        return False
+        return EudrMeteringResult(status="permanent_failure", reason="invalid_provider_result")
+    except Exception as exc:
+        logger.error(
+            "finalize_run metering report failed org=%s instance=%s parcels=%d error_type=%s",
+            org_id,
+            record["instance_id"],
+            int(record["quantity"]),
+            type(exc).__name__,
+        )
+        return EudrMeteringResult(status="retryable_failure", reason=f"report_error_{type(exc).__name__}")
 
 
-def _queue_failed_metering_for_retry(
+def _queue_completed_eudr_metering(
     *,
-    usage: dict[str, Any],
     org: dict[str, Any],
+    reservation: dict[str, Any],
     org_id: str,
     instance_id: str,
     parcel_count: int,
 ) -> None:
-    """Report metering and queue retry marker when reporting fails."""
+    """Persist the durable report intent alongside completion accounting."""
     if not _should_report_completed_eudr_metering(org):
         return
-    if _report_completed_eudr_metering(
+    pending = org.setdefault(EUDR_METERING_OUTBOX, {})
+    if instance_id in pending:
+        return
+    event_time = _now()
+    pending[instance_id] = _metering_record(
         org=org,
+        reservation=reservation,
         org_id=org_id,
         instance_id=instance_id,
         parcel_count=parcel_count,
-    ):
-        return
-    usage.setdefault("pending_eudr_metering", {})[instance_id] = parcel_count
-
-
-def _replay_pending_eudr_metering(
-    *,
-    usage: dict[str, Any],
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-) -> bool:
-    """Retry pending metering for an already-finalized instance.
-
-    Returns True when pending markers were cleared and storage should be saved.
-    """
-    pending_metering = (usage.get("pending_eudr_metering") or {}).get(instance_id)
-    if not isinstance(pending_metering, int) or pending_metering <= 0:
-        return False
-
-    if not _report_completed_eudr_metering(
-        org=org,
-        org_id=org_id,
-        instance_id=instance_id,
-        parcel_count=pending_metering,
-    ):
-        return False
-
-    pending = usage.get("pending_eudr_metering") or {}
-    if instance_id not in pending:
-        return False
-
-    del pending[instance_id]
-    if pending:
-        usage["pending_eudr_metering"] = pending
-    else:
-        usage.pop("pending_eudr_metering", None)
-    return True
+        event_time=event_time,
+    )
+    _refresh_metering_retry_flag(org)
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -375,6 +430,8 @@ def reserve_run(
             "parcel_count": parcel_count,
             "is_eudr": is_eudr,
             "ts": now.isoformat(),
+            "period_start": usage["period_start"],
+            "period_end": usage["period_end"],
         }
         member_used = usage.setdefault("member_used", {})
         member_used[user_id] = int(member_used.get(user_id, 0)) + parcel_count
@@ -410,6 +467,252 @@ def reserve_run(
         f"reserve_run org={org_id} instance={instance_id}: "
         f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
     )
+
+
+def _same_metering_intent(current: dict[str, Any], expected: dict[str, Any]) -> bool:
+    fields = ("idempotency_key", "quantity", "subscription_item_id", "event_timestamp", "period_start", "period_end")
+    return all(current.get(field) == expected.get(field) for field in fields)
+
+
+def _next_retryable_metering_instance(org: dict[str, Any]) -> str | None:
+    pending = org.get(EUDR_METERING_OUTBOX) or {}
+    instance_ids = sorted(
+        instance_id
+        for instance_id, record in pending.items()
+        if isinstance(record, dict) and _is_retryable_metering_record(record)
+    )
+    if not instance_ids:
+        return None
+    last_instance_id = org.get("eudr_metering_last_instance_id")
+    if isinstance(last_instance_id, str):
+        return next((instance_id for instance_id in instance_ids if instance_id > last_instance_id), instance_ids[0])
+    return instance_ids[0]
+
+
+def _advance_metering_fairness_cursor(*, org_id: str, instance_id: str) -> bool:
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            return False
+        org, etag = loaded
+        record = (org.get(EUDR_METERING_OUTBOX) or {}).get(instance_id)
+        if not isinstance(record, dict) or not _is_retryable_metering_record(record):
+            return False
+        org["eudr_metering_last_instance_id"] = instance_id
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+            return True
+        except EtagPreconditionFailedError:
+            continue
+    raise ConcurrencyError(f"metering fairness cursor org={org_id} instance={instance_id}: ETag retries exhausted")
+
+
+def _save_metering_result(
+    *,
+    org_id: str,
+    instance_id: str,
+    expected: dict[str, Any],
+    result: EudrMeteringResult,
+) -> bool:
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            return False
+        org, etag = loaded
+        pending = org.get(EUDR_METERING_OUTBOX) or {}
+        current = pending.get(instance_id)
+        if not isinstance(current, dict) or not _same_metering_intent(current, expected):
+            return False
+
+        updated = dict(pending)
+        if not _is_retryable_metering_record(current) and result.status != "reported":
+            return False
+        if result.status == "reported" and result.record_id and result.record_id.strip():
+            if not _is_retryable_metering_record(current):
+                changed = dict(current)
+                changed["reported_record_id"] = result.record_id
+                changed["reported_at"] = _now().isoformat()
+                updated[instance_id] = changed
+            else:
+                del updated[instance_id]
+        else:
+            failure_status = result.status
+            reason = result.reason or result.status
+            if result.status == "reported":
+                failure_status = "permanent_failure"
+                reason = "reported_result_missing_record_id"
+            elif result.status == "not_applicable":
+                failure_status = "permanent_failure"
+                reason = "not_applicable_for_required_eudr_record"
+            changed = dict(current)
+            changed["status"] = failure_status
+            changed["attempts"] = int(current.get("attempts", 0)) + 1
+            changed["last_attempt_at"] = _now().isoformat()
+            changed["last_error"] = reason
+            updated[instance_id] = changed
+
+        if updated:
+            org[EUDR_METERING_OUTBOX] = updated
+        else:
+            org.pop(EUDR_METERING_OUTBOX, None)
+        _refresh_metering_retry_flag(org)
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+            return True
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("EUDR metering result ETag conflict org=%s instance=%s", org_id, instance_id)
+    raise ConcurrencyError(
+        f"metering result org={org_id} instance={instance_id}: "
+        f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def retry_pending_eudr_metering(*, org_id: str, instance_id: str) -> bool:
+    """Attempt one durable outbox entry without consulting current billing state."""
+    from treesight.storage.cosmos import read_item_with_etag
+
+    loaded = read_item_with_etag("orgs", org_id, org_id)
+    if not loaded:
+        return False
+    org, _etag = loaded
+    pending = org.get(EUDR_METERING_OUTBOX) or {}
+    record = pending.get(instance_id)
+    if not isinstance(record, dict) or not _is_retryable_metering_record(record):
+        return False
+
+    hold_reason = _metering_safety_hold_reason(record, _now())
+    if hold_reason:
+        return _mark_metering_manual_hold(
+            org_id=org_id,
+            instance_id=instance_id,
+            expected=record,
+            reason=hold_reason,
+        )
+
+    result = _report_completed_eudr_metering(org_id=org_id, record=record)
+    return _save_metering_result(
+        org_id=org_id,
+        instance_id=instance_id,
+        expected=record,
+        result=result,
+    )
+
+
+def _mark_metering_manual_hold(
+    *,
+    org_id: str,
+    instance_id: str,
+    expected: dict[str, Any],
+    reason: str,
+) -> bool:
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            return False
+        org, etag = loaded
+        pending = org.get(EUDR_METERING_OUTBOX) or {}
+        current = pending.get(instance_id)
+        if not isinstance(current, dict) or not _same_metering_intent(current, expected):
+            return False
+        changed = dict(current)
+        changed["status"] = "manual_hold"
+        changed["last_error"] = reason
+        changed["attempts"] = int(current.get("attempts", 0)) + 1
+        changed["last_attempt_at"] = _now().isoformat()
+        updated = dict(pending)
+        updated[instance_id] = changed
+        org[EUDR_METERING_OUTBOX] = updated
+        _refresh_metering_retry_flag(org)
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+            logger.error(
+                "EUDR metering placed on manual hold org=%s instance=%s reason=%s",
+                org_id,
+                instance_id,
+                changed["last_error"],
+            )
+            return True
+        except EtagPreconditionFailedError:
+            continue
+    raise ConcurrencyError(f"manual hold update org={org_id} instance={instance_id}: ETag retries exhausted")
+
+
+def drain_pending_eudr_metering(
+    *,
+    max_pages: int = EUDR_METERING_MAX_PAGES_PER_TICK,
+    page_size: int = EUDR_METERING_PAGE_SIZE,
+) -> int:
+    """Drain a bounded, paginated slice of retryable org outbox entries."""
+    from treesight.storage.cosmos import query_items_page, read_item, upsert_item
+
+    if max_pages <= 0 or page_size <= 0:
+        raise ValueError("max_pages and page_size must be positive")
+    page_limit = min(max_pages, EUDR_METERING_MAX_PAGES_PER_TICK)
+    item_limit = min(page_size, EUDR_METERING_PAGE_SIZE)
+    cursor_doc = read_item("orgs", EUDR_METERING_CURSOR_ID, EUDR_METERING_CURSOR_PARTITION)
+    continuation = cursor_doc.get("continuation_token") if cursor_doc else None
+    query = "SELECT * FROM c WHERE c.doc_type = 'org' AND c.eudr_metering_retryable = true"
+    attempted = 0
+
+    for _ in range(page_limit):
+        page, next_continuation = query_items_page(
+            "orgs",
+            query,
+            continuation_token=continuation,
+            max_item_count=item_limit,
+        )
+        for org in page:
+            if attempted >= page_limit * item_limit:
+                break
+            instance_id = _next_retryable_metering_instance(org)
+            if instance_id is None:
+                continue
+            attempted += 1
+            try:
+                if _advance_metering_fairness_cursor(org_id=org["org_id"], instance_id=instance_id):
+                    retry_pending_eudr_metering(org_id=org["org_id"], instance_id=instance_id)
+            except Exception as exc:
+                logger.error(
+                    "EUDR metering retry item failed org=%s instance=%s error_type=%s",
+                    org["org_id"],
+                    instance_id,
+                    type(exc).__name__,
+                )
+
+        continuation = next_continuation
+        upsert_item(
+            "orgs",
+            {
+                "id": EUDR_METERING_CURSOR_ID,
+                "org_id": EUDR_METERING_CURSOR_PARTITION,
+                "doc_type": "eudr_metering_cursor",
+                "continuation_token": continuation,
+            },
+        )
+        if continuation is None:
+            break
+    logger.info("EUDR metering drain attempted=%d pages<=%d", attempted, page_limit)
+    return attempted
 
 
 def finalize_run(  # noqa: C901
@@ -455,23 +758,6 @@ def finalize_run(  # noqa: C901
             return
 
         if instance_id in usage.get("finalized_instance_ids", []):
-            should_save = status == "completed" and _replay_pending_eudr_metering(
-                usage=usage,
-                org=org,
-                org_id=org_id,
-                instance_id=instance_id,
-            )
-            if should_save:
-                try:
-                    replace_item_with_etag("orgs", org, etag=etag)
-                except EtagPreconditionFailedError as exc:
-                    last_error = exc
-                    logger.debug(
-                        "finalize_run etag conflict while clearing metering marker org=%s instance=%s",
-                        org_id,
-                        instance_id,
-                    )
-                    continue
             return
 
         reservation = usage.get("reservations", {}).get(instance_id)
@@ -491,9 +777,9 @@ def finalize_run(  # noqa: C901
             usage["runs_completed"] = int(usage.get("runs_completed", 0)) + n
             if is_eudr:
                 _record_completed_eudr_counters(org, n)
-                _queue_failed_metering_for_retry(
-                    usage=usage,
+                _queue_completed_eudr_metering(
                     org=org,
+                    reservation=reservation,
                     org_id=org_id,
                     instance_id=instance_id,
                     parcel_count=n,
@@ -522,6 +808,17 @@ def finalize_run(  # noqa: C901
             status,
             n,
         )
+        if status == "completed" and is_eudr and instance_id in org.get(EUDR_METERING_OUTBOX, {}):
+            try:
+                retry_pending_eudr_metering(org_id=org_id, instance_id=instance_id)
+            except Exception as exc:
+                logger.error(
+                    "finalize_run post-commit metering attempt failed org=%s instance=%s "
+                    "error_type=%s; outbox retained",
+                    org_id,
+                    instance_id,
+                    type(exc).__name__,
+                )
         return
 
     raise ConcurrencyError(

@@ -22,6 +22,12 @@ from treesight.constants import (
     EUDR_OVERAGE_BASE_RATE_GBP,
     EUDR_OVERAGE_TIERS,
 )
+from treesight.security.payment_provider import (
+    EudrMeteringProvider,
+    EudrMeteringResult,
+    NullProvider,
+    get_payment_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -304,36 +310,43 @@ def save_eudr_subscription(
 def report_eudr_stripe_usage(
     org_id: str,
     *,
+    subscription_item_id: str | None,
     parcel_count: int,
     idempotency_key: str,
-    org: dict[str, Any] | None = None,
-) -> str | None:
+    event_timestamp: str,
+) -> EudrMeteringResult:
     """Report metered parcel usage to Stripe.
 
-    Returns the Stripe UsageRecord ID, or None if reporting was skipped
-    (e.g. free trial, no subscription item).
+    EUDR outbox callers pass the original subscription item and event time;
+    this required-billing facade never consults current billing state to
+    retarget a retry. Non-billable completions do not call it.
     """
-    if org is None:
-        from treesight.security.orgs import get_org
-
-        org = get_org(org_id)
-    if not org:
-        return None
-
-    billing = org.get("billing", {})
-    sub_item_id = billing.get("stripe_subscription_item_id")
-    if not sub_item_id or billing.get("eudr_status") != "active":
-        return None
-
-    from treesight.security.payment_provider import get_payment_provider
-
     provider = get_payment_provider()
-    return provider.report_usage(
-        user_id=org_id,
-        subscription_item_id=sub_item_id,
-        quantity=parcel_count,
-        idempotency_key=idempotency_key,
-    )
+    if not isinstance(subscription_item_id, str) or not subscription_item_id.strip():
+        return EudrMeteringResult(status="permanent_failure", reason="missing_original_subscription_item")
+    if parcel_count <= 0 or not idempotency_key or not event_timestamp:
+        return EudrMeteringResult(status="permanent_failure", reason="invalid_pinned_metering_payload")
+    if isinstance(provider, NullProvider):
+        result = provider.report_eudr_usage(
+            user_id=org_id,
+            subscription_item_id=subscription_item_id,
+            quantity=parcel_count,
+            idempotency_key=idempotency_key,
+            event_timestamp=event_timestamp,
+        )
+    elif not isinstance(provider, EudrMeteringProvider):
+        return EudrMeteringResult(status="permanent_failure", reason="provider_lacks_eudr_metering_support")
+    else:
+        result = provider.report_eudr_usage(
+            user_id=org_id,
+            subscription_item_id=subscription_item_id,
+            quantity=parcel_count,
+            idempotency_key=idempotency_key,
+            event_timestamp=event_timestamp,
+        )
+    if not isinstance(result, EudrMeteringResult):
+        return EudrMeteringResult(status="permanent_failure", reason="invalid_provider_result")
+    return result
 
 
 # ---------------------------------------------------------------------------

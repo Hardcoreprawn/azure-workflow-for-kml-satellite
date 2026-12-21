@@ -268,6 +268,77 @@ def test_function_app_registers_monitoring_scheduler():
     assert 'role="compute"' in source
 
 
+@pytest.mark.parametrize(
+    ("entrypoint", "pipeline_role", "enabled", "expect_timer"),
+    [
+        ("function_app", "full", None, False),
+        ("function_app", "full", "true", True),
+        ("function_app_orch", "orchestrator", "true", False),
+    ],
+)
+def test_eudr_metering_timer_binding_is_compute_only_and_opt_in(entrypoint, pipeline_role, enabled, expect_timer):
+    script = (
+        "import json; "
+        f"module = __import__('{entrypoint}'); "
+        "print(json.dumps(sorted(function.get_function_name() "
+        "for function in module.app.get_functions() "
+        "if function.get_trigger() and function.get_trigger().type == 'timerTrigger')))"
+    )
+    environment = {
+        **os.environ,
+        "PIPELINE_ROLE": pipeline_role,
+    }
+    if enabled is None:
+        environment.pop("EUDR_METERING_RETRY_ENABLED", None)
+    else:
+        environment["EUDR_METERING_RETRY_ENABLED"] = enabled
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    timer_names = json.loads(result.stdout.splitlines()[-1])
+    assert ("eudr_metering_retry_scheduler" in timer_names) is expect_timer
+
+
+def test_eudr_metering_scheduler_skips_when_cosmos_is_unavailable(monkeypatch):
+    from blueprints import eudr_metering_scheduler
+    from treesight.storage import cosmos
+
+    calls = []
+    monkeypatch.setattr(cosmos, "cosmos_available", lambda: False)
+    monkeypatch.setattr(
+        "treesight.billing.accounting.drain_pending_eudr_metering",
+        lambda: calls.append("drained"),
+        raising=False,
+    )
+
+    eudr_metering_scheduler.eudr_metering_retry_scheduler(None)
+
+    assert calls == []
+
+
+def test_eudr_metering_scheduler_drains_when_cosmos_is_available(monkeypatch):
+    from blueprints import eudr_metering_scheduler
+    from treesight.storage import cosmos
+
+    calls = []
+    monkeypatch.setattr(cosmos, "cosmos_available", lambda: True)
+    monkeypatch.setattr(
+        "treesight.billing.accounting.drain_pending_eudr_metering",
+        lambda: calls.append("drained"),
+        raising=False,
+    )
+
+    eudr_metering_scheduler.eudr_metering_retry_scheduler(None)
+
+    assert calls == ["drained"]
+
+
 def test_function_app_orch_imports_and_indexes_without_monitoring_timer(monkeypatch):
     """The orchestrator entry point must import cleanly and omit the timer trigger."""
     import importlib

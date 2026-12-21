@@ -160,6 +160,44 @@ class TestQueryItems:
         assert call_kwargs["enable_cross_partition_query"] is True
 
 
+class TestQueryItemsPage:
+    @patch("treesight.storage.cosmos.get_container")
+    def test_reads_one_page_and_returns_durable_continuation(self, mock_get_container):
+        class _PageIterator:
+            continuation_token = "cursor-next"
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return [{"id": "org-1"}]
+
+        pager = _PageIterator()
+        query = MagicMock()
+        query.by_page.return_value = pager
+        container = MagicMock()
+        container.query_items.return_value = query
+        mock_get_container.return_value = container
+
+        page, continuation = cosmos.query_items_page(
+            "orgs",
+            "SELECT * FROM c",
+            continuation_token="cursor-start",
+            max_item_count=7,
+        )
+
+        assert page == [{"id": "org-1"}]
+        assert continuation == "cursor-next"
+        query.by_page.assert_called_once_with(continuation_token="cursor-start")
+        query_kwargs = container.query_items.call_args.kwargs
+        assert query_kwargs["enable_cross_partition_query"] is True
+        assert query_kwargs["max_item_count"] == 7
+
+    def test_rejects_unbounded_page_size(self):
+        with pytest.raises(ValueError, match="max_item_count"):
+            cosmos.query_items_page("orgs", "SELECT * FROM c", continuation_token=None, max_item_count=0)
+
+
 class TestDeleteItem:
     @patch("treesight.storage.cosmos.get_container")
     def test_deletes_existing_item(self, mock_get_container):

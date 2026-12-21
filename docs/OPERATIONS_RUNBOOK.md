@@ -23,6 +23,96 @@ stored in this document; retrieve them from the Azure portal or from
 
 **Note:** The SWA does not proxy `/api/*` — all API calls go directly to the Function App hostname (see Architecture Overview for details). Use `tofu output -raw function_app_orch_default_hostname` to retrieve the exact ingress hostname.
 
+## EUDR Stripe Metering Recovery
+
+Completed paid EUDR usage is recorded first in the org's durable
+`pending_eudr_metering` outbox, using the same ETag-conditional org write as
+run completion. Only after that write succeeds does the compute worker attempt
+Stripe. An outbox entry pins `quantity`, `instance_id`/`idempotency_key`,
+`subscription_item_id`, `event_timestamp`, `period_start` and `period_end`.
+`event_timestamp` is fixed at run completion; the accounting period is pinned
+from the reservation. That accounting period may differ from the actual Stripe
+subscription cycle, which this worker does not infer from invoice or
+subscription state.
+The original target and timestamp are never re-read from current billing
+settings. Confirmed Stripe records are conditionally removed; retryable
+failures stay in the outbox, while `permanent_failure` and `manual_hold` stay
+visible for operator review. Updates use ETags and preserve other org/outbox
+writes.
+
+Automatic retry is owned only by the compute role's metering timer, which uses
+the Functions timer monitor for single-owner execution. The binding is absent
+unless `EUDR_METERING_RETRY_ENABLED=true` is explicitly configured; it is
+disabled by default and no deployment configuration enables it. A drain is
+bounded to at most two Cosmos pages of 25 orgs per tick, with a durable
+continuation checkpoint and per-org event rotation so a failing org or event
+does not block later work. The timer retries only `pending` and
+`retryable_failure` entries. It does not expose or change public monitoring
+endpoints.
+
+The outbox currently resides on the org document. Permanent failures and
+manual holds are intentionally retained, so sustained failures can grow that
+document toward Cosmos DB's item-size ceiling. There is no eviction or
+per-org outbox cap: silently dropping accounting evidence or refusing to
+commit completion is not a safe mitigation. Before production activation,
+establish expected and worst-case outbox growth and alert on both per-org
+pending-entry count and serialized org-document size. Thresholds must be
+reviewed before sustained production use. If org-root capacity is insufficient,
+an owner-approved design for separately stored durable outbox rows and an
+atomic same-partition completion write is required. This implementation does
+not add that storage redesign.
+
+Inspect org documents for every defined, nonempty `pending_eudr_metering`
+outbox, including entries whose org has `eudr_metering_retryable=false`.
+That flag selects only retryable work; permanent failures and manual holds
+deliberately have it set to false and still require operator review. Review
+each entry's `status`, `attempts`,
+`last_attempt_at`, `last_error`, `quantity`, `subscription_item_id`,
+`idempotency_key`, `event_timestamp`, and original period before taking action.
+Alert on a sustained retryable flag and on any permanent failure or manual
+hold; the normal timer logs org and instance identifiers and does not log the
+Stripe subscription item. A `reported` result is accepted only with a
+non-empty Stripe record ID.
+
+The worker refuses to send when the original period has changed, original
+period/timestamp data is missing or invalid, or the safe retry window has
+expired (23 hours, below Stripe's 24-hour idempotency retention). It marks the
+intent `manual_hold` instead of retargeting the usage to a new period or
+changing its key. Late-period attribution and authorized correction/recovery
+remain an unresolved owner decision: held events must not be automatically
+moved into the current invoice or accounting period. Never reset a hold or
+permanent failure to retryable until an operator has verified the original
+item, timestamp, period and Stripe outcome and the owner has authorized the
+correction policy.
+If manual correction is authorized, use an ETag-conditional edit of the org
+document and preserve all unrelated fields. Do not guess missing values, reuse
+the current subscription item, generate a new idempotency key, or clear a
+record merely to quiet an alert.
+
+If a report succeeds while another writer places the entry on hold, the outbox
+retains the hold and may include `reported_record_id` and `reported_at`.
+Verify that Stripe receipt and its pinned target before any ETag-conditional
+manual clearing.
+
+Historical `usage.pending_eudr_metering` quantity-only markers retain their
+instance-ID map key and quantity, but lack the original Stripe item and event
+timestamp. They are not automatically migrated; inventory and resolve them
+individually before enabling the worker. Do not infer missing targets or timing
+from current billing state.
+
+**Release blocker:** the locked Stripe Python SDK 14.4.1 does not expose
+`SubscriptionItem.create_usage_record`. The provider classifies that missing
+API as a permanent/configuration failure and retains the outbox; tests simulate
+the supported API contract, but this does not prove a live Stripe report. This
+change does not migrate to Meter Events because doing so cannot preserve the
+pinned subscription-item semantics without a separate billing policy decision.
+The SDK/API replacement and late-period correction policy require explicit
+owner decisions and independent review before rollout. Org-document capacity
+is also a production activation gate. Do not enable this timer in production
+without explicit owner approval, proof that the configured Stripe SDK can
+report to the original item, pending-count/serialized-size alerting, and an
+approved capacity/recovery strategy.
+
 ## Advisory Infrastructure Costs
 
 The Infracost workflow estimates changes to `infra/tofu/**` and to its own

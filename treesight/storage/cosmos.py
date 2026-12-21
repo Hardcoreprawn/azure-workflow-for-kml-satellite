@@ -116,6 +116,33 @@ def query_items(
     return list(container.query_items(**kwargs))
 
 
+def query_items_page(
+    container_name: str,
+    query: str,
+    *,
+    continuation_token: str | None,
+    max_item_count: int,
+    parameters: list[dict[str, Any]] | None = None,
+) -> tuple[list[Any], str | None]:
+    """Fetch one bounded cross-partition page and its continuation token."""
+    if max_item_count <= 0:
+        raise ValueError("max_item_count must be positive")
+    container = get_container(container_name)
+    kwargs: dict[str, Any] = {
+        "query": query,
+        "enable_cross_partition_query": True,
+        "max_item_count": max_item_count,
+    }
+    if parameters:
+        kwargs["parameters"] = parameters
+    pager = container.query_items(**kwargs).by_page(continuation_token=continuation_token)
+    try:
+        page = list(next(pager))
+    except StopIteration:
+        return [], None
+    return page, pager.continuation_token
+
+
 def delete_item(container_name: str, item_id: str, partition_key: str) -> None:
     """Delete a document. No-op if not found."""
     container = get_container(container_name)
