@@ -38,11 +38,14 @@ from __future__ import annotations
 import argparse
 import csv
 import io
-import json
 import os
 import subprocess
 import sys
+import uuid
+from collections import Counter
+from email.message import Message
 from pathlib import Path
+from typing import get_args
 
 import httpx
 from _azurite import AZURITE_CONN_STR
@@ -64,8 +67,15 @@ from e2e_smoke_gate import (
 from e2e_smoke_gate import (
     upload_kml as _upload_api_kml,
 )
+from real_acquisition_runner import _validate_csv
 from simulate_upload import DEFAULT_CONTAINER, fire_event_grid, upload_kml
 from validate_blueprint_parity import validate_hosts
+
+from treesight.constants import LOCAL_AUDIT_MAX_ARTIFACT_BYTES
+from treesight.exports.csv import _EUDR_CSV_FIELDS
+from treesight.models.geometry import PolygonGeometry
+from treesight.parsers import validate_kml_bytes
+from treesight.pipeline.enrichment.determination import ScreeningOutcome
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_KML = REPO_ROOT / "tests" / "fixtures" / "sample.kml"
@@ -266,6 +276,7 @@ def check_exports(
     *,
     token: str | None = None,
     api_base: str = ORCH_BASE,
+    parcel_names: tuple[str, ...] = (),
 ) -> list[Result]:
     print("\n[6/9] EUDR artifact downloads")
     if not instance_id:
@@ -283,13 +294,8 @@ def check_exports(
     with httpx.Client(trust_env=False) as client:
         for fmt in EXPORT_FORMATS:
             try:
-                resp = client.get(
-                    f"{api_base.rstrip('/')}/api/export/{instance_id}/{fmt}",
-                    headers=_bearer_headers(token),
-                    timeout=30.0,
-                )
-                ok = _valid_export_response(fmt, instance_id, resp)
-            except httpx.TransportError as exc:
+                ok = _download_valid_export(client, api_base, token, instance_id, fmt, parcel_names)
+            except httpx.HTTPError as exc:
                 print(f"  ... export {fmt!r} failed: {exc}")
                 ok = False
             _print_result(fmt, ok)
@@ -297,42 +303,139 @@ def check_exports(
     return results
 
 
-def _valid_export_response(fmt: str, instance_id: str, response: httpx.Response) -> bool:
-    if response.status_code != 200 or instance_id not in response.headers.get("content-disposition", ""):
+def _download_valid_export(
+    client: httpx.Client,
+    api_base: str,
+    token: str,
+    instance_id: str,
+    fmt: str,
+    parcel_names: tuple[str, ...],
+) -> bool:
+    with client.stream(
+        "GET",
+        f"{api_base.rstrip('/')}/api/export/{instance_id}/{fmt}",
+        headers=_bearer_headers(token),
+        timeout=30.0,
+    ) as response:
+        if response.status_code != 200:
+            return False
+        content = bytearray()
+        for chunk in response.iter_bytes(chunk_size=LOCAL_AUDIT_MAX_ARTIFACT_BYTES + 1):
+            if len(content) + len(chunk) > LOCAL_AUDIT_MAX_ARTIFACT_BYTES:
+                return False
+            content.extend(chunk)
+        headers = dict(response.headers)
+        headers.pop("content-encoding", None)  # iter_bytes already decoded the bounded body.
+        buffered = httpx.Response(response.status_code, headers=headers, content=bytes(content))
+    return _valid_export_response(fmt, instance_id, buffered, parcel_names=parcel_names)
+
+
+def _valid_export_response(
+    fmt: str, instance_id: str, response: httpx.Response, *, parcel_names: tuple[str, ...]
+) -> bool:
+    formats = {
+        "eudr-pdf": ("application/pdf", "eudr_report.pdf"),
+        "eudr-csv": ("text/csv", "eudr.csv"),
+        "eudr-geojson": ("application/geo+json", "eudr.geojson"),
+    }
+    if fmt not in formats or response.status_code != 200 or not instance_id or not parcel_names:
+        return False
+    if not response.content or len(response.content) > LOCAL_AUDIT_MAX_ARTIFACT_BYTES:
+        return False
+    expected_type, suffix = formats[fmt]
+    disposition = Message()
+    disposition["content-disposition"] = response.headers.get("content-disposition", "")
+    if (
+        disposition.get_content_disposition() != "attachment"
+        or disposition.get_filename() != f"treesight_{instance_id}_{suffix}"
+    ):
+        return False
+    content_type = response.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
+    if content_type != expected_type:
+        return False
+    try:
+        if fmt == "eudr-pdf":
+            return _valid_api_pdf(response.content, instance_id, parcel_names)
+        if fmt == "eudr-csv":
+            return _valid_api_csv(response.content, parcel_names)
+        return _valid_api_geojson(response.content, parcel_names)
+    except Exception:  # Parser failures must fail the acceptance gate, never validate evidence.
         return False
 
-    content_type = response.headers.get("content-type", "").split(";", maxsplit=1)[0].strip().lower()
-    if fmt == "eudr-pdf":
-        return content_type == "application/pdf" and response.content.startswith(b"%PDF-")
-    if fmt == "eudr-csv":
-        if content_type != "text/csv":
-            return False
-        try:
-            rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
-        except (UnicodeDecodeError, csv.Error):
-            return False
-        return len(rows) > 1 and bool(rows[0]) and any(any(cell.strip() for cell in row) for row in rows[1:])
-    if fmt == "eudr-geojson":
-        if content_type != "application/geo+json":
-            return False
-        try:
-            payload = json.loads(response.content)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return False
-        features = payload.get("features") if isinstance(payload, dict) else None
-        return (
-            isinstance(payload, dict)
-            and payload.get("type") == "FeatureCollection"
-            and isinstance(features, list)
-            and bool(features)
-            and all(
-                isinstance(feature, dict)
-                and feature.get("type") == "Feature"
-                and isinstance(feature.get("geometry"), dict)
-                for feature in features
-            )
-        )
-    return False
+
+def _valid_api_pdf(content: bytes, instance_id: str, parcel_names: tuple[str, ...]) -> bool:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(content), strict=True)
+    if reader.is_encrypted or not reader.pages:
+        return False
+    text = "\n".join(page.extract_text() for page in reader.pages)
+    return (
+        f"Report reference: {instance_id}" in text.splitlines()
+        and "EUDR Satellite Evidence Report" in text
+        and all(name in text for name in parcel_names)
+    )
+
+
+def _valid_api_csv(content: bytes, parcel_names: tuple[str, ...]) -> bool:
+    _validate_csv(content)
+    rows = csv.DictReader(io.StringIO(content.decode("utf-8-sig")), strict=True)
+    if rows.fieldnames != _EUDR_CSV_FIELDS:
+        return False
+    records = list(rows)
+    return Counter(row["parcel_name"] for row in records) == Counter(parcel_names) and all(
+        row["determination_status"] in get_args(ScreeningOutcome) for row in records
+    )
+
+
+def _valid_api_geojson(content: bytes, parcel_names: tuple[str, ...]) -> bool:
+    payload = decode(content)
+    if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
+        return False
+    features = payload.get("features")
+    if not isinstance(features, list) or len(features) != len(parcel_names):
+        return False
+    if not all(_valid_api_feature(feature) for feature in features):
+        return False
+    return Counter(feature["properties"]["parcel_name"] for feature in features) == Counter(parcel_names)
+
+
+def _valid_api_feature(feature: object) -> bool:
+    if not isinstance(feature, dict) or feature.get("type") != "Feature":
+        return False
+    properties = feature.get("properties")
+    if not isinstance(properties, dict) or not isinstance(properties.get("parcel_name"), str):
+        return False
+    geometry = feature.get("geometry")
+    if geometry is None:
+        error = properties.get("error")
+        return "geometry" in feature and isinstance(error, str) and bool(error.strip())
+    if not isinstance(geometry, dict) or properties.get("determination_status") not in get_args(ScreeningOutcome):
+        return False
+    PolygonGeometry.from_geojson(geometry)
+    return True
+
+
+def _api_verifier_kml(kml_bytes: bytes) -> tuple[bytes, tuple[str, ...]]:
+    from lxml import etree
+
+    validate_kml_bytes(kml_bytes)
+    root = etree.fromstring(kml_bytes, parser=etree.XMLParser(resolve_entities=False, no_network=True))
+    namespace = f"{{{etree.QName(root).namespace}}}"
+    nonce = uuid.uuid4().hex
+    parcel_names: list[str] = []
+    # CSV and GeoJSON have no run-ID field, so fresh submitted names bind their bodies to this journey.
+    for placemark in root.iter(f"{namespace}Placemark"):
+        if placemark.find(f".//{namespace}Polygon") is None:
+            continue
+        name = placemark.find(f"{namespace}name")
+        if name is None:
+            name = etree.SubElement(placemark, f"{namespace}name")
+        name.text = f"local-api-{nonce}-parcel-{len(parcel_names)}"
+        parcel_names.append(name.text)
+    if not parcel_names:
+        raise ValueError("KML fixture contains no polygon parcels")
+    return etree.tostring(root), tuple(parcel_names)
 
 
 def _history_contains_run(payload: dict[str, object], instance_id: str) -> bool:
@@ -504,6 +607,7 @@ def check_api_only_journey() -> list[Result]:
         kml_bytes = DEFAULT_KML.read_bytes()
         if not kml_bytes:
             raise ValueError("KML fixture is empty")
+        kml_bytes, parcel_names = _api_verifier_kml(kml_bytes)
 
         with httpx.Client(trust_env=False) as client:
             if using_local_issuer:
@@ -595,7 +699,9 @@ def check_api_only_journey() -> list[Result]:
             )
 
         stage = "EUDR artifact downloads"
-        results.extend(check_exports(upload["submissionId"], token=owner_token, api_base=api_base))
+        results.extend(
+            check_exports(upload["submissionId"], token=owner_token, api_base=api_base, parcel_names=parcel_names)
+        )
         results.append(("api-only:journey", all(ok for _, ok in results)))
         return results
     except Exception as exc:

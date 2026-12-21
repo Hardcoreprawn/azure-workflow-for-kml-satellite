@@ -8,8 +8,12 @@ tests/test_corpus_runner.py / tests/test_validate_blueprint_parity.py.
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import subprocess
 from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -85,48 +89,198 @@ def _api_denial_response(url: str, *, authenticated: bool) -> httpx.Response:
     return httpx.Response(404 if authenticated else 401, json={"error": message})
 
 
+def _producer_exports(
+    kml_bytes: bytes, instance_id: str = "run-1", *, failed_parcel: bool = False
+) -> dict[str, httpx.Response]:
+    from treesight.exports.csv import _build_eudr_csv
+    from treesight.exports.geojson import _build_eudr_geojson
+    from treesight.exports.pdf_audit import build_eudr_audit_pdf
+    from treesight.parsers import parse_kml_lxml
+
+    manifest = {
+        "per_aoi_enrichment": [
+            {"name": feature.name, "geometry": feature.geometry.model_dump(), "area_ha": 1.0}
+            for feature in parse_kml_lxml(kml_bytes)
+        ]
+    }
+    if failed_parcel:
+        manifest["per_aoi_enrichment"][0] = {
+            "name": manifest["per_aoi_enrichment"][0]["name"],
+            "error": "enrichment unavailable",
+        }
+    return {
+        fmt: httpx.Response(
+            200,
+            content=body,
+            headers={
+                "content-type": content_type,
+                "content-disposition": f'attachment; filename="treesight_{instance_id}_{suffix}"',
+            },
+        )
+        for fmt, content_type, suffix, body in (
+            ("eudr-pdf", "application/pdf", "eudr_report.pdf", build_eudr_audit_pdf(manifest, instance_id)),
+            ("eudr-geojson", "application/geo+json", "eudr.geojson", json.dumps(_build_eudr_geojson(manifest))),
+            ("eudr-csv", "text/csv", "eudr.csv", _build_eudr_csv(manifest)),
+        )
+    }
+
+
+def test_api_verifier_submits_fresh_parcel_identities_without_changing_geometry() -> None:
+    from verify_local_stack import DEFAULT_KML, _api_verifier_kml
+
+    from treesight.parsers import parse_kml_lxml
+
+    original = DEFAULT_KML.read_bytes()
+    first, first_names = _api_verifier_kml(original)
+    second, second_names = _api_verifier_kml(original)
+    assert set(first_names).isdisjoint(second_names)
+    assert len(set(first_names)) == len(first_names) == 2
+    for submitted, names in ((first, first_names), (second, second_names)):
+        features = parse_kml_lxml(submitted)
+        assert tuple(feature.name for feature in features) == names
+        assert [feature.geometry for feature in features] == [feature.geometry for feature in parse_kml_lxml(original)]
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+@pytest.mark.parametrize("failed_parcel", [False, True])
+def test_export_validator_accepts_current_producer_schema(fmt: str, failed_parcel: bool) -> None:
+    from verify_local_stack import DEFAULT_KML, _valid_export_response
+
+    from treesight.parsers import parse_kml_lxml
+
+    kml = DEFAULT_KML.read_bytes()
+    parcels = tuple(feature.name for feature in parse_kml_lxml(kml))
+    response = _producer_exports(kml, failed_parcel=failed_parcel)[fmt]
+    assert _valid_export_response(fmt, "run-1", response, parcel_names=parcels)
+    assert not _valid_export_response(fmt, "run-1", response, parcel_names=("foreign-parcel",))
+
+
+@pytest.mark.parametrize(
+    "mutation", ["missing-column", "duplicate-column", "short-row", "bad-quote", "status", "duplicate-parcel"]
+)
+def test_export_csv_rejects_invalid_columns_rows_and_identities(mutation: str) -> None:
+    from verify_local_stack import DEFAULT_KML, _valid_export_response
+
+    from treesight.parsers import parse_kml_lxml
+
+    kml = DEFAULT_KML.read_bytes()
+    parcels = tuple(feature.name for feature in parse_kml_lxml(kml))
+    response = _producer_exports(kml)["eudr-csv"]
+    rows = list(csv.reader(io.StringIO(response.text)))
+    if mutation == "missing-column":
+        rows = [row[:-1] for row in rows]
+    elif mutation == "duplicate-column":
+        rows[0][-1] = rows[0][0]
+    elif mutation == "short-row":
+        rows[1] = rows[1][:-1]
+    elif mutation == "status":
+        rows[1][rows[0].index("determination_status")] = "unrelated"
+    elif mutation == "duplicate-parcel":
+        rows[2][0] = rows[1][0]
+    buf = io.StringIO()
+    csv.writer(buf).writerows(rows)
+    content = buf.getvalue().encode()
+    if mutation == "bad-quote":
+        content += b'"unterminated'
+    invalid = httpx.Response(200, headers=response.headers, content=content)
+    assert not _valid_export_response("eudr-csv", "run-1", invalid, parcel_names=parcels)
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        {},
+        None,
+        {"type": "Point", "coordinates": [1, 2]},
+        {"type": "Polygon", "coordinates": []},
+        {"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]]},
+        {"type": "Polygon", "coordinates": [[[181, 0], [182, 0], [182, 1], [181, 0]]]},
+    ],
+)
+def test_export_geojson_rejects_invalid_success_geometry(geometry: object) -> None:
+    from verify_local_stack import DEFAULT_KML, _valid_export_response
+
+    from treesight.parsers import parse_kml_lxml
+
+    kml = DEFAULT_KML.read_bytes()
+    parcels = tuple(feature.name for feature in parse_kml_lxml(kml))
+    response = _producer_exports(kml)["eudr-geojson"]
+    payload = response.json()
+    payload["features"][0]["geometry"] = geometry
+    invalid = httpx.Response(200, headers=response.headers, json=payload)
+    assert not _valid_export_response("eudr-geojson", "run-1", invalid, parcel_names=parcels)
+
+
+def test_exports_stop_reading_at_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import verify_local_stack as verifier
+
+    monkeypatch.setattr(verifier, "LOCAL_AUDIT_MAX_ARTIFACT_BYTES", 32)
+
+    def chunks(*, chunk_size: int) -> Iterator[bytes]:
+        assert chunk_size == 33
+        yield b"x" * 32
+        yield b"x"
+        pytest.fail("Oversized export must not be consumed")
+
+    with patch("verify_local_stack.httpx.Client") as factory:
+        response = factory.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_bytes.side_effect = chunks
+        with patch("verify_local_stack._valid_export_response") as validate:
+            results = verifier.check_exports("run-1", token="verified-token", parcel_names=("parcel",))
+        validate.assert_not_called()
+    assert results == [(f"export:{fmt}", False) for fmt in EXPORT_FORMATS]
+
+
+def test_exports_accept_compressed_producer_responses() -> None:
+    import gzip
+
+    from verify_local_stack import DEFAULT_KML, check_exports
+
+    from treesight.parsers import parse_kml_lxml
+
+    kml = DEFAULT_KML.read_bytes()
+    parcels = tuple(feature.name for feature in parse_kml_lxml(kml))
+    exports = _producer_exports(kml)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        artifact = exports[request.url.path.rsplit("/", 1)[-1]]
+        return httpx.Response(
+            200,
+            headers={**artifact.headers, "content-encoding": "gzip"},
+            stream=httpx.ByteStream(gzip.compress(artifact.content)),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        with patch("verify_local_stack.httpx.Client") as factory:
+            factory.return_value.__enter__.return_value = client
+            results = check_exports("run-1", token="verified-token", parcel_names=parcels)
+    assert results == [(f"export:{fmt}", True) for fmt in EXPORT_FORMATS]
+
+
 def test_exports_use_authenticated_owned_run() -> None:
-    from verify_local_stack import check_exports
+    from verify_local_stack import DEFAULT_KML, check_exports
+
+    from treesight.parsers import parse_kml_lxml
+
+    kml_bytes = DEFAULT_KML.read_bytes()
+    parcels = tuple(feature.name for feature in parse_kml_lxml(kml_bytes))
+    exports = _producer_exports(kml_bytes, "owned-run-id")
 
     with patch("verify_local_stack.httpx.Client") as client_factory:
         client = client_factory.return_value.__enter__.return_value
-        client.get.side_effect = [
-            SimpleNamespace(
-                status_code=200,
-                content=b"%PDF-1.7 verified export",
-                headers={
-                    "content-type": "application/pdf",
-                    "content-disposition": 'attachment; filename="treesight_owned-run-id_eudr_report.pdf"',
-                },
-            ),
-            SimpleNamespace(
-                status_code=200,
-                content=(
-                    b'{"type":"FeatureCollection","features":[{"type":"Feature",'
-                    b'"geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}'
-                ),
-                headers={
-                    "content-type": "application/geo+json",
-                    "content-disposition": 'attachment; filename="treesight_owned-run-id_eudr.geojson"',
-                },
-            ),
-            SimpleNamespace(
-                status_code=200,
-                content=b"parcel,area\nA,1\n",
-                headers={
-                    "content-type": "text/csv",
-                    "content-disposition": 'attachment; filename="treesight_owned-run-id_eudr.csv"',
-                },
-            ),
-        ]
+        client.stream.return_value.__enter__.side_effect = [exports[fmt] for fmt in EXPORT_FORMATS]
 
-        results = check_exports("owned-run-id", token="verified-token", api_base="http://api.test")
+        results = check_exports(
+            "owned-run-id", token="verified-token", api_base="http://api.test", parcel_names=parcels
+        )
 
     assert all(ok for _, ok in results)
-    assert len(client.get.call_args_list) == len(EXPORT_FORMATS)
-    for call in client.get.call_args_list:
+    assert len(client.stream.call_args_list) == len(EXPORT_FORMATS)
+    for call in client.stream.call_args_list:
         assert call.kwargs["headers"] == {"Authorization": "Bearer verified-token"}
-        assert call.args[0].startswith("http://api.test/api/export/owned-run-id/")
+        assert call.args[:1] == ("GET",)
+        assert call.args[1].startswith("http://api.test/api/export/owned-run-id/")
 
 
 def test_exports_fail_closed_without_bearer_token() -> None:
@@ -152,14 +306,14 @@ def test_exports_fail_when_there_is_no_owned_run() -> None:
 @pytest.mark.parametrize(
     "fmt,content_type,content,disposition,expected",
     [
-        ("eudr-pdf", "application/pdf", b"%PDF-1.7 document", 'filename="run-1.pdf"', True),
+        ("eudr-pdf", "application/pdf", b"%PDF-1.7 document", 'filename="run-1.pdf"', False),
         ("eudr-pdf", "application/pdf", b"not a pdf", 'filename="run-1.pdf"', False),
         (
             "eudr-geojson",
             "application/geo+json",
             b'{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}',
             'filename="run-1.geojson"',
-            True,
+            False,
         ),
         (
             "eudr-geojson",
@@ -168,7 +322,7 @@ def test_exports_fail_when_there_is_no_owned_run() -> None:
             'filename="run-1.geojson"',
             False,
         ),
-        ("eudr-csv", "text/csv", b"parcel,area\nA,1\n", 'filename="run-1.csv"', True),
+        ("eudr-csv", "text/csv", b"parcel,area\nA,1\n", 'filename="run-1.csv"', False),
         ("eudr-csv", "text/csv", b"parcel,area\n", 'filename="run-1.csv"', False),
         ("eudr-pdf", "application/pdf", b"%PDF-1.7 document", 'filename="other.pdf"', False),
         ("eudr-csv", "application/json", b"{}", 'filename="run-1.csv"', False),
@@ -189,7 +343,7 @@ def test_export_response_requires_valid_run_artifact(
         content=content,
     )
 
-    assert _valid_export_response(fmt, "run-1", response) is expected
+    assert _valid_export_response(fmt, "run-1", response, parcel_names=("A",)) is expected
 
 
 def test_history_contains_completed_owned_run() -> None:
@@ -455,6 +609,7 @@ def test_ensure_api_verifier_org_reuses_existing_membership() -> None:
 def api_journey_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     import verify_local_stack as verifier
 
+    real_check_exports = verifier.check_exports
     monkeypatch.setenv("VERIFY_BEARER_TOKEN", "owner-token")
     monkeypatch.setenv("VERIFY_WRONG_USER_BEARER_TOKEN", "wrong-user-token")
     monkeypatch.setenv("VERIFY_WRONG_ORG_BEARER_TOKEN", "wrong-org-token")
@@ -474,7 +629,7 @@ def api_journey_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespa
         patch("verify_local_stack._verify_api_identity_without_org"),
         patch("verify_local_stack._get_history", side_effect=histories) as history,
         patch("verify_local_stack.mint_upload_token", return_value={"submissionId": "run-1", "sasUrl": "sas"}),
-        patch("verify_local_stack._upload_api_kml"),
+        patch("verify_local_stack._upload_api_kml") as upload,
         patch("verify_local_stack.poll_orchestrator", return_value={"runtimeStatus": "Completed"}),
         patch(
             "verify_local_stack.verify_completed_output_shape",
@@ -491,7 +646,65 @@ def api_journey_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespa
             history=history,
             client=client,
             denied_response=denied_response,
+            upload=upload,
+            check_exports=real_check_exports,
         )
+
+
+@pytest.mark.parametrize(
+    "fmt,body",
+    [
+        ("eudr-pdf", b"%PDF-"),
+        ("eudr-csv", b"unrelated\nforeign-data\n"),
+        (
+            "eudr-geojson",
+            b'{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{},"properties":{}}]}',
+        ),
+        ("eudr-pdf", None),
+        ("eudr-csv", None),
+        ("eudr-geojson", None),
+    ],
+)
+def test_api_journey_rejects_malformed_exports(
+    api_journey_probe: SimpleNamespace, fmt: str, body: bytes | None
+) -> None:
+    def response(url: str, **kwargs: object) -> httpx.Response:
+        if "owner-token" in str(kwargs["headers"]):
+            exports = _producer_exports(api_journey_probe.upload.call_args.kwargs["kml_bytes"])
+            artifact = exports[url.rsplit("/", 1)[-1]]
+            if url.endswith(f"/{fmt}"):
+                if body is None:
+                    import verify_local_stack as verifier
+
+                    # A valid old body with current download headers must still fail.
+                    stale = _producer_exports(verifier.DEFAULT_KML.read_bytes(), "stale-run")[fmt]
+                    return httpx.Response(200, content=stale.content, headers=artifact.headers)
+                return httpx.Response(200, content=body, headers=artifact.headers)
+            return artifact
+        return api_journey_probe.denied_response(url, **kwargs)
+
+    @contextmanager
+    def stream(method: str, url: str, **kwargs: object) -> Iterator[httpx.Response]:
+        yield response(url, **kwargs)
+
+    api_journey_probe.client.get.side_effect = response
+    api_journey_probe.client.stream.side_effect = stream
+    with patch("verify_local_stack.check_exports", api_journey_probe.check_exports):
+        results = api_journey_probe.run()
+
+    assert (f"export:{fmt}", False) in results
+    assert ("api-only:journey", False) in results
+
+
+def test_api_journey_accepts_producer_exports(api_journey_probe: SimpleNamespace) -> None:
+    @contextmanager
+    def stream(method: str, url: str, **kwargs: object) -> Iterator[httpx.Response]:
+        exports = _producer_exports(api_journey_probe.upload.call_args.kwargs["kml_bytes"])
+        yield exports[url.rsplit("/", 1)[-1]]
+
+    api_journey_probe.client.stream.side_effect = stream
+    with patch("verify_local_stack.check_exports", api_journey_probe.check_exports):
+        assert ("api-only:journey", True) in api_journey_probe.run()
 
 
 def test_api_journey_rejects_owner_run_in_foreign_history(api_journey_probe: SimpleNamespace) -> None:
@@ -678,7 +891,10 @@ def test_api_only_journey_checks_owned_run_and_negative_controls(monkeypatch: py
     )
     assert poll.call_args.kwargs["token"] == "owner-token"
     assert poll.call_args.kwargs["api_base"] == "http://orch.test"
-    exports.assert_called_once_with("run-1", token="owner-token", api_base="http://orch.test")
+    from treesight.parsers import parse_kml_lxml
+
+    parcels = tuple(feature.name for feature in parse_kml_lxml(upload.call_args.kwargs["kml_bytes"]))
+    exports.assert_called_once_with("run-1", token="owner-token", api_base="http://orch.test", parcel_names=parcels)
     assert [call.kwargs["headers"] for call in client.get.call_args_list] == [
         *([{}] * 4),
         *([{"Authorization": "Bearer wrong-user-token"}] * 4),
