@@ -294,7 +294,6 @@ def test_authenticated_routes_declare_their_org_policy():
         ("upload/status/{submission_id}", ("GET", "OPTIONS")): "required",
         ("eudr/usage", ("GET", "OPTIONS")): "required",
         ("eudr/billing", ("GET", "OPTIONS")): "required",
-        ("eudr/subscribe", ("POST", "OPTIONS")): "required",
         ("catalogue", ("GET", "OPTIONS")): "skip",
         ("catalogue/{entryId}", ("GET", "OPTIONS")): "skip",
         ("catalogue/run/{runId}", ("GET", "OPTIONS")): "skip",

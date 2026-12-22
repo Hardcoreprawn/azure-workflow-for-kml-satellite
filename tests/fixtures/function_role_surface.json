@@ -644,24 +644,6 @@
         "type": "http"
       }
     ],
-    "eudr_subscribe": [
-      {
-        "authLevel": "ANONYMOUS",
-        "direction": "IN",
-        "methods": [
-          "POST",
-          "OPTIONS"
-        ],
-        "name": "req",
-        "route": "eudr/subscribe",
-        "type": "httpTrigger"
-      },
-      {
-        "direction": "OUT",
-        "name": "$return",
-        "type": "http"
-      }
-    ],
     "eudr_summary_export": [
       {
         "direction": "IN",

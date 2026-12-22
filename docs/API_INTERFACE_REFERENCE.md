@@ -38,8 +38,10 @@ The exact indexed function names/bindings are pinned in
 | POST | /api/analysis/submit | CIAM bearer | 401 | Accept KML for asynchronous processing (202) |
 | POST | /api/timelapse-analysis | CIAM bearer | 401 | Timelapse analysis |
 | POST | /api/eudr-assessment | CIAM bearer | 401 | EUDR evidence assessment |
+| GET | /api/eudr/billing | CIAM bearer | 401 | EUDR free-pilot status, org quota, and proposed tariff |
+| GET | /api/eudr/usage | CIAM bearer | 401 | EUDR usage and non-chargeable shadow estimate |
 | GET | /api/monitoring | CIAM bearer | 401 | AOI monitoring |
-| GET | /api/billing/status | CIAM bearer | 401 | Billing status |
+| GET | /api/billing/status | CIAM bearer | 401 | User billing status |
 | POST | /api/billing/checkout | CIAM bearer | 401 | Stripe checkout |
 | POST | /api/billing/portal | CIAM bearer | 401 | Stripe portal redirect |
 | POST | /api/billing/webhook | Stripe signature | 400 without valid signature | Stripe webhook |
@@ -87,7 +89,7 @@ inferring verification from the token signature.
 | Policy | Routes | Why |
 | --- | --- | --- |
 | `required` | `PATCH /api/org`; `POST /api/org/invite`; `GET /api/org/members`; `PATCH`/`DELETE /api/org/members/{member_id}`; `GET /api/org/invites`; `PATCH /api/org/invites/{email}/revoke` | Org administration operates on membership or tenant state. |
-| `required` | `POST /api/analysis/submit`; `POST /api/upload/token`; `GET /api/upload/status/{submission_id}`; `GET /api/eudr/usage`; `GET /api/eudr/billing`; `GET /api/eudr/summary-export`; `POST /api/eudr/subscribe` | Persisted pipeline, quota reservation, EUDR evidence, usage, and subscription are org-owned. |
+| `required` | `POST /api/analysis/submit`; `POST /api/upload/token`; `GET /api/upload/status/{submission_id}`; `GET /api/eudr/usage`; `GET /api/eudr/billing`; `GET /api/eudr/summary-export` | Persisted pipeline, quota reservation, EUDR evidence, and usage are org-owned. EUDR billing is currently a no-charge pilot with local shadow estimates. |
 | `required` | `GET /api/orchestrator/{instance_id}`; `GET /api/analysis/history`; `POST /api/analysis/notes`; `POST /api/analysis/override`; `GET /api/analysis/{id}/review`; `POST /api/analysis/{id}/parcel/{aoi_index}/review`; `GET /api/timelapse-data/{instance_id}`; `POST /api/timelapse-analysis-save`; `GET /api/timelapse-analysis-load/{instance_id}`; `GET /api/export/{id}/{fmt}` | Run history, diagnostics, annotations, saved analyses, manifests, and exports require current membership in the selected org before run-backed data access. |
 | `required` | `GET /api/billing/status`; `POST /api/billing/emulation`; `GET /api/billing/pool-status` | These responses consume org-scoped run-pool or quota data. User-only Stripe checkout/portal are `skip`. |
 | `required` | `POST /api/eudr-assessment` | EUDR screening is org-scoped business use even when the assessment is transient and no evidence is persisted; persistence does not define org scope. |

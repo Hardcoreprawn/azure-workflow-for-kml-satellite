@@ -2,12 +2,12 @@
 
 A single source of truth for "how many parcels has this org consumed in
 the current period". Replaces the divergent per-user ``quota`` and
-per-org ``eudr_assessments_used`` counters.
+legacy per-org EUDR trial counter.
 
 Model
 -----
 * **1 run = 1 parcel processed.** EUDR is just a flag on the run for
-  reporting/audit, not a separate counter.
+    reporting/audit and EUDR-specific shadow pricing.
 * **Pool = sum of member allowances.** Each member contributes their
   plan's ``run_limit`` to the org pool every period. Org with one Pro
   member (50) and two Free members (5) has a pool of 60 parcels/period.
@@ -22,8 +22,8 @@ Model
 Period
 ------
 Periods are calendar months in UTC. The block is initialised lazily on
-the first reservation of a new month. Stripe-driven billing periods can
-overlay this in a later stage without changing the public API here.
+the first reservation of a new month. EUDR shadow pricing uses a separate
+EUDR completed-parcel count inside this same block.
 
 This module is the only writer for the org ``usage`` block. Readers can
 load the org doc directly or use :func:`get_pool_status` for a serialised
@@ -110,8 +110,8 @@ def _current_period_bounds(now: datetime) -> tuple[str, str]:
 def _ensure_usage_block(org: dict[str, Any], now: datetime) -> None:
     """Initialise or roll over the ``usage`` block in place.
 
-    A rollover archives the previous block to ``usage_history`` (capped at
-    twelve entries) so audits can answer "how many parcels in March".
+    A rollover retains unfinished reservation periods for late finalization
+    and caps completed history to the most recent twelve entries.
     """
     period_start, period_end = _current_period_bounds(now)
     usage = org.get("usage")
@@ -119,15 +119,20 @@ def _ensure_usage_block(org: dict[str, Any], now: datetime) -> None:
         return
 
     if usage:
-        history = org.get("usage_history", [])
-        history.append(usage)
-        org["usage_history"] = history[-12:]
+        history = [*org.get("usage_history", []), usage]
+        pending = [block for block in history if block.get("reservations")]
+        completed = [block for block in history if not block.get("reservations")]
+        org["usage_history"] = sorted(
+            [*pending, *completed[-12:]],
+            key=lambda block: block.get("period_start", ""),
+        )
 
     org["usage"] = {
         "period_start": period_start,
         "period_end": period_end,
         "runs_reserved": 0,
         "runs_completed": 0,
+        "eudr_runs_completed": 0,
         "runs_refunded": 0,
         "reservations": {},
         "finalized_instance_ids": [],
@@ -181,109 +186,9 @@ def _member_period_usage(usage: dict[str, Any], user_id: str) -> int:
     return int(usage.get("member_used", {}).get(user_id, 0))
 
 
-def _record_completed_eudr_counters(org: dict[str, Any], parcel_count: int) -> None:
-    """Persist completed EUDR counters on the org document in place."""
-    org["eudr_assessments_used"] = int(org.get("eudr_assessments_used", 0)) + parcel_count
-
-    billing = org.get("billing", {})
-    if billing.get("eudr_status") != "active":
-        return
-
-    billing["eudr_period_parcels"] = int(billing.get("eudr_period_parcels", 0)) + parcel_count
-    org["billing"] = billing
-
-
-def _should_report_completed_eudr_metering(org: dict[str, Any]) -> bool:
-    """Return True when EUDR metering should be reported for this org."""
-    billing = org.get("billing")
-    return isinstance(billing, dict) and billing.get("eudr_status") == "active"
-
-
-def _report_completed_eudr_metering(
-    *,
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-    parcel_count: int,
-) -> bool:
-    """Report completed EUDR metering without failing finalization.
-
-    Returns True when metering was reported, False when the call failed.
-    """
-    try:
-        from treesight.security.eudr_billing import report_eudr_stripe_usage
-
-        report_eudr_stripe_usage(
-            org_id,
-            parcel_count=parcel_count,
-            idempotency_key=instance_id,
-            org=org,
-        )
-        return True
-    except Exception:
-        logger.exception(
-            "finalize_run metering report failed org=%s instance=%s parcels=%d",
-            org_id,
-            instance_id,
-            parcel_count,
-        )
-        return False
-
-
-def _queue_failed_metering_for_retry(
-    *,
-    usage: dict[str, Any],
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-    parcel_count: int,
-) -> None:
-    """Report metering and queue retry marker when reporting fails."""
-    if not _should_report_completed_eudr_metering(org):
-        return
-    if _report_completed_eudr_metering(
-        org=org,
-        org_id=org_id,
-        instance_id=instance_id,
-        parcel_count=parcel_count,
-    ):
-        return
-    usage.setdefault("pending_eudr_metering", {})[instance_id] = parcel_count
-
-
-def _replay_pending_eudr_metering(
-    *,
-    usage: dict[str, Any],
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-) -> bool:
-    """Retry pending metering for an already-finalized instance.
-
-    Returns True when pending markers were cleared and storage should be saved.
-    """
-    pending_metering = (usage.get("pending_eudr_metering") or {}).get(instance_id)
-    if not isinstance(pending_metering, int) or pending_metering <= 0:
-        return False
-
-    if not _report_completed_eudr_metering(
-        org=org,
-        org_id=org_id,
-        instance_id=instance_id,
-        parcel_count=pending_metering,
-    ):
-        return False
-
-    pending = usage.get("pending_eudr_metering") or {}
-    if instance_id not in pending:
-        return False
-
-    del pending[instance_id]
-    if pending:
-        usage["pending_eudr_metering"] = pending
-    else:
-        usage.pop("pending_eudr_metering", None)
-    return True
+def _record_completed_eudr_usage(usage: dict[str, Any], parcel_count: int) -> None:
+    """Persist completed EUDR parcels in the current org usage period."""
+    usage["eudr_runs_completed"] = int(usage.get("eudr_runs_completed", 0)) + parcel_count
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -307,8 +212,8 @@ def reserve_run(
         org_id: Cosmos org doc id.
         user_id: Member submitting the run.
         parcel_count: Number of parcels in this submission.
-        is_eudr: Whether the run will produce an EUDR report. Recorded
-            on the reservation for audit and Stripe-overage attribution;
+            is_eudr: Whether the run will produce an EUDR report. Recorded
+            on the reservation for audit and product usage attribution;
             does not gate the debit (report capability is checked
             separately at output time).
         instance_id: Durable Functions orchestrator instance id, used as
@@ -412,7 +317,26 @@ def reserve_run(
     )
 
 
-def finalize_run(  # noqa: C901
+def _find_usage_for_finalization(
+    org: dict[str, Any], instance_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Find the current or archived period owning an instance reservation."""
+    current_usage = org.get("usage")
+    history = org.get("usage_history")
+    usage_blocks = ([current_usage] if isinstance(current_usage, dict) else []) + list(reversed(history or []))
+
+    for usage in usage_blocks:
+        if not isinstance(usage, dict):
+            continue
+        if instance_id in usage.get("finalized_instance_ids", []):
+            return usage, None
+        reservation = (usage.get("reservations") or {}).get(instance_id)
+        if isinstance(reservation, dict):
+            return usage, reservation
+    return None, None
+
+
+def finalize_run(
     *,
     org_id: str,
     instance_id: str,
@@ -424,9 +348,8 @@ def finalize_run(  # noqa: C901
     silently ignored. Unknown reservations are also no-ops (logged at
     warning) so this is safe to call from at-least-once orchestrator
     callbacks for runs that never reserved (e.g. submission rejected
-    before reaching ``reserve_run``). Completed EUDR runs also increment
-    the org's lifetime parcel counter and emit a Stripe metered usage
-    event keyed to the durable instance id.
+    before reaching ``reserve_run``). Completed EUDR runs increment the
+    reservation period's local shadow-pricing counter.
     """
     if status not in ("completed", "failed"):
         raise ValueError(f"status must be 'completed' or 'failed', got {status!r}")
@@ -445,42 +368,15 @@ def finalize_run(  # noqa: C901
             return
         org, etag = loaded
 
-        usage = org.get("usage")
-        if not usage:
-            logger.warning(
-                "finalize_run org=%s instance=%s: no usage block — ignoring",
-                org_id,
-                instance_id,
-            )
-            return
-
-        if instance_id in usage.get("finalized_instance_ids", []):
-            should_save = status == "completed" and _replay_pending_eudr_metering(
-                usage=usage,
-                org=org,
-                org_id=org_id,
-                instance_id=instance_id,
-            )
-            if should_save:
-                try:
-                    replace_item_with_etag("orgs", org, etag=etag)
-                except EtagPreconditionFailedError as exc:
-                    last_error = exc
-                    logger.debug(
-                        "finalize_run etag conflict while clearing metering marker org=%s instance=%s",
-                        org_id,
-                        instance_id,
-                    )
-                    continue
-            return
-
-        reservation = usage.get("reservations", {}).get(instance_id)
-        if not reservation:
+        usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if usage is None:
             logger.warning(
                 "finalize_run org=%s instance=%s: no matching reservation — ignoring",
                 org_id,
                 instance_id,
             )
+            return
+        if not reservation:
             return
 
         n = int(reservation["parcel_count"])
@@ -490,14 +386,7 @@ def finalize_run(  # noqa: C901
         if status == "completed":
             usage["runs_completed"] = int(usage.get("runs_completed", 0)) + n
             if is_eudr:
-                _record_completed_eudr_counters(org, n)
-                _queue_failed_metering_for_retry(
-                    usage=usage,
-                    org=org,
-                    org_id=org_id,
-                    instance_id=instance_id,
-                    parcel_count=n,
-                )
+                _record_completed_eudr_usage(usage, n)
         else:
             usage["runs_refunded"] = int(usage.get("runs_refunded", 0)) + n
             # Refund the per-member counter so failures don't burn caps.
@@ -550,11 +439,18 @@ def get_pool_status(org_id: str) -> dict[str, Any]:
 
     # If usage is from a previous period, surface zeros without writing.
     if usage.get("period_end") != period_end:
-        reserved = completed = refunded = 0
+        reserved = completed = eudr_reserved = eudr_completed = refunded = 0
         per_member_used: dict[str, int] = {}
     else:
         reserved = int(usage.get("runs_reserved", 0))
         completed = int(usage.get("runs_completed", 0))
+        eudr_completed = int(usage.get("eudr_runs_completed", 0))
+        reservations = usage.get("reservations") or {}
+        eudr_reserved = sum(
+            int(reservation.get("parcel_count", 0))
+            for reservation in reservations.values()
+            if isinstance(reservation, dict) and reservation.get("is_eudr") is True
+        )
         refunded = int(usage.get("runs_refunded", 0))
         per_member_used = {uid: int(n) for uid, n in (usage.get("member_used") or {}).items()}
 
@@ -576,6 +472,8 @@ def get_pool_status(org_id: str) -> dict[str, Any]:
         "allowance": allowance,
         "reserved": reserved,
         "completed": completed,
+        "eudr_reserved": eudr_reserved,
+        "eudr_completed": eudr_completed,
         "refunded": refunded,
         "available": max(allowance - reserved - completed, 0),
         "per_member": per_member,

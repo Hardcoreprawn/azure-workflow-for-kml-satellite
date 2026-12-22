@@ -1,7 +1,7 @@
 """Tests for treesight.security.billing_ledger — run-level billing (#589)."""
 
 import logging
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -18,7 +18,6 @@ _COSMOS_UPSERT = "treesight.storage.cosmos.upsert_item"
 _GET_SUB = "treesight.security.billing.get_effective_subscription"
 _GET_USER_ORG_STRICT = "treesight.security.orgs.get_user_org_strict"
 _COMPUTE_POOL_ALLOWANCE = "treesight.billing.accounting.compute_pool_allowance"
-_GET_PROVIDER = "treesight.security.payment_provider.get_payment_provider"
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +152,7 @@ class TestBillingFieldsForSubmission:
 class TestCompleteRunBilling:
     @patch(_COSMOS_UPSERT)
     @patch(_COSMOS_READ)
-    def test_marks_included_run_as_charged(self, mock_read, mock_upsert):
+    def test_marks_included_run_as_shadowed(self, mock_read, mock_upsert):
         mock_read.return_value = {
             "id": "inst-1",
             "user_id": "u1",
@@ -165,44 +164,21 @@ class TestCompleteRunBilling:
 
         mock_upsert.assert_called_once()
         doc = mock_upsert.call_args[0][1]
-        assert doc["billing_status"] == "charged"
+        assert doc["billing_status"] == "shadow"
 
     @patch(_COSMOS_UPSERT)
     @patch(_COSMOS_READ)
-    def test_skips_already_charged(self, mock_read, mock_upsert):
+    def test_skips_already_shadowed(self, mock_read, mock_upsert):
         mock_read.return_value = {
             "id": "inst-1",
             "user_id": "u1",
             "billing_type": "included",
-            "billing_status": "charged",
-            "payment_ref": None,
+            "billing_status": "shadow",
         }
 
         complete_run_billing("u1", "inst-1")
 
         mock_upsert.assert_not_called()
-
-    @patch("treesight.security.billing_ledger._report_overage")
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_reports_overage_to_provider(self, mock_read, mock_upsert, mock_report):
-        doc = {
-            "id": "inst-2",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "pending",
-            "tier_at_submission": "pro",
-        }
-        mock_read.return_value = doc
-        # Simulate _report_overage setting payment_ref (provider succeeded)
-        mock_report.side_effect = lambda uid, iid, d: d.__setitem__("payment_ref", "ur_123")
-
-        complete_run_billing("u1", "inst-2")
-
-        mock_report.assert_called_once_with("u1", "inst-2", doc)
-        mock_upsert.assert_called_once()
-        saved_doc = mock_upsert.call_args[0][1]
-        assert saved_doc["billing_status"] == "charged"
 
     @patch(_COSMOS_UPSERT)
     @patch(_COSMOS_READ)
@@ -211,27 +187,6 @@ class TestCompleteRunBilling:
 
         complete_run_billing("u1", "inst-missing")
 
-        mock_upsert.assert_not_called()
-
-    @patch("treesight.security.billing_ledger._report_overage")
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_overage_raises_when_provider_fails(self, mock_read, mock_upsert, mock_report):
-        """If _report_overage doesn't set payment_ref, RuntimeError raised for retry."""
-        mock_read.return_value = {
-            "id": "inst-fail",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "pending",
-            "tier_at_submission": "pro",
-        }
-        # Provider returns None — no payment_ref set
-        mock_report.side_effect = lambda uid, iid, d: None
-
-        with pytest.raises(RuntimeError, match="Overage billing not confirmed"):
-            complete_run_billing("u1", "inst-fail")
-
-        mock_report.assert_called_once()
         mock_upsert.assert_not_called()
 
 
@@ -311,65 +266,23 @@ class TestFailRunBilling:
 
         mock_upsert.assert_not_called()
 
-    @patch("treesight.security.billing_ledger._credit_overage")
     @patch(_COSMOS_UPSERT)
     @patch(_COSMOS_READ)
-    def test_credits_charged_overage_run(self, mock_read, mock_upsert, mock_credit):
+    def test_failed_shadow_overage_run_is_refunded_locally(self, mock_read, mock_upsert):
         mock_read.return_value = {
             "id": "inst-3",
             "user_id": "u1",
             "billing_type": "overage",
-            "billing_status": "charged",
+            "billing_status": "shadow",
             "tier_at_submission": "pro",
         }
-        mock_credit.side_effect = lambda uid, iid, d, r: d.__setitem__("payment_ref", "cr_789")
-
-        snapshots = []
-        mock_upsert.side_effect = lambda coll, doc: snapshots.append(dict(doc))
 
         fail_run_billing("u1", "inst-3", reason="timeout")
 
-        assert len(snapshots) == 2
-        assert snapshots[0]["billing_status"] == "credit_pending"
-        assert snapshots[1]["billing_status"] == "refunded"
-        mock_credit.assert_called_once()
-
-    @patch("treesight.security.billing_ledger._credit_overage")
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_no_credit_for_pending_overage(self, mock_read, mock_upsert, mock_credit):
-        """Overage run that failed before being charged — no credit needed."""
-        mock_read.return_value = {
-            "id": "inst-4",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "pending",
-        }
-
-        fail_run_billing("u1", "inst-4", reason="pipeline_failure")
-
         mock_upsert.assert_called_once()
-        mock_credit.assert_not_called()
-
-    @patch("treesight.security.billing_ledger._credit_overage")
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_credit_failure_raises_for_retry(self, mock_read, mock_upsert, mock_credit):
-        """If _credit_overage doesn't set payment_ref, RuntimeError for retry."""
-        mock_read.return_value = {
-            "id": "inst-5",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "charged",
-            "tier_at_submission": "pro",
-        }
-        mock_credit.side_effect = lambda uid, iid, d, r: None
-
-        with pytest.raises(RuntimeError, match="Overage credit not confirmed"):
-            fail_run_billing("u1", "inst-5", reason="pipeline_failure")
-
-        interim_doc = mock_upsert.call_args_list[0][0][1]
-        assert interim_doc["billing_status"] == "credit_pending"
+        doc = mock_upsert.call_args[0][1]
+        assert doc["billing_status"] == "refunded"
+        assert doc["refund_reason"] == "timeout"
 
     @patch(_COSMOS_UPSERT)
     @patch(_COSMOS_READ)
@@ -382,104 +295,6 @@ class TestFailRunBilling:
 
 
 # ---------------------------------------------------------------------------
-# Provider integration (_report_overage / _credit_overage)
-# ---------------------------------------------------------------------------
-
-
-class TestOverageProviderIntegration:
-    @patch(_GET_PROVIDER)
-    @patch(_GET_SUB)
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_report_overage_calls_provider(self, mock_read, mock_upsert, mock_sub, mock_provider_fn):
-        mock_read.return_value = {
-            "id": "inst-over",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "pending",
-            "tier_at_submission": "pro",
-        }
-        mock_sub.return_value = {
-            "tier": "pro",
-            "status": "active",
-            "stripe_subscription_item_id": "si_abc",
-        }
-        mock_provider = MagicMock()
-        mock_provider.report_usage.return_value = "ur_123"
-        mock_provider_fn.return_value = mock_provider
-
-        complete_run_billing("u1", "inst-over")
-
-        mock_provider.report_usage.assert_called_once_with(
-            user_id="u1",
-            subscription_item_id="si_abc",
-            quantity=1,
-            idempotency_key="overage-inst-over",
-            metadata={"instance_id": "inst-over", "tier": "pro"},
-        )
-        # Verify payment_ref was saved
-        final_doc = mock_upsert.call_args_list[-1][0][1]
-        assert final_doc["payment_ref"] == "ur_123"
-
-    @patch(_GET_PROVIDER)
-    @patch(_GET_SUB)
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_credit_overage_calls_provider(self, mock_read, mock_upsert, mock_sub, mock_provider_fn):
-        mock_read.return_value = {
-            "id": "inst-credit",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "charged",
-            "tier_at_submission": "pro",
-        }
-        mock_sub.return_value = {
-            "tier": "pro",
-            "status": "active",
-            "stripe_subscription_item_id": "si_abc",
-        }
-        mock_provider = MagicMock()
-        mock_provider.credit_usage.return_value = "cr_456"
-        mock_provider_fn.return_value = mock_provider
-
-        fail_run_billing("u1", "inst-credit", reason="timeout")
-
-        mock_provider.credit_usage.assert_called_once_with(
-            user_id="u1",
-            subscription_item_id="si_abc",
-            quantity=1,
-            idempotency_key="credit-inst-credit",
-            reason="timeout",
-        )
-        # credit_pending → refunded; payment_ref saved
-        final_doc = mock_upsert.call_args_list[-1][0][1]
-        assert final_doc["billing_status"] == "refunded"
-        assert final_doc["payment_ref"] == "cr_456"
-
-    @patch(_GET_PROVIDER)
-    @patch(_GET_SUB)
-    @patch(_COSMOS_UPSERT)
-    @patch(_COSMOS_READ)
-    def test_no_provider_call_without_stripe_sub(self, mock_read, mock_upsert, mock_sub, mock_provider_fn):
-        mock_read.return_value = {
-            "id": "inst-nosub",
-            "user_id": "u1",
-            "billing_type": "overage",
-            "billing_status": "pending",
-            "tier_at_submission": "pro",
-        }
-        mock_sub.return_value = {
-            "tier": "pro",
-            "status": "active",
-            # No stripe_subscription_item_id
-        }
-
-        with pytest.raises(RuntimeError, match="Overage billing not confirmed"):
-            complete_run_billing("u1", "inst-nosub")
-
-        mock_provider_fn.assert_not_called()
-
-
 # ---------------------------------------------------------------------------
 # Shared redact helper
 # ---------------------------------------------------------------------------

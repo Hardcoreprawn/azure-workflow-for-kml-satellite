@@ -355,33 +355,33 @@ class TestUpdateItemWithEtag:
 
         mock_container = MagicMock()
         mock_container.read_item.side_effect = [
-            {"id": "org-1", "org_id": "org-1", "eudr_assessments_used": 0, "_etag": "old"},
+            {"id": "org-1", "org_id": "org-1", "eudr_runs_completed": 0, "_etag": "old"},
             {
                 "id": "org-1",
                 "org_id": "org-1",
-                "eudr_assessments_used": 0,
+                "eudr_runs_completed": 0,
                 "_email_recovery_disabled": True,
                 "_etag": "new",
             },
         ]
         mock_container.replace_item.side_effect = [
             CosmosAccessConditionFailedError(message="concurrent membership update"),
-            {"id": "org-1", "eudr_assessments_used": 1, "_email_recovery_disabled": True},
+            {"id": "org-1", "eudr_runs_completed": 1, "_email_recovery_disabled": True},
         ]
         mock_get_container.return_value = mock_container
 
-        def increment_trial(document: dict) -> dict:
-            return {**document, "eudr_assessments_used": document["eudr_assessments_used"] + 1}
+        def increment_eudr_usage(document: dict) -> dict:
+            return {**document, "eudr_runs_completed": document["eudr_runs_completed"] + 1}
 
         result = cosmos.update_item_with_etag(
             "orgs",
             "org-1",
             "org-1",
-            increment_trial,
+            increment_eudr_usage,
             max_attempts=3,
         )
 
-        assert result["eudr_assessments_used"] == 1
+        assert result["eudr_runs_completed"] == 1
         assert result["_email_recovery_disabled"] is True
         assert mock_container.read_item.call_count == 2
         assert mock_container.replace_item.call_count == 2

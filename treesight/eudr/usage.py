@@ -70,6 +70,9 @@ def eudr_usage_payload(
 
     period_used = int(billing.get("period_parcels_used", 0) or 0)
     included = int(billing.get("included_parcels", EUDR_INCLUDED_PARCELS) or EUDR_INCLUDED_PARCELS)
+    quota_allowance = int(billing.get("quota_allowance", included) or 0)
+    quota_remaining = int(billing.get("quota_remaining", max(quota_allowance - period_used, 0)) or 0)
+    quota_used = max(quota_allowance - quota_remaining, 0)
     overage_parcels = max(period_used - included, 0)
 
     next_threshold, next_rate = eudr_next_tier(period_used)
@@ -99,14 +102,22 @@ def eudr_usage_payload(
         for key in month_keys
     ]
 
-    # Graduated tiered calculation so parcels 11–100 are charged at £3,
+    # Graduated tiered calculation so parcels 11–100 estimate at £3,
     # 101–500 at £2.50, and 501+ at £1.80.
     estimated_spend_gbp = eudr_graduated_overage_gbp(period_used, included)
 
     return {
         "current": {
+            "orgId": str(billing.get("org_id", "")),
+            "periodStart": str(billing.get("period_start", "")),
+            "periodEnd": str(billing.get("period_end", "")),
+            "billingMode": str(billing.get("billing_mode", "unavailable")),
+            "chargeable": bool(billing.get("chargeable", True)),
             "periodParcelsUsed": period_used,
             "includedParcels": included,
+            "quotaAllowance": quota_allowance,
+            "quotaRemaining": quota_remaining,
+            "quotaUsed": quota_used,
             "overageParcels": overage_parcels,
             "estimatedSpendGbp": estimated_spend_gbp,
             "nextTierThreshold": next_threshold,

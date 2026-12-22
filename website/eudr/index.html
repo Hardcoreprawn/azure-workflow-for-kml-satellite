@@ -89,10 +89,9 @@
     <div class="container">
       <div class="app-panel">
         <h2>Sign in to start EUDR due diligence</h2>
-        <p>Upload land parcel boundaries, get satellite evidence for EU Deforestation Regulation compliance. 2 free parcel assessments, no credit card required.</p>
+        <p>Upload land parcel boundaries and get satellite evidence for EU Deforestation Regulation due diligence. The current pilot has no charge; organisation quotas still apply.</p>
         <div class="app-gate-actions">
           <button class="btn btn-primary" id="app-sign-in-btn" type="button" data-track="eudr_start_free">Start Free</button>
-          <a class="btn btn-secondary" href="/#pricing">View Plans</a>
           <a class="btn btn-secondary" href="/">Back to site</a>
         </div>
       </div>
@@ -195,10 +194,9 @@
           <div class="app-analysis-auth-gate" id="app-analysis-auth-gate" hidden>
             <div class="app-panel">
               <h4>Sign in to run EUDR due diligence</h4>
-              <p>Sign in to upload parcel boundaries and queue due diligence runs. 2 free parcel assessments, no credit card required.</p>
+              <p>Sign in to upload parcel boundaries and queue due diligence runs. The current pilot has no charge; monthly organisation quotas still apply.</p>
               <div class="app-gate-actions">
                 <button class="btn btn-primary" id="app-analysis-sign-in-btn" type="button">Sign In</button>
-                <a class="btn btn-secondary" href="/#pricing">View Plans</a>
               </div>
             </div>
           </div>
@@ -247,7 +245,7 @@
               <div><span>Parcels</span><strong id="app-preflight-aois">0</strong></div>
               <div><span>Spread</span><strong id="app-preflight-spread">—</strong></div>
               <div><span>Quota impact</span><strong id="app-preflight-quota">—</strong></div>
-              <div><span>Cost estimate</span><strong id="app-preflight-cost">—</strong></div>
+              <div><span>Shadow estimate</span><strong id="app-preflight-cost">—</strong></div>
             </div>
             <div class="app-preflight-list" id="app-preflight-warnings">
               <div class="app-preflight-item" data-tone="info">Preflight will show warnings here after you paste or upload KML.</div>
@@ -527,9 +525,9 @@
             <article class="app-card app-support-card" id="app-eudr-usage-card">
               <h3>Usage Dashboard</h3>
               <dl class="app-stats compact" id="app-eudr-usage-stats">
-                <div><dt>Included parcels (current billing period)</dt><dd id="app-eudr-usage-included">Loading…</dd></div>
+                <div><dt>Organisation quota used</dt><dd id="app-eudr-usage-included">Loading…</dd></div>
                 <div><dt>Overage parcels</dt><dd id="app-eudr-usage-overage">Loading…</dd></div>
-                <div><dt>Estimated spend</dt><dd id="app-eudr-usage-spend">Loading…</dd></div>
+                <div><dt>Shadow overage (not charged)</dt><dd id="app-eudr-usage-spend">Loading…</dd></div>
                 <div><dt>Next tier</dt><dd id="app-eudr-usage-next-tier">Loading…</dd></div>
               </dl>
               <div class="app-content-block" id="app-eudr-usage-history-block">
@@ -625,26 +623,5 @@
   </div>
 </div>
 
-<!-- EUDR subscribe modal (#613) -->
-<div class="eudr-subscribe-backdrop" id="eudr-subscribe-backdrop" hidden>
-  <div class="eudr-subscribe-modal" role="dialog" aria-modal="true" aria-labelledby="eudr-modal-title">
-    <h3 id="eudr-modal-title">Subscribe to EUDR Pro</h3>
-    <p>You've used your 2 free assessments. Subscribe for <strong>£49/month</strong> to continue assessing parcels.</p>
-    <ul class="eudr-subscribe-features">
-      <li>10 parcel assessments included per month</li>
-      <li>Additional parcels at £3 each (volume discounts available)</li>
-      <li>Full multi-source satellite evidence</li>
-      <li>Audit-grade PDF export</li>
-      <li>Unlimited team members</li>
-    </ul>
-    <div class="eudr-subscribe-actions">
-      <button class="btn btn-primary" id="eudr-subscribe-btn" type="button">Subscribe Now</button>
-      <button class="btn btn-secondary" id="eudr-subscribe-cancel-btn" type="button">Not Now</button>
-    </div>
-    <p class="eudr-subscribe-note">Powered by Stripe. Cancel anytime within 14 days under the Consumer Contracts Regulations 2013.</p>
-  </div>
-</div>
-
-<script src="/js/app-eudr-subscribe-modal.js"></script>
 </body>
 </html>

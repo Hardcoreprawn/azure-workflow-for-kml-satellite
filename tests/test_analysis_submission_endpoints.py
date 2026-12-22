@@ -706,8 +706,8 @@ class TestAnalysisSubmissionRoutes:
         assert mock_reserve.call_args.kwargs["parcel_count"] == 3
         assert mock_reserve.call_args.kwargs["instance_id"] == submission_id
 
-    def test_eudr_submit_does_not_use_legacy_quota_writers(self):
-        """Direct submit path should charge only org-pooled reserve_run for EUDR."""
+    def test_eudr_submit_uses_only_org_pooled_reservation(self):
+        """Direct submit path should reserve EUDR parcels through the org pool."""
         from blueprints.pipeline.submission import _submit_analysis_request
 
         req = _make_req(
@@ -725,7 +725,6 @@ class TestAnalysisSubmissionRoutes:
                 return_value={"tier": "free", "status": "none"},
             ),
             patch("treesight.storage.client.BlobStorageClient"),
-            patch("treesight.security.eudr_billing.consume_eudr_trial") as mock_consume_trial,
         ):
             resp = asyncio.run(_submit_analysis_request(req, blob_prefix="analysis"))
 
@@ -733,7 +732,6 @@ class TestAnalysisSubmissionRoutes:
         assert mock_reserve.call_count == 1
         assert mock_reserve.call_args.kwargs["is_eudr"] is True
         assert mock_reserve.call_args.kwargs["parcel_count"] == 2
-        mock_consume_trial.assert_not_called()
 
     def test_orchestrator_status_permits_authorized_origin_peer(self):
         from blueprints.pipeline.diagnostics import _build_orchestrator_status_response

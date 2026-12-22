@@ -290,39 +290,6 @@
     }
   }
 
-  /* --- Subscribe Button --- */
-  function initSubscribe() {
-    const btn = document.getElementById('btn-subscribe');
-    if (!btn) return;
-
-    btn.addEventListener('click', async function() {
-      if (!authEnabled()) {
-        alert('Billing checkout is unavailable while auth is disabled in this environment.');
-        return;
-      }
-      if (!currentAccount && authEnabled()) { login(); return; }
-      try {
-        const res = await apiFetch('/api/billing/checkout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tier: 'eudr_pro' })
-        });
-        const data = await res.json();
-        if (data.checkout_url) { window.location.href = data.checkout_url; }
-      } catch (e) {
-        if (e && e.authRedirectTriggered) {
-          return;
-        }
-        console.error('Checkout error:', e);
-        if (e && e.status === 403) {
-          alert('Your account is not yet enabled for billing. Please contact us at hello@canopex.io.');
-          return;
-        }
-        alert((e && e.message) || 'Could not connect to billing. Please try again later.');
-      }
-    });
-  }
-
   /* --- FAQ toggle --- */
   function initFAQ() {
     const faqList = document.getElementById('faq-list');
@@ -346,18 +313,6 @@
 
     initFAQ();
     initSampleMap();
-    initSubscribe();
-  });
-
-  /* Handle billing return query params */
-  document.addEventListener('DOMContentLoaded', function() {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('billing') === 'success') {
-      setTimeout(function() { alert('Welcome to EUDR Pro! Your subscription is now active.'); }, 500);
-      history.replaceState(null, '', window.location.pathname);
-    } else if (params.get('billing') === 'cancel') {
-      history.replaceState(null, '', window.location.pathname);
-    }
   });
 
   /* Initialization */
