@@ -155,6 +155,17 @@ class ApplicationContractTests(unittest.TestCase):
                     with self.assertRaises(ContractError):
                         decoder(raw)
 
+    def test_artifact_decode_accepts_an_explicit_larger_byte_limit(self) -> None:
+        raw = encode({"value": "x" * (MAX_BYTES + 1)})
+        with self.assertRaises(ContractError):
+            application_contract.decode(raw)
+
+        decoded = application_contract.decode(raw, max_bytes=len(raw))
+
+        self.assertEqual(decoded, {"value": "x" * (MAX_BYTES + 1)})
+        with self.assertRaises(ContractError):
+            application_contract.decode(raw, max_bytes=len(raw) - 1)
+
     def _lettered_uuid_inputs(self) -> tuple[bytes, dict[str, object]]:
         replacements = {
             str(index) * 8

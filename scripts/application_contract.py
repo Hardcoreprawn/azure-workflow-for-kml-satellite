@@ -75,9 +75,9 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def decode(raw: bytes) -> object:
-    """Decode bounded raw JSON without dropping duplicate keys or non-finite values."""
-    return _decode_bounded(raw, MAX_BYTES, "artifact")
+def decode(raw: bytes, *, max_bytes: int = MAX_BYTES) -> object:
+    """Decode strict JSON with the default artifact bound or an explicit caller limit."""
+    return _decode_bounded(raw, max_bytes, "artifact")
 
 
 def decode_artifact_bundle(raw: bytes) -> object:
