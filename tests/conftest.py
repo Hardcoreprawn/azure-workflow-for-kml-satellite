@@ -73,6 +73,16 @@ def isolate_rate_limiters() -> Iterator[None]:
 
 
 @pytest.fixture()
+def empty_org_storage() -> Iterator[None]:
+    """Successful no-org storage reads for endpoint tests unrelated to org lookup."""
+    with (
+        patch("treesight.storage.cosmos.query_items", return_value=[]),
+        patch("treesight.storage.cosmos.read_item", return_value=None),
+    ):
+        yield
+
+
+@pytest.fixture()
 def sample_kml_bytes() -> bytes:
     """Minimal valid KML with a single polygon (triangle in Kenya)."""
     return (FIXTURES_DIR / "sample.kml").read_bytes()

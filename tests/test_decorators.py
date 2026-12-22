@@ -14,6 +14,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import pytest
 
 from blueprints._decorators import authenticated_http_route, rate_limit, validate_body_size
 from blueprints._helpers import require_auth
@@ -196,12 +197,13 @@ class TestValidateBodySize:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestComposableStack:
     def test_options_returns_cors_preflight(self):
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @require_auth
+        @require_auth(policy="skip")
         @rate_limit(limiter)
         @validate_body_size(1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
@@ -216,7 +218,7 @@ class TestComposableStack:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @require_auth
+        @require_auth(policy="skip")
         @rate_limit(limiter)
         @validate_body_size(1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
@@ -230,7 +232,7 @@ class TestComposableStack:
         limiter = MagicMock()
         limiter.is_allowed.return_value = False
 
-        @require_auth
+        @require_auth(policy="skip")
         @rate_limit(limiter)
         @validate_body_size(1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
@@ -244,7 +246,7 @@ class TestComposableStack:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @require_auth
+        @require_auth(policy="skip")
         @rate_limit(limiter)
         @validate_body_size(10)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
@@ -258,7 +260,7 @@ class TestComposableStack:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @require_auth
+        @require_auth(policy="skip")
         @rate_limit(limiter)
         @validate_body_size(1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
@@ -275,12 +277,43 @@ class TestComposableStack:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("accepts_active_org", [False, True])
+@pytest.mark.parametrize(("policy", "expected_status"), [("required", 503), ("optional", 503)])
+def test_composed_route_declares_org_failure_policy_independent_of_handler_shape(
+    accepts_active_org, policy, expected_status
+):
+    handler = MagicMock(return_value=func.HttpResponse("ok"))
+    if accepts_active_org:
+
+        def endpoint(req, *, user_id, auth_claims, active_org=None):
+            return handler(req, active_org=active_org)
+    else:
+
+        def endpoint(req, *, user_id, auth_claims):
+            return handler(req)
+
+    limiter = MagicMock()
+    limiter.is_allowed.return_value = True
+    wrapped = authenticated_http_route(policy=policy, rate_limiter=limiter, max_body_bytes=1000)(endpoint)
+    with (
+        patch("treesight.storage.cosmos.query_items", side_effect=RuntimeError("membership unavailable")),
+        patch("treesight.storage.cosmos.read_item") as read,
+    ):
+        response = wrapped(_make_req())
+
+    assert response.status_code == expected_status
+    handler.assert_not_called()
+    limiter.is_allowed.assert_not_called()
+    read.assert_not_called()
+
+
+@pytest.mark.usefixtures("empty_org_storage")
 class TestAuthenticatedHttpRoute:
     def test_options_returns_cors_preflight(self):
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @authenticated_http_route(rate_limiter=limiter, max_body_bytes=1000)
+        @authenticated_http_route(policy="skip", rate_limiter=limiter, max_body_bytes=1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 
@@ -293,7 +326,7 @@ class TestAuthenticatedHttpRoute:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @authenticated_http_route(rate_limiter=limiter, max_body_bytes=1000)
+        @authenticated_http_route(policy="skip", rate_limiter=limiter, max_body_bytes=1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 
@@ -305,7 +338,7 @@ class TestAuthenticatedHttpRoute:
         limiter = MagicMock()
         limiter.is_allowed.return_value = False
 
-        @authenticated_http_route(rate_limiter=limiter, max_body_bytes=1000)
+        @authenticated_http_route(policy="skip", rate_limiter=limiter, max_body_bytes=1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 
@@ -317,7 +350,7 @@ class TestAuthenticatedHttpRoute:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @authenticated_http_route(rate_limiter=limiter, max_body_bytes=10)
+        @authenticated_http_route(policy="skip", rate_limiter=limiter, max_body_bytes=10)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 
@@ -329,7 +362,7 @@ class TestAuthenticatedHttpRoute:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @authenticated_http_route(rate_limiter=limiter, max_body_bytes=1000)
+        @authenticated_http_route(policy="skip", rate_limiter=limiter, max_body_bytes=1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse(f"uid={user_id}", status_code=200)
 
@@ -341,7 +374,7 @@ class TestAuthenticatedHttpRoute:
     def test_no_rate_limiter_skips_rate_check(self):
         """Endpoints that pass rate_limiter=None should never see 429."""
 
-        @authenticated_http_route(max_body_bytes=1000)
+        @authenticated_http_route(policy="skip", max_body_bytes=1000)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 
@@ -354,7 +387,7 @@ class TestAuthenticatedHttpRoute:
         limiter = MagicMock()
         limiter.is_allowed.return_value = True
 
-        @authenticated_http_route(rate_limiter=limiter)
+        @authenticated_http_route(policy="skip", rate_limiter=limiter)
         def handler(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 
@@ -363,7 +396,7 @@ class TestAuthenticatedHttpRoute:
         assert resp.status_code == 200
 
     def test_preserves_function_name(self):
-        @authenticated_http_route()
+        @authenticated_http_route(policy="skip")
         def my_endpoint(req: func.HttpRequest, *, user_id: str, auth_claims: dict) -> func.HttpResponse:
             return func.HttpResponse("ok", status_code=200)
 

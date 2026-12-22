@@ -58,7 +58,7 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 @bp.function_name("catalogue_list")
 @bp.route(route="catalogue", methods=["GET", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
+@require_auth(policy="skip")
 def catalogue_list(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """List catalogue entries with optional filters and pagination."""
     params = req.params
@@ -106,7 +106,7 @@ def catalogue_list(req: func.HttpRequest, *, auth_claims: dict, user_id: str) ->
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def catalogue_detail(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Get a single catalogue entry by id."""
     entry_id = req.route_params.get("entryId", "")
@@ -135,7 +135,7 @@ def catalogue_detail(req: func.HttpRequest, *, auth_claims: dict, user_id: str) 
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def catalogue_by_run(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """List all catalogue entries for a specific pipeline run."""
     run_id = req.route_params.get("runId", "")
@@ -169,7 +169,7 @@ def catalogue_by_run(req: func.HttpRequest, *, auth_claims: dict, user_id: str) 
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def catalogue_by_aoi(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """List acquisition history for a specific AOI (time-series)."""
     aoi_name = req.route_params.get("aoiName", "")

@@ -28,6 +28,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+class UserStoreUnavailableError(RuntimeError):
+    """Raised when the user profile store cannot distinguish absence from failure."""
+
+
 def _preserve_quota_fields(doc: dict[str, Any], latest: dict[str, Any] | None) -> None:
     """Merge quota fields from latest persisted user doc into *doc*.
 
@@ -91,33 +95,30 @@ def record_user_sign_in(
     from treesight.storage.cosmos import cosmos_available, read_item, upsert_item
 
     if not cosmos_available():
-        return
+        raise RuntimeError("Cosmos DB is not available")
 
-    try:
-        existing = read_item("users", user_id, user_id) or {}
-        now = datetime.now(UTC).isoformat()
+    existing = read_item("users", user_id, user_id) or {}
+    now = datetime.now(UTC).isoformat()
 
-        existing.setdefault("id", user_id)
-        existing.setdefault("user_id", user_id)
-        existing.setdefault("first_seen", now)
-        existing.setdefault("created_at", now)
-        existing["last_seen"] = now
+    existing.setdefault("id", user_id)
+    existing.setdefault("user_id", user_id)
+    existing.setdefault("first_seen", now)
+    existing.setdefault("created_at", now)
+    existing["last_seen"] = now
 
-        if email:
-            existing["email"] = email
-        if display_name:
-            existing["display_name"] = display_name
-        if identity_provider:
-            existing["identity_provider"] = identity_provider
+    if email:
+        existing["email"] = email
+    if display_name:
+        existing["display_name"] = display_name
+    if identity_provider:
+        existing["identity_provider"] = identity_provider
 
-        from treesight.models.records import UserRecord
+    from treesight.models.records import UserRecord
 
-        UserRecord.model_validate(existing)
-        latest = read_item("users", user_id, user_id)
-        _preserve_quota_fields(existing, latest)
-        upsert_item("users", existing)
-    except Exception:
-        logger.warning("Failed to record sign-in for user=%s", user_id, exc_info=True)
+    UserRecord.model_validate(existing)
+    latest = read_item("users", user_id, user_id)
+    _preserve_quota_fields(existing, latest)
+    upsert_item("users", existing)
 
 
 def get_user(user_id: str) -> dict[str, Any] | None:
@@ -131,6 +132,18 @@ def get_user(user_id: str) -> dict[str, Any] | None:
     except Exception:
         logger.warning("Failed to read user=%s", user_id, exc_info=True)
         return None
+
+
+def get_user_strict(user_id: str) -> dict[str, Any] | None:
+    """Read a user profile, raising when Cosmos is unavailable or the read fails."""
+    from treesight.storage.cosmos import cosmos_available, read_item
+
+    if not cosmos_available():
+        raise UserStoreUnavailableError("User profile store unavailable")
+    try:
+        return read_item("users", user_id, user_id)
+    except Exception as exc:
+        raise UserStoreUnavailableError("User profile store unavailable") from exc
 
 
 def is_billing_allowed(user_id: str) -> bool:
@@ -332,7 +345,7 @@ def delete_user(user_id: str, *, transfer_to_user_id: str | None = None) -> None
 
 def _validate_org_transfers(user_orgs: list[dict[str, Any]], user_id: str, transfer_to_user_id: str | None) -> set[str]:
     """Validate all sole-owner transfers before changing any organization."""
-    from treesight.security.orgs import get_org
+    from treesight.security.orgs import get_org, member_removal_closure
 
     orgs_to_transfer: set[str] = set()
     for user_org in user_orgs:
@@ -340,22 +353,31 @@ def _validate_org_transfers(user_orgs: list[dict[str, Any]], user_id: str, trans
         if not isinstance(org_id, str) or not org_id:
             logger.warning("Skipping org entry with missing org_id for user %s", user_id)
             continue
-        if user_org.get("org_role") != "owner":
-            continue
         org = get_org(org_id)
         if not org:
+            if user_org.get("org_role") != "owner":
+                continue
             raise RuntimeError(f"Organization {org_id} could not be read during erasure")
-        owners = [member for member in org.get("members", []) if member["role"] == "owner"]
-        if len(owners) != 1:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+            raise RuntimeError(f"Organization {org_id} has a malformed member list during erasure")
+        removal_closure = member_removal_closure(members, user_id)
+        if not removal_closure:
+            raise RuntimeError(f"User {user_id} is not a member of org {org_id} during erasure")
+        remaining_owners = [
+            member
+            for member in members
+            if member.get("role") == "owner" and member.get("user_id") not in removal_closure
+        ]
+        if remaining_owners:
             continue
         if not transfer_to_user_id:
             raise ValueError(f"User {user_id} is sole owner of org {org_id}; must specify transfer_to_user_id")
-        target_member = next(
-            (member for member in org.get("members", []) if member["user_id"] == transfer_to_user_id),
-            None,
-        )
+        target_member = next((member for member in members if member.get("user_id") == transfer_to_user_id), None)
         if not target_member:
             raise ValueError(f"User {transfer_to_user_id} is not a member of org {org_id}")
+        if transfer_to_user_id in removal_closure:
+            raise ValueError(f"Transfer target {transfer_to_user_id} will be removed with user {user_id}")
         orgs_to_transfer.add(org_id)
     return orgs_to_transfer
 

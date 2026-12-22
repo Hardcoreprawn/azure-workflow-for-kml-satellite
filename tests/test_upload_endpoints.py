@@ -26,7 +26,8 @@ _REQUIRE_AUTH = patch.dict("os.environ", {"REQUIRE_AUTH": "1"})
 
 @pytest.fixture(autouse=True)
 def _auth_org_resolution():
-    with patch("blueprints._helpers._resolve_active_org", return_value=None):
+    org = {"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user", "role": "owner"}]}
+    with patch("blueprints._helpers._resolve_active_org", return_value=org):
         yield
 
 
@@ -129,24 +130,15 @@ class TestUploadToken:
 
     def setup_method(self):
         self._persist_patcher = patch("blueprints.upload._persist_submission_record")
-        self._org_patcher = patch("blueprints.upload.get_user_org")
         self._reserve_patcher = patch("blueprints.upload.reserve_run")
         self.mock_persist = self._persist_patcher.start()
-        self.mock_get_user_org = self._org_patcher.start()
         self.mock_reserve_run = self._reserve_patcher.start()
 
-        # Set up default returns for new mocks
-        self.mock_get_user_org.return_value = {
-            "org_id": "org-1",
-            "name": "Test Org",
-            "members": [{"user_id": "test-user"}],
-        }
         self.mock_reserve_run.return_value = {"reserved_parcels": 1}  # MagicMock accepts any call
 
     def teardown_method(self):
         self._persist_patcher.stop()
         self._reserve_patcher.stop()
-        self._org_patcher.stop()
 
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
@@ -192,7 +184,6 @@ class TestUploadToken:
             resp = upload_token(req)
 
         assert resp.status_code == 403
-        self.mock_get_user_org.assert_not_called()
 
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
@@ -377,111 +368,44 @@ class TestUploadToken:
         call_kwargs = self.mock_reserve_run.call_args.kwargs
         assert call_kwargs["is_eudr"] is False  # Default: not EUDR mode
 
-    @patch("blueprints.upload.generate_blob_sas")
-    @patch("blueprints.upload.get_blob_service_client")
-    def test_auto_creates_org_for_unaffiliated_user(self, mock_bsc, mock_gen_sas):
-        """Users without an org get a personal org auto-created on first submission."""
+    def test_user_without_membership_cannot_start_upload_or_create_org(self):
+        """Upload requires the org created through the explicit setup route."""
         from blueprints.upload import upload_token
 
-        auto_org = {"org_id": "auto-org-1", "name": "Test User's Organisation", "members": [{"user_id": "test-user"}]}
-        # First call returns None (no org yet); second call (post-creation verification)
-        # returns the newly created org.
-        self.mock_get_user_org.side_effect = [None, auto_org]
+        with patch("blueprints._helpers._resolve_active_org", return_value=None):
+            req = _make_req("/api/upload/token", method="POST")
+            resp = upload_token(req)
+
+        assert resp.status_code == 403
+        self.mock_reserve_run.assert_not_called()
+
+    @patch("blueprints.upload.generate_blob_sas")
+    @patch("blueprints.upload.get_blob_service_client")
+    def test_upload_uses_auth_boundary_org_without_second_membership_lookup(self, mock_bsc, mock_gen_sas):
+        """Reservation consumes the verified org snapshot without a duplicate lookup."""
+        from blueprints.upload import upload_token
+
         mock_bsc.return_value.get_user_delegation_key.return_value = MagicMock()
         mock_gen_sas.return_value = "sv=2024&sig=fakesig"
 
-        with (
-            patch("blueprints.upload.create_org") as mock_create,
-            patch(
-                "treesight.security.users.get_user",
-                return_value={"email": "t@example.com", "display_name": "Test User"},
-            ),
-            patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"),
-        ):
+        with patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"):
             req = _make_req("/api/upload/token", method="POST")
             resp = upload_token(req)
 
         assert resp.status_code == 200
-        mock_create.assert_called_once_with(
-            "test-user",
-            name="Test User's Organisation",
-            email="t@example.com",
-            org_id="personal-test-user",
-        )
-
-    @patch("blueprints.upload.generate_blob_sas")
-    @patch("blueprints.upload.get_blob_service_client")
-    def test_cosmos_query_lag_falls_back_to_created_org(self, mock_bsc, mock_gen_sas):
-        """If get_user_org returns None after create_org (Cosmos query consistency lag),
-        the org returned by create_org is used as a fallback so the request succeeds."""
-        from blueprints.upload import upload_token
-
-        new_org = {"org_id": "new-org-1", "name": "Test User's Organisation", "members": [{"user_id": "test-user"}]}
-        # Both get_user_org calls return None (simulates cross-partition query lag).
-        # The fallback to create_org's return value should carry the request through.
-        self.mock_get_user_org.side_effect = [None, None]
-        mock_bsc.return_value.get_user_delegation_key.return_value = MagicMock()
-        mock_gen_sas.return_value = "sv=2024&sig=fakesig"
-
-        with (
-            patch("blueprints.upload.create_org", return_value=new_org),
-            patch(
-                "treesight.security.users.get_user",
-                return_value={"display_name": "Test User", "email": "t@example.com"},
-            ),
-            patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"),
-        ):
-            req = _make_req("/api/upload/token", method="POST")
-            resp = upload_token(req)
-
-        # Should succeed despite query lag — fallback to new_org is used.
-        assert resp.status_code == 200
-        # Reserve was called with the fallback org_id from create_org, not an empty/wrong value.
         self.mock_reserve_run.assert_called_once()
-        assert self.mock_reserve_run.call_args.kwargs["org_id"] == "new-org-1"
+        assert self.mock_reserve_run.call_args.kwargs["org_id"] == "org-1"
 
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
-    def test_concurrent_first_submission_uses_same_personal_org_id(self, mock_bsc, mock_gen_sas):
-        """Concurrent first submissions use deterministic personal org id.
-
-        Simulate eventual-consistency lag where both requests fail to re-read org
-        membership immediately after auto-create. Both fallback paths must still
-        reserve against the same org_id.
-        """
+    def test_concurrent_uploads_reserve_against_the_resolved_org(self, mock_bsc, mock_gen_sas):
+        """Concurrent uploads share the same auth-boundary org snapshot."""
         from blueprints.upload import upload_token
 
-        get_user_org_calls = {"count": 0}
-        get_user_org_lock = threading.Lock()
-
-        def _get_user_org_side_effect(_user_id):
-            with get_user_org_lock:
-                get_user_org_calls["count"] += 1
-                # First four calls map to: two initial lookups + two post-create
-                # lookups. Return None to simulate eventual-consistency lag.
-                if get_user_org_calls["count"] <= 4:
-                    return None
-            return {
-                "org_id": "personal-test-user",
-                "name": "Test User's Organisation",
-                "members": [{"user_id": "test-user"}],
-            }
-
-        self.mock_get_user_org.side_effect = _get_user_org_side_effect
         mock_bsc.return_value.get_user_delegation_key.return_value = MagicMock()
         mock_gen_sas.return_value = "sv=2024&sig=fakesig"
 
-        def _create_org_side_effect(user_id, *, name, email, org_id):
-            return {"org_id": org_id, "name": name, "members": [{"user_id": "test-user"}]}
-
-        with (
-            patch("blueprints.upload.create_org", side_effect=_create_org_side_effect) as mock_create,
-            patch(
-                "treesight.security.users.get_user",
-                return_value={"display_name": "Test User", "email": "t@example.com"},
-            ),
-            patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"),
-        ):
+        with patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"):
             req_1 = _make_req("/api/upload/token", method="POST")
             req_2 = _make_req("/api/upload/token", method="POST")
             barrier = threading.Barrier(2)
@@ -498,31 +422,20 @@ class TestUploadToken:
 
         assert resp_1.status_code == 200
         assert resp_2.status_code == 200
-        assert mock_create.call_count == 2
-        assert all(call.kwargs.get("org_id") == "personal-test-user" for call in mock_create.call_args_list)
         assert self.mock_reserve_run.call_count == 2
         reserved_org_ids = [call.kwargs["org_id"] for call in self.mock_reserve_run.call_args_list]
-        assert sorted(reserved_org_ids) == ["personal-test-user", "personal-test-user"]
+        assert sorted(reserved_org_ids) == ["org-1", "org-1"]
 
-    def test_auto_create_org_failure_returns_503(self):
-        """If org auto-creation fails, return 503 rather than 403."""
+    def test_org_lookup_failure_returns_503_before_reserving(self):
+        """A required membership lookup outage must not attempt org creation or reservation."""
         from blueprints.upload import upload_token
 
-        self.mock_get_user_org.return_value = None
-
-        with (
-            patch("blueprints.upload.create_org", side_effect=RuntimeError("cosmos down")),
-            patch(
-                "treesight.security.users.get_user",
-                return_value={},
-            ),
-            patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"),
-            patch("time.sleep", return_value=None),
-        ):
+        with patch("blueprints._helpers._resolve_active_org", side_effect=RuntimeError("cosmos down")):
             req = _make_req("/api/upload/token", method="POST")
             resp = upload_token(req)
 
         assert resp.status_code == 503
+        self.mock_reserve_run.assert_not_called()
 
     def test_returns_403_when_quota_exhausted(self):
         from blueprints.upload import upload_token
@@ -582,13 +495,9 @@ class TestUploadToken:
         assert record["feature_count"] == 3
         assert record["aoi_count"] == 2
 
-    @patch(
-        "blueprints.upload.get_user_org",
-        return_value={"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user"}]},
-    )
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
-    def test_eudr_mode_true_in_ticket(self, mock_bsc, mock_gen_sas, mock_org):
+    def test_eudr_mode_true_in_ticket(self, mock_bsc, mock_gen_sas):
         from blueprints.upload import upload_token
 
         mock_blob_client = MagicMock()
@@ -644,13 +553,9 @@ class TestUploadToken:
         ticket_data = json.loads(mock_blob_client.upload_blob.call_args[0][0])
         assert "eudr_mode" not in ticket_data
 
-    @patch(
-        "blueprints.upload.get_user_org",
-        return_value={"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user"}]},
-    )
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
-    def test_eudr_mode_stored_in_run_record(self, mock_bsc, mock_gen_sas, mock_org):
+    def test_eudr_mode_stored_in_run_record(self, mock_bsc, mock_gen_sas):
         from blueprints.upload import upload_token
 
         mock_bsc.return_value.get_user_delegation_key.return_value = MagicMock()
@@ -818,72 +723,38 @@ class TestUploadTokenSingleGate:
     """Server-side parcel gate is enforced only through reserve_run."""
 
     def setup_method(self):
-        self._org_patcher = patch("blueprints.upload.get_user_org")
         self._reserve_patcher = patch("blueprints.upload.reserve_run")
         self._persist_patcher = patch("blueprints.upload._persist_submission_record")
-        self.mock_get_user_org = self._org_patcher.start()
         self.mock_reserve_run = self._reserve_patcher.start()
         self.mock_persist = self._persist_patcher.start()
 
-        # Default return values
-        self.mock_get_user_org.return_value = {
-            "org_id": "org-1",
-            "name": "Test Org",
-            "members": [{"user_id": "test-user"}],
-        }
         self.mock_reserve_run.return_value = {"reserved_parcels": 1}
 
     def teardown_method(self):
         self._persist_patcher.stop()
         self._reserve_patcher.stop()
-        self._org_patcher.stop()
 
-    def test_auto_creates_org_when_none_and_proceeds(self):
-        """Users without an org get one auto-created; submission then succeeds."""
+    def test_no_membership_is_denied_before_quota_reservation(self):
         from blueprints.upload import upload_token
 
-        auto_org = {"org_id": "new-org-1", "name": "Test User's Organisation", "members": [{"user_id": "test-user"}]}
-        # First call: no org. Second call (post-creation verification): org exists.
-        self.mock_get_user_org.side_effect = [None, auto_org]
         req = _make_req("/api/upload/token", method="POST", body={"eudr_mode": True})
-        with (
-            patch("blueprints.upload.create_org"),
-            patch(
-                "treesight.security.users.get_user",
-                return_value={"display_name": "Test User", "email": "t@example.com"},
-            ),
-            patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"),
-            patch("blueprints.upload.generate_blob_sas", return_value="sv=2024&sig=fakesig"),
-            patch("blueprints.upload.get_blob_service_client") as mock_bsc,
-        ):
-            mock_bsc.return_value.get_user_delegation_key.return_value = MagicMock()
+        with patch("blueprints._helpers._resolve_active_org", return_value=None):
             resp = upload_token(req)
 
-        assert resp.status_code == 200
-        self.mock_reserve_run.assert_called_once()
+        assert resp.status_code == 403
+        self.mock_reserve_run.assert_not_called()
 
-    def test_returns_503_when_auto_create_org_fails(self):
-        """If org auto-creation fails, 503 is returned and reserve_run is not called."""
+    def test_lookup_failure_returns_503_before_quota_reservation(self):
         from blueprints.upload import upload_token
 
-        self.mock_get_user_org.return_value = None
         req = _make_req("/api/upload/token", method="POST")
-        with (
-            patch("blueprints.upload.create_org", side_effect=RuntimeError("cosmos down")),
-            patch("treesight.security.users.get_user", return_value={}),
-            patch("blueprints.upload.STORAGE_ACCOUNT_NAME", "teststorage"),
-            patch("time.sleep", return_value=None),
-        ):
+        with patch("blueprints._helpers._resolve_active_org", side_effect=RuntimeError("cosmos down")):
             resp = upload_token(req)
 
         assert resp.status_code == 503
         self.mock_reserve_run.assert_not_called()
 
-    @patch(
-        "blueprints.upload.get_user_org",
-        return_value={"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user"}]},
-    )
-    def test_eudr_mode_marks_reservation_as_eudr(self, mock_org):
+    def test_eudr_mode_marks_reservation_as_eudr(self):
         from blueprints.upload import upload_token
 
         req = _make_req("/api/upload/token", method="POST", body={"eudr_mode": True})
@@ -900,11 +771,7 @@ class TestUploadTokenSingleGate:
         assert self.mock_reserve_run.call_args.kwargs["is_eudr"] is True
 
     @patch("treesight.security.eudr_billing.consume_eudr_trial")
-    @patch(
-        "blueprints.upload.get_user_org",
-        return_value={"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user"}]},
-    )
-    def test_eudr_mode_does_not_use_legacy_quota_writers(self, mock_org, mock_consume_trial):
+    def test_eudr_mode_does_not_use_legacy_quota_writers(self, mock_consume_trial):
         """EUDR upload reservation must be org-pooled and avoid legacy double-debit paths."""
         from blueprints.upload import upload_token
 
@@ -927,13 +794,9 @@ class TestUploadTokenSingleGate:
         assert self.mock_reserve_run.call_args.kwargs["parcel_count"] == 2
         mock_consume_trial.assert_not_called()
 
-    @patch(
-        "blueprints.upload.get_user_org",
-        return_value={"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user"}]},
-    )
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
-    def test_non_eudr_mode_marks_reservation_as_non_eudr(self, mock_bsc, mock_gen_sas, mock_org):
+    def test_non_eudr_mode_marks_reservation_as_non_eudr(self, mock_bsc, mock_gen_sas):
         from blueprints.upload import upload_token
 
         mock_bsc.return_value.get_user_delegation_key.return_value = MagicMock()
@@ -947,11 +810,7 @@ class TestUploadTokenSingleGate:
         self.mock_reserve_run.assert_called_once()
         assert self.mock_reserve_run.call_args.kwargs["is_eudr"] is False
 
-    @patch(
-        "blueprints.upload.get_user_org",
-        return_value={"org_id": "org-1", "name": "Test Org", "members": [{"user_id": "test-user"}]},
-    )
-    def test_eudr_mode_rejected_when_parcel_pool_rejects(self, mock_org):
+    def test_eudr_mode_rejected_when_parcel_pool_rejects(self):
         from blueprints.upload import upload_token
         from treesight.billing.accounting import MemberCapExceededError
 

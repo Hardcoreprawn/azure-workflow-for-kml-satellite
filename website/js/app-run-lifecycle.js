@@ -511,16 +511,60 @@
     return submitData.instance_id || submitData.instanceId || '';
   }
 
+  async function ensureWorkspaceBeforeUpload(apiFetchFn) {
+    apiFetchFn = apiFetchFn || _d.apiFetchWithRetry || _d.apiFetch;
+    if (typeof apiFetchFn !== 'function') {
+      throw new Error('Authenticated API access is required to create a workspace.');
+    }
+
+    var response;
+    try {
+      response = await apiFetchFn('/api/org', { method: 'GET' });
+    } catch (error) {
+      if (error && error.status === 401) {
+        throw new Error('Sign in before creating a workspace and uploading an analysis.');
+      }
+      throw error;
+    }
+    if (!response || response.status !== 200) {
+      if (response && response.status === 401) {
+        throw new Error('Sign in before creating a workspace and uploading an analysis.');
+      }
+      throw new Error('Unable to verify organization access.');
+    }
+
+    var data = await response.json();
+    if (!data || !Object.prototype.hasOwnProperty.call(data, 'org')) {
+      throw new Error('Organization response is invalid.');
+    }
+    if (data.org) {
+      if (!data.org.org_id) throw new Error('Organization response is missing its id.');
+      return data.org;
+    }
+
+    var createResponse = await apiFetchFn('/api/org', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'My Workspace' })
+    });
+    if (!createResponse || createResponse.status !== 201) {
+      throw new Error('Unable to create your workspace. Please try again.');
+    }
+
+    var created = await createResponse.json();
+    if (!created || !created.org || !created.org.org_id) {
+      throw new Error('Workspace creation returned an invalid organization.');
+    }
+    return created.org;
+  }
+
   // ── queueAnalysis ─────────────────────────────────────────────
 
   async function queueAnalysis() {
     var currentAccount = _d.getAccount ? _d.getAccount() : null;
-    // Only redirect to login when real auth is configured but the user
-    // isn't signed in — when auth is disabled (local dev), there's no
-    // account either, but the backend still answers anonymously (same
-    // reasoning as the #1255/#1260 fixes), so proceed with the submission
-    // instead of silently no-op'ing on a login() call that does nothing
-    // when MSAL isn't configured.
+    // Redirect only when auth is configured but the user isn't signed in.
+    // Local mode can be configured without MSAL, so the authenticated API
+    // preflight below reports that account access is required.
     var authEnabled = _d.authEnabled ? _d.authEnabled() : true;
     if (!currentAccount && authEnabled) {
       if (_d.login) _d.login();
@@ -561,6 +605,8 @@
     try {
       var apiReady = _d.getApiReady ? _d.getApiReady() : Promise.resolve();
       await apiReady;
+      const apiFetchFn = _d.apiFetchWithRetry || _d.apiFetch;
+      await ensureWorkspaceBeforeUpload(apiFetchFn);
       var submissionContext = null;
       if (preflight) {
         submissionContext = {
@@ -603,7 +649,6 @@
         if (_d.setAnalysisStatus) _d.setAnalysisStatus('API is starting up, this may take a moment\u2026', 'info');
       }, 5000);
       try {
-        const apiFetchFn = _d.apiFetchWithRetry || _d.apiFetch;
         tokenRes = await apiFetchFn('/api/upload/token', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -740,7 +785,9 @@
       if (_d.loadBillingStatus) _d.loadBillingStatus();
     } catch (err) {
       console.error('queueAnalysis failed:', err);
-      if (_d.setAnalysisStatus) _d.setAnalysisStatus('Could not queue analysis request.', 'error');
+      if (_d.setAnalysisStatus) {
+        _d.setAnalysisStatus(err && err.message ? err.message : 'Could not queue analysis request.', 'error');
+      }
       if (_d.resetAnalysisProgress) _d.resetAnalysisProgress();
     } finally {
       button.disabled = false;
@@ -762,6 +809,7 @@
     stopAnalysisPolling: stopAnalysisPolling,
     pollAnalysisRun: pollAnalysisRun,
     queueAnalysis: queueAnalysis,
+    ensureWorkspaceBeforeUpload: ensureWorkspaceBeforeUpload,
     isQuotaExhaustedError: isQuotaExhaustedError,
   };
 })();

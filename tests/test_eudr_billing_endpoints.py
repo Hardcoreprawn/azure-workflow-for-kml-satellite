@@ -22,12 +22,15 @@ from tests.conftest import TEST_ORIGIN, make_test_request
 
 _ALLOWED_ORIGIN = TEST_ORIGIN
 _REQUIRE_AUTH = patch.dict("os.environ", {"REQUIRE_AUTH": "1"})
-_TEST_ORG = {"org_id": "org-1", "members": [{"user_id": "test-user"}, {"user_id": "user-123"}]}
+_TEST_ORG = {
+    "org_id": "org-1",
+    "members": [{"user_id": "test-user", "role": "owner"}, {"user_id": "user-123", "role": "member"}],
+}
 
 
 @pytest.fixture(autouse=True)
 def _auth_org_boundary():
-    with patch("blueprints._helpers._resolve_active_org", return_value=None):
+    with patch("blueprints._helpers._resolve_active_org", return_value=_TEST_ORG):
         yield
 
 
@@ -48,28 +51,13 @@ def _make_req(method="GET", url="/api/eudr/billing", body=None, headers=None, pa
 
 
 class TestEudrBillingStatus:
-    @patch(
-        "treesight.security.eudr_billing.get_eudr_billing_status",
-        return_value={
-            "plan": "free_trial",
-            "subscribed": False,
-            "assessments_used": 0,
-            "trial_remaining": 2,
-            "period_parcels_used": 0,
-            "included_parcels": 0,
-            "overage_parcels": 0,
-        },
-    )
-    @patch("treesight.security.orgs.get_user_org", return_value=None)
-    def test_no_org_returns_empty_status(self, _org, _status):
+    @patch("blueprints._helpers._resolve_active_org", return_value=None)
+    def test_no_org_is_denied(self, _resolve):
         from blueprints.eudr import eudr_billing_status
 
         req = _make_req()
         resp = eudr_billing_status(req)
-        assert resp.status_code == 200
-        data = json.loads(resp.get_body())
-        assert data["plan"] == "free_trial"
-        assert data["subscribed"] is False
+        assert resp.status_code == 403
 
     @patch(
         "treesight.security.eudr_billing.get_eudr_billing_status",
@@ -83,11 +71,7 @@ class TestEudrBillingStatus:
             "overage_parcels": 0,
         },
     )
-    @patch(
-        "treesight.security.orgs.get_user_org",
-        return_value={"org_id": "org-1", "billing": {}},
-    )
-    def test_with_org_returns_billing_data(self, _org, _status):
+    def test_with_org_returns_billing_data(self, _status):
         from blueprints.eudr import eudr_billing_status
 
         req = _make_req()
@@ -240,6 +224,83 @@ class TestEudrUsagePayload:
         assert payload["current"]["estimatedSpendGbp"] == 320.0
 
 
+def test_eudr_summary_export_requires_a_principal_before_history_access():
+    from blueprints.eudr import _eudr_summary_export
+
+    req = make_test_request(
+        url="/api/eudr/summary-export",
+        auth_header=None,
+        principal_user_id=None,
+    )
+    with patch("blueprints.eudr._summary_history", return_value=([], None)) as history:
+        response = asyncio.run(_eudr_summary_export(req, MagicMock()))
+
+    assert response.status_code == 401
+    history.assert_not_called()
+
+
+def test_eudr_summary_export_maps_required_membership_to_403():
+    from blueprints._helpers import OrgMembershipRequiredError
+    from blueprints.eudr import _eudr_summary_export
+
+    req = make_test_request(url="/api/eudr/summary-export")
+    with patch(
+        "blueprints.eudr.check_auth",
+        side_effect=OrgMembershipRequiredError("Organisation membership required"),
+    ) as check_auth:
+        response = asyncio.run(_eudr_summary_export(req, MagicMock()))
+
+    assert response.status_code == 403
+    check_auth.assert_called_once_with(req, org_policy="required")
+
+
+def test_eudr_summary_export_maps_membership_store_failure_to_503():
+    from blueprints.eudr import _eudr_summary_export
+
+    req = make_test_request(url="/api/eudr/summary-export")
+    with (
+        patch("blueprints.eudr.check_auth", side_effect=RuntimeError("membership unavailable")),
+        patch("blueprints.eudr._summary_history") as history,
+    ):
+        response = asyncio.run(_eudr_summary_export(req, MagicMock()))
+
+    assert response.status_code == 503
+    history.assert_not_called()
+
+
+def test_summary_export_skips_run_without_instance_id():
+    from blueprints.eudr import _summary_export_rows_for_run
+
+    client = AsyncMock()
+    rows = asyncio.run(_summary_export_rows_for_run(client, MagicMock(), {}, "output"))
+
+    assert rows == []
+    client.get_status.assert_not_awaited()
+
+
+def test_summary_export_skips_run_when_durable_lookup_fails():
+    from blueprints.eudr import _summary_export_rows_for_run
+
+    client = AsyncMock()
+    client.get_status.side_effect = RuntimeError("Durable unavailable")
+    rows = asyncio.run(_summary_export_rows_for_run(client, MagicMock(), {"instance_id": "run-1"}, "output"))
+
+    assert rows == []
+    client.get_status.assert_awaited_once_with("run-1", show_input=False)
+
+
+def test_summary_export_skips_run_without_manifest_path():
+    from blueprints.eudr import _summary_export_rows_for_run
+
+    client = AsyncMock()
+    client.get_status.return_value.output = {"instance_id": "run-1"}
+    storage = MagicMock()
+    rows = asyncio.run(_summary_export_rows_for_run(client, storage, {"instance_id": "run-1"}, "output"))
+
+    assert rows == []
+    storage.download_json.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # §3 — POST /api/eudr/subscribe
 # ---------------------------------------------------------------------------
@@ -259,23 +320,8 @@ class TestEudrSubscribe:
         resp = eudr_subscribe(req)
         assert resp.status_code == 401
 
-    @patch("treesight.security.orgs.get_user_org", return_value=None)
-    def test_no_org_returns_404(self, _org):
-        from blueprints.eudr import eudr_subscribe
-
-        req = _make_req(method="POST", url="/api/eudr/subscribe")
-        resp = eudr_subscribe(req)
-        assert resp.status_code == 404
-
-    @patch(
-        "treesight.security.eudr_billing.is_org_owner",
-        return_value=False,
-    )
-    @patch(
-        "treesight.security.orgs.get_user_org",
-        return_value={"org_id": "org-1", "billing": {}},
-    )
-    def test_non_owner_returns_403(self, _org, _owner):
+    @patch("blueprints._helpers._resolve_active_org", return_value=None)
+    def test_no_org_returns_403(self, _resolve):
         from blueprints.eudr import eudr_subscribe
 
         req = _make_req(method="POST", url="/api/eudr/subscribe")
@@ -283,14 +329,25 @@ class TestEudrSubscribe:
         assert resp.status_code == 403
 
     @patch(
-        "treesight.security.eudr_billing.is_org_owner",
-        return_value=True,
+        "blueprints._helpers._resolve_active_org",
+        return_value={"org_id": "org-1", "members": [{"user_id": "test-user", "role": "member"}]},
     )
+    def test_non_owner_returns_403(self, _resolve):
+        from blueprints.eudr import eudr_subscribe
+
+        req = _make_req(method="POST", url="/api/eudr/subscribe")
+        resp = eudr_subscribe(req)
+        assert resp.status_code == 403
+
     @patch(
-        "treesight.security.orgs.get_user_org",
-        return_value={"org_id": "org-1", "billing": {"eudr_status": "active"}},
+        "blueprints._helpers._resolve_active_org",
+        return_value={
+            "org_id": "org-1",
+            "members": [{"user_id": "test-user", "role": "owner"}],
+            "billing": {"eudr_status": "active"},
+        },
     )
-    def test_already_subscribed_returns_409(self, _org, _owner):
+    def test_already_subscribed_returns_409(self, _resolve):
         from blueprints.eudr import eudr_subscribe
 
         req = _make_req(method="POST", url="/api/eudr/subscribe")
@@ -300,14 +357,14 @@ class TestEudrSubscribe:
     @patch("treesight.config.STRIPE_WEBHOOK_SECRET", "")
     @patch("treesight.config.STRIPE_API_KEY", "")
     @patch(
-        "treesight.security.eudr_billing.is_org_owner",
-        return_value=True,
+        "blueprints._helpers._resolve_active_org",
+        return_value={
+            "org_id": "org-1",
+            "members": [{"user_id": "test-user", "role": "owner"}],
+            "billing": {},
+        },
     )
-    @patch(
-        "treesight.security.orgs.get_user_org",
-        return_value={"org_id": "org-1", "billing": {}},
-    )
-    def test_stripe_not_configured_returns_503(self, _org, _owner):
+    def test_stripe_not_configured_returns_503(self, _resolve):
         from blueprints.eudr import eudr_subscribe
 
         req = _make_req(method="POST", url="/api/eudr/subscribe")
@@ -636,6 +693,7 @@ class TestEudrSummaryExport:
             ],
             "artifacts": {"metadataPaths": [], "rawImageryPaths": [], "clippedImageryPaths": []},
         }
+        mock_status.output = json.dumps(mock_status.output)
         client = AsyncMock()
         client.get_status = AsyncMock(return_value=mock_status)
 

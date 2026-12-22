@@ -19,13 +19,13 @@ from datetime import UTC, datetime
 
 import azure.functions as func
 
-from blueprints._helpers import check_auth, cors_headers, cors_preflight, error_response
+from blueprints._helpers import OrgMembershipRequiredError, check_auth, cors_headers, cors_preflight, error_response
 from treesight.security.rate_limit import get_client_ip, get_pipeline_limiter
 from treesight.storage import cosmos
 from treesight.storage import cosmos as _cosmos_mod
 
 from . import bp
-from .history import assert_run_write_access, get_run_record_by_instance_id
+from .history import RunRecordLookupError, assert_run_write_access, get_run_record_by_instance_id
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,9 @@ def _check_standard_guards(
     originating-org membership guard before accessing or mutating run data.
     """
     try:
-        _claims, user_id, active_org = check_auth(req, include_active_org=True)
+        _claims, user_id, active_org = check_auth(req, org_policy="required")
+    except OrgMembershipRequiredError as exc:
+        return "", None, error_response(403, str(exc), req=req)
     except ValueError as exc:
         return "", None, error_response(401, str(exc), req=req)
     except Exception:
@@ -85,7 +87,10 @@ def _fetch_and_authorise(
 
     Returns ``(run_record, None)`` on success or ``(None, error_response)``.
     """
-    run = get_run_record_by_instance_id(instance_id)
+    try:
+        run = get_run_record_by_instance_id(instance_id, raise_on_error=True)
+    except RunRecordLookupError:
+        return None, error_response(503, "Run lookup unavailable", req=req)
     if not run:
         return None, error_response(404, "Run not found", req=req)
     try:

@@ -40,3 +40,5 @@ def test_local_tokens_are_signed_api_tokens_with_distinct_test_identities(monkey
         "local-verifier-wrong-org",
     }
     assert all(claim["scp"] == "User.Read" for claim in claims.values())
+    assert all(claim["email_verified"] is True for claim in claims.values())
+    assert all(isinstance(claim["email"], str) for claim in claims.values())

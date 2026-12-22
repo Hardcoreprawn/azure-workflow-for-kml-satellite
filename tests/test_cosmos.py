@@ -104,6 +104,32 @@ class TestUpsertItem:
         assert result["id"] == "doc1"
 
 
+class TestCreateItemIfAbsent:
+    @patch("treesight.storage.cosmos.get_container")
+    def test_creates_item_and_returns_created_document(self, mock_get_container):
+        mock_container = MagicMock()
+        document = {"id": "org-1", "org_id": "org-1"}
+        mock_container.create_item.return_value = document
+        mock_get_container.return_value = mock_container
+
+        result = cosmos.create_item_if_absent("orgs", document)
+
+        assert result == document
+        mock_container.create_item.assert_called_once_with(body=document)
+
+    @patch("treesight.storage.cosmos.get_container")
+    def test_returns_none_only_for_existing_item_conflict(self, mock_get_container):
+        from azure.cosmos.exceptions import CosmosResourceExistsError
+
+        mock_container = MagicMock()
+        mock_container.create_item.side_effect = CosmosResourceExistsError(message="already exists")
+        mock_get_container.return_value = mock_container
+
+        assert cosmos.create_item_if_absent("orgs", {"id": "org-1", "org_id": "org-1"}) is None
+
+        mock_container.create_item.assert_called_once()
+
+
 class TestReadItem:
     @patch("treesight.storage.cosmos.get_container")
     def test_reads_existing_item(self, mock_get_container):
@@ -294,3 +320,90 @@ class TestReplaceItemWithEtag:
 
         with pytest.raises(CosmosHttpResponseError):
             cosmos.replace_item_with_etag("orgs", {"id": "x"}, etag="abc")
+
+
+class TestUpdateItemWithEtag:
+    @patch("treesight.storage.cosmos.get_container")
+    def test_wraps_storage_failures_without_wrapping_mutator_errors(self, mock_get_container):
+        from azure.cosmos.exceptions import CosmosHttpResponseError
+
+        mock_container = MagicMock()
+        mock_container.read_item.side_effect = CosmosHttpResponseError(message="storage unavailable")
+        mock_get_container.return_value = mock_container
+
+        with pytest.raises(cosmos.ItemMutationUnavailableError):
+            cosmos.update_item_with_etag(
+                "orgs",
+                "org-1",
+                "org-1",
+                lambda document: {**document, "value": 1},
+            )
+
+        mock_container.read_item.side_effect = None
+        mock_container.read_item.return_value = {"id": "org-1", "_etag": "current"}
+        with pytest.raises(ValueError, match="invalid org transition"):
+            cosmos.update_item_with_etag(
+                "orgs",
+                "org-1",
+                "org-1",
+                lambda _document: (_ for _ in ()).throw(ValueError("invalid org transition")),
+            )
+
+    @patch("treesight.storage.cosmos.get_container")
+    def test_retries_transform_against_latest_document_after_conflict(self, mock_get_container):
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError
+
+        mock_container = MagicMock()
+        mock_container.read_item.side_effect = [
+            {"id": "org-1", "org_id": "org-1", "eudr_assessments_used": 0, "_etag": "old"},
+            {
+                "id": "org-1",
+                "org_id": "org-1",
+                "eudr_assessments_used": 0,
+                "_email_recovery_disabled": True,
+                "_etag": "new",
+            },
+        ]
+        mock_container.replace_item.side_effect = [
+            CosmosAccessConditionFailedError(message="concurrent membership update"),
+            {"id": "org-1", "eudr_assessments_used": 1, "_email_recovery_disabled": True},
+        ]
+        mock_get_container.return_value = mock_container
+
+        def increment_trial(document: dict) -> dict:
+            return {**document, "eudr_assessments_used": document["eudr_assessments_used"] + 1}
+
+        result = cosmos.update_item_with_etag(
+            "orgs",
+            "org-1",
+            "org-1",
+            increment_trial,
+            max_attempts=3,
+        )
+
+        assert result["eudr_assessments_used"] == 1
+        assert result["_email_recovery_disabled"] is True
+        assert mock_container.read_item.call_count == 2
+        assert mock_container.replace_item.call_count == 2
+        assert mock_container.replace_item.call_args_list[1].kwargs["body"]["_email_recovery_disabled"] is True
+
+    @patch("treesight.storage.cosmos.get_container")
+    def test_raises_after_bounded_etag_conflicts(self, mock_get_container):
+        from azure.cosmos.exceptions import CosmosAccessConditionFailedError
+
+        mock_container = MagicMock()
+        mock_container.read_item.return_value = {"id": "org-1", "value": 0, "_etag": "stale"}
+        mock_container.replace_item.side_effect = CosmosAccessConditionFailedError(message="conflict")
+        mock_get_container.return_value = mock_container
+
+        with pytest.raises(cosmos.EtagPreconditionFailedError):
+            cosmos.update_item_with_etag(
+                "orgs",
+                "org-1",
+                "org-1",
+                lambda document: {**document, "value": document["value"] + 1},
+                max_attempts=2,
+            )
+
+        assert mock_container.read_item.call_count == 2
+        assert mock_container.replace_item.call_count == 2

@@ -7,6 +7,7 @@ description: "GDPR compliance and user data rights for account management."
 ## Overview
 
 Canopex account management is built on GDPR-first principles. Users have full control over their data:
+
 - **Access**: View all personal data (GET /api/user)
 - **Rectification**: Update display name and account details (PATCH /api/user/profile)
 - **Erasure**: Delete all account data and associated content (DELETE /api/user)
@@ -29,6 +30,7 @@ Authorization: Bearer {JWT}
 ```
 
 **Response** (authenticated user):
+
 ```json
 {
   "user_id": "u-xyz123",
@@ -42,12 +44,14 @@ Authorization: Bearer {JWT}
 ```
 
 **Data included**:
+
 - User ID, email, display name
 - Account creation & last login timestamps
 - Organization membership (if any) and role
 - Does NOT include internal fields prefixed with `_` (e.g., `_cosmos_meta`)
 
 **Endpoint contract**:
+
 - **Status 200**: Success, return user document (minus internal fields)
 - **Status 404**: User not found (account deleted or invalid)
 - **Status 503**: Cosmos DB unavailable
@@ -73,11 +77,13 @@ Content-Type: application/json
 ```
 
 **Constraints**:
+
 - `display_name` is required, non-empty, max 200 characters
 - Only the profile owner can modify their own profile
 - Email is NOT editable (primary identifier; contact support to change)
 
 **Endpoint contract**:
+
 - **Status 200**: Success, return updated user document
 - **Status 400**: Validation error (empty name, exceeds 200 chars, invalid format)
 - **Status 404**: User not found
@@ -106,18 +112,21 @@ Required if the authenticated user is the sole owner of any organisation.
 **Deletion scope** (cascading, executed in this order):
 
 1. **Org membership lookup** → Fail-closed: any storage error aborts erasure entirely (user document preserved for retry).
-2. **Org memberships** → User removed from all organisations. If sole owner and `transfer_to` provided, ownership is transferred first.
+2. **Org memberships** → User removed from all organisations. If sole owner and `transfer_to` provided, ownership is transferred first. A private, org-scoped SHA-256 revocation marker is retained in each former org to prevent verified-email recovery from restoring access; it contains no raw CIAM user ID but remains pseudonymous security data, not anonymized data.
 3. **Pending invites** → All pending invites sent to the user's email are revoked across all orgs.
 4. **Subscription** → Active subscription is stamped `cancelled` with reason `gdpr_erasure`. Billing records are **retained** for legal/tax purposes (see Retention Policy below).
 5. **Run records** → All personal run documents deleted. If any item deletion fails, the user identity document is preserved and the endpoint returns 500 so the caller can retry.
 6. **User identity document** → Deleted **last**, only after all preceding steps succeed.
 
 **What is NOT currently deleted automatically**:
+
 - Uploaded/source/output blobs (pending blob lifecycle policy — see open issue #1366)
 - Stripe subscription cancellation via the Stripe API (manual step required if Stripe is live)
 - Analysis annotations and monitor/catalogue entries (require explicit per-entity erasure)
+- Org-scoped hashed membership revocation markers, retained to prevent removed identities from regaining access; the marker is cleared only if that same identity is explicitly re-added.
 
 **Ownership transfer rules**:
+
 - If user is **sole owner** of an org and `transfer_to` is not provided → **400 Bad Request**
 - If user is **sole owner** and `transfer_to` is provided:
   - `transfer_to` user must already be an org member
@@ -125,6 +134,7 @@ Required if the authenticated user is the sole owner of any organisation.
 - If user is **not owner** (member only) → No transfer needed; removal succeeds
 
 **Endpoint contract**:
+
 - **Status 204**: Success — all cleanup steps completed, user identity deleted.
 - **Status 400**: Validation error (sole owner without transfer, or transfer target not a member).
 - **Status 500**: Cleanup partially failed (e.g. a run deletion failed). User identity document is preserved. Caller should retry `DELETE /api/user` — the operation is designed to be idempotent.
@@ -133,6 +143,7 @@ Required if the authenticated user is the sole owner of any organisation.
 > **Retry safety**: Because the user identity document is only deleted after all cleanup succeeds, a failed erasure can always be retried. Each retry re-runs the full cleanup sequence from the start.
 
 **User action**: User visits Account → Account Settings → Delete Account (red button). Form requires confirmation + optional transfer_to. On submit:
+
 1. Modal confirms action: "This will permanently delete your account, all invites, and all associated data."
 2. If user is org owner, form requires "Transfer ownership to:" field (member selector)
 3. On confirm, DELETE /api/user is called
@@ -140,6 +151,7 @@ Required if the authenticated user is the sole owner of any organisation.
 5. On 500, display: "Account deletion partially failed. Please try again or contact support."
 
 **Why `transfer_to` is required for sole owners**:
+
 - Org data and evidence are not deleted; only the user's personal data is deleted.
 - If sole owner is deleted without transfer, the org becomes orphaned with no admin.
 - Transfer ensures continuity and compliance with shared-data governance.
@@ -160,11 +172,13 @@ Authorization: Bearer {JWT}
 **Format**: JSON (structured, portable to any system)
 
 **Portable data**:
+
 - User profile (ID, email, display name, timestamps)
 - Organization membership (org name, role, member list)
 - Analysis metadata (IDs, names, creation dates — NOT raster imagery, as that is separate)
 
 **NOT portable** (license/contractual restrictions):
+
 - Satellite imagery (licensed from providers; cannot be exported/redistributed)
 - Model outputs (derivative; export via analysis export endpoint instead)
 - Billing records (aggregated, not personal; retained for 7 years)
@@ -182,6 +196,7 @@ Authorization: Bearer {JWT}
 **What it means**: Users can ask to suspend their account without deletion.
 
 **Planned flow**:
+
 - Account restricted: login disabled, data not deleted
 - User can unrestrict anytime within 90 days
 - After 90 days, restricted account is auto-deleted
@@ -214,16 +229,19 @@ Authorization: Bearer {JWT}
 ## User Rights Workflow (Complete Journey)
 
 ### User: "I want to see my data"
+
 → Visit Account → Profile → Auto-loads from GET /api/user
 → Email, display name, org membership shown
 → User can export data as JSON
 
 ### User: "I want to change my name"
+
 → Visit Account → Profile → Edit display name → Click Save
 → PATCH /api/user/profile validates & updates
 → Real-time confirmation: "Profile updated"
 
 ### User: "I want to delete my account"
+
 → Visit Account → Account Settings → Delete Account (red button)
 → If org owner: Modal shows "Transfer ownership to:" field, requires selection
 → If org member: Modal shows "Delete account (no transfer needed)"
@@ -232,6 +250,7 @@ Authorization: Bearer {JWT}
 → Opt-in email: "Your account has been deleted. All personal data removed."
 
 ### User: "I want to delete my account, but I own an org"
+
 → Visit Account → Account Settings → Delete Account
 → Modal shows: "You own Organization XYZ. Transfer ownership to a member before deleting."
 → Form requires: Select member → Confirm
@@ -243,17 +262,20 @@ Authorization: Bearer {JWT}
 ## Data Protection Measures
 
 ### Access Control
+
 - **Authentication**: JWT (HS256) with email claim; signed with INVITE_TOKEN_SECRET
 - **Authorization**: `@require_auth` wrapper enforces user identity; users can only access/modify own data
 - **Organization gates**: Users can only access orgs they belong to (verified in service layer)
 
 ### Data Security
+
 - **Encryption at rest**: Cosmos DB encryption (Azure platform feature)
 - **Encryption in transit**: HTTPS/TLS 1.2+ for all API calls
 - **No plaintext storage**: Passwords managed by Azure Entra ID (CIAM); Canopex never stores passwords
 - **Secrets management**: INVITE_TOKEN_SECRET in Key Vault (not in code/logs)
 
 ### Audit & Compliance
+
 - **Deletion audit**: When user is deleted, service logs the deletion timestamp & trigger
 - **GDPR fields**: User records include creation timestamp for "how long have you held data?" queries
 - **Right to access logs**: GET /api/user returns all fields user can see (no hidden fields)
@@ -298,8 +320,8 @@ A: No. Billing records are retained for 7 years per EU tax law (VAT Directive 20
 
 ## Documentation References
 
-- **GDPR regulations**: https://gdpr-info.eu/
-- **User Rights in Detail**: https://gdpr-info.eu/chapters/rights-of-the-data-subject/
+- **GDPR regulations**: <https://gdpr-info.eu/>
+- **User Rights in Detail**: <https://gdpr-info.eu/chapters/rights-of-the-data-subject/>
 - **Canopex Privacy Policy**: See website footer
 - **Canopex Security Policy**: [SECURITY.md](../SECURITY.md)
 - **Data Retention Policy**: This document + [OPERATIONS_RUNBOOK.md](OPERATIONS_RUNBOOK.md)

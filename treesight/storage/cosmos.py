@@ -14,12 +14,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from azure.core import MatchConditions
 from azure.cosmos import CosmosClient
 from azure.cosmos.exceptions import (
     CosmosAccessConditionFailedError,
+    CosmosResourceExistsError,
     CosmosResourceNotFoundError,
 )
 from azure.identity import DefaultAzureCredential
@@ -88,6 +90,15 @@ def upsert_item(container_name: str, item: dict[str, Any]) -> dict[str, Any]:
     return container.upsert_item(item)
 
 
+def create_item_if_absent(container_name: str, item: dict[str, Any]) -> dict[str, Any] | None:
+    """Atomically create one item, returning None only when its id already exists."""
+    container = get_container(container_name)
+    try:
+        return container.create_item(body=item)
+    except CosmosResourceExistsError:
+        return None
+
+
 def read_item(container_name: str, item_id: str, partition_key: str) -> dict[str, Any] | None:
     """Read a single document by id and partition key. Returns None if not found."""
     container = get_container(container_name)
@@ -141,6 +152,54 @@ def read_item_with_etag(container_name: str, item_id: str, partition_key: str) -
 
 class EtagPreconditionFailedError(Exception):
     """Raised when a conditional replace fails because the etag changed."""
+
+
+class ItemMutationUnavailableError(RuntimeError):
+    """Raised when a conditional document mutation cannot access storage."""
+
+
+def update_item_with_etag(
+    container_name: str,
+    item_id: str,
+    partition_key: str,
+    transform: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    max_attempts: int = 3,
+) -> dict[str, Any] | None:
+    """Apply a pure document transform with bounded ETag/If-Match retries.
+
+    ``transform`` is reapplied to the latest document after each ETag conflict,
+    so it must not perform I/O or other side effects. Return ``None`` from the
+    callback for a confirmed no-op. Returns ``None`` if the item is missing;
+    all storage failures propagate.
+    """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least one")
+
+    last_conflict: EtagPreconditionFailedError | None = None
+    for _ in range(max_attempts):
+        try:
+            versioned_item = read_item_with_etag(container_name, item_id, partition_key)
+        except Exception as exc:
+            raise ItemMutationUnavailableError(
+                f"Unable to read {container_name}/{item_id} for conditional mutation"
+            ) from exc
+        if versioned_item is None:
+            return None
+        item, etag = versioned_item
+        updated_item = transform(item)
+        if updated_item is None:
+            return item
+        try:
+            return replace_item_with_etag(container_name, updated_item, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_conflict = exc
+        except Exception as exc:
+            raise ItemMutationUnavailableError(f"Unable to update {container_name}/{item_id} conditionally") from exc
+
+    raise EtagPreconditionFailedError(
+        f"Conditional update exhausted {max_attempts} attempts for {container_name}/{item_id}"
+    ) from last_conflict
 
 
 def replace_item_with_etag(

@@ -439,7 +439,11 @@ Local validation loop (no Azure):
 
 The authenticated API-only journey is an explicit, separate gate. The ordinary
 `make verify-local` path remains token-free and does not claim authenticated API
-evidence. `make verify-local-api` temporarily starts an isolated RS256 OIDC test
+evidence; its Cosmos probe reads `/api/user`, a user-only route, and accepts only
+a profile or the exact missing-user response. It does not call org-required
+billing routes anonymously. Authenticated browser upload is not yet demonstrated
+by this gate; local browser identities and the seeded TestCo workspace are tracked
+in #1751. `make verify-local-api` temporarily starts an isolated RS256 OIDC test
 issuer, enables `REQUIRE_AUTH=true` on the public orchestrator ingress, and runs the public
 API journey with three distinct signed identities: an owner, an authenticated
 user without an organization, and a user in a separate organization. It creates
@@ -447,8 +451,11 @@ or reuses those organizations through `/api/org`. The issuer's private key is
 generated in memory on each start, its tokens expire after 15 minutes, and the
 target starts the Event Grid relay for clean-stack uploads, using only
 `canopex-local-admission/host.json` (the admission host's system key), then
-removes the issuer and restores normal `orch`/relay configuration on exit. This
-proves local JWT discovery, signature,
+removes the issuer and restores normal `orch`/relay configuration on exit. The
+issuer includes a signed `email` claim with `email_verified: true` so local
+identity recovery follows the same contract as production CIAM. Verify the
+production access-token claim mapping before relying on email-based recovery.
+This proves local JWT discovery, signature,
 audience, authorization, and artifact behavior; it does not prove deployed CIAM
 configuration, cloud identity, or production-provider behavior.
 
@@ -467,12 +474,14 @@ submission and artifact access remain separate authenticated checks.
 After owner completion, the API-only gate re-reads the separate organization's
 history and fails if `runs` or `activeRun` contains the submitted owner run,
 regardless of the listed run status, or if its organization identity changes.
-It also probes
+it also probes
 `/api/orchestrator/{id}` and each supported journey export (`eudr-pdf`,
 `eudr-geojson`, `eudr-csv`) for all three negative controls: anonymous requests
-must return `401`; authenticated wrong-user and wrong-org requests must return
-the canonical non-disclosing JSON `404` (`{"error":"Run not found"}` for status
-and `{"error":"Pipeline not found or not complete"}` for exports), with no
+must return `401`; the authenticated org-less wrong-user must receive the exact
+JSON membership denial `403` (`{"error":"Organisation membership required"}`);
+and the authenticated wrong-org member must receive the canonical non-disclosing
+JSON `404` (`{"error":"Run not found"}` for status and
+`{"error":"Pipeline not found or not complete"}` for exports), with no
 additional response fields. Denial checks decode the raw JSON with the shared
 strict decoder, rejecting duplicate keys rather than discarding transmitted
 owner evidence. A successful owner download or a distinct history

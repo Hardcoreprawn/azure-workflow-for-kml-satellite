@@ -340,7 +340,7 @@ class TestSubmissionConcurrencyCap:
                 return_value=({}, "user-123", {"org_id": "org-123", "members": [{"user_id": "user-123"}]}),
             ),
             patch("blueprints.pipeline.submission.reserve_admission_slot", return_value=True),
-            patch("blueprints.pipeline.submission.get_user_org", return_value={"org_id": "org-123"}),
+            patch("treesight.security.orgs.get_user_org", return_value={"org_id": "org-123"}),
             patch("blueprints.pipeline.submission.reserve_run", return_value={"reserved_parcels": 1}),
             patch("treesight.storage.cosmos.cosmos_available", return_value=True),
             patch("treesight.storage.cosmos.upsert_item"),

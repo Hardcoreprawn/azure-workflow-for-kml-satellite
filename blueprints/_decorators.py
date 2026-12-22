@@ -12,14 +12,14 @@ copy-pasted into every route handler:
 Stacking order (outermost to innermost, nearest to the ``@bp.route`` line):
 
     @bp.route(...)
-    @authenticated_http_route(rate_limiter=..., max_body_bytes=...)
+    @authenticated_http_route(policy="required", rate_limiter=..., max_body_bytes=...)
     def my_handler(req, *, user_id, auth_claims):
         ...
 
 Or composable:
 
     @bp.route(...)
-    @require_auth
+    @require_auth(policy="required")
     @rate_limit(limiter)
     @validate_body_size(32_768)
     def my_handler(req, *, user_id, auth_claims):
@@ -43,7 +43,7 @@ from typing import Any
 
 import azure.functions as func
 
-from blueprints._helpers import error_response, require_auth
+from blueprints._helpers import OrgPolicy, error_response, require_auth
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def rate_limit(limiter_or_factory: Any) -> Callable:
 
     Passing the factory is preferred for module-level decoration::
 
-        @require_auth
+        @require_auth(policy="required")
         @rate_limit(get_pipeline_limiter)   # ← factory, not get_pipeline_limiter()
         def handler(req, *, user_id, auth_claims): ...
 
@@ -98,7 +98,7 @@ def validate_body_size(max_bytes: int) -> Callable:
 
     Place *inside* (below) ``@require_auth`` and optionally ``@rate_limit``::
 
-        @require_auth
+        @require_auth(policy="required")
         @rate_limit(limiter)
         @validate_body_size(32_768)
         def handler(req, *, user_id, auth_claims): ...
@@ -124,6 +124,7 @@ def validate_body_size(max_bytes: int) -> Callable:
 
 def authenticated_http_route(
     *,
+    policy: OrgPolicy,
     rate_limiter: Any = None,
     max_body_bytes: int | None = None,
 ) -> Callable:
@@ -131,17 +132,19 @@ def authenticated_http_route(
 
     Equivalent to stacking (outermost first)::
 
-        @require_auth
+        @require_auth(policy=policy)
         [@rate_limit(rate_limiter)]          # only when rate_limiter is not None
         [@validate_body_size(max_body_bytes)] # only when max_body_bytes is not None
 
     On success the handler receives ``user_id`` and ``auth_claims`` as keyword
     arguments (the same contract as ``@require_auth``).
+    ``policy`` is required and forwards the route's organization policy unchanged.
 
     Example::
 
         @bp.route(...)
         @authenticated_http_route(
+            policy="required",
             rate_limiter=get_pipeline_limiter,  # pass the factory, not get_pipeline_limiter()
             max_body_bytes=32_768,
         )
@@ -157,7 +160,7 @@ def authenticated_http_route(
             wrapped = rate_limit(rate_limiter)(wrapped)
         # require_auth handles OPTIONS/CORS + auth and deletes __wrapped__
         # to hide injected parameters from the Azure Functions worker.
-        wrapped = require_auth(wrapped)
+        wrapped = require_auth(wrapped, policy=policy)
         # Restore the original function's identity so Azure Functions can
         # resolve the route binding by function name.
         wrapped.__name__ = fn.__name__

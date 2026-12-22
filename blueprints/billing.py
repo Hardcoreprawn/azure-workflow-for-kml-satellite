@@ -58,7 +58,7 @@ def _tier_emulation_allowed(user_id: str = "") -> bool:
     return tier_emulation_allowed(user_id)
 
 
-def _billing_status_payload(user_id: str) -> dict:
+def _billing_status_payload(user_id: str, active_org: dict | None) -> dict:
     from treesight.billing.accounting import get_pool_status
     from treesight.security.billing import (
         get_effective_subscription,
@@ -68,32 +68,18 @@ def _billing_status_payload(user_id: str) -> dict:
         supported_tiers,
     )
     from treesight.security.feature_gate import GATED_PRICE_LABELS, billing_allowed
-    from treesight.security.orgs import get_user_org
 
-    try:
-        subscription = get_subscription(user_id)
-        effective = get_effective_subscription(user_id)
-        emulation = get_subscription_emulation(user_id)
-        capabilities = plan_capabilities(effective.get("tier"))
-        org = get_user_org(user_id)
-        if org:
-            pool = get_pool_status(org["org_id"])
-            runs_used = int(pool.get("reserved", 0)) + int(pool.get("completed", 0))
-            runs_remaining = int(pool.get("available", 0))
-        else:
-            runs_used = 0
-            runs_remaining = int(capabilities["run_limit"])
-    except Exception:
-        logger.exception("Storage error building billing status for user=%s", user_id)
-        subscription = {"tier": "free", "status": "none"}
-        effective = {"tier": "free", "status": "none"}
-        emulation = None
-        capabilities = plan_capabilities("free")
-        runs_used = 0
-        runs_remaining = int(capabilities["run_limit"])
+    subscription = get_subscription(user_id)
+    effective = get_effective_subscription(user_id)
+    emulation = get_subscription_emulation(user_id)
+    capabilities = plan_capabilities(effective.get("tier"))
+    if not active_org:
+        raise ValueError("Organisation membership required")
+    pool = get_pool_status(active_org["org_id"])
+    runs_used = int(pool.get("reserved", 0)) + int(pool.get("completed", 0))
+    runs_remaining = int(pool.get("available", 0))
 
     gated = not billing_allowed(user_id)
-
     payload = {
         "tier": effective.get("tier", "free"),
         "status": effective.get("status", "none"),
@@ -114,10 +100,8 @@ def _billing_status_payload(user_id: str) -> dict:
             "tiers": list(supported_tiers()),
         },
     }
-
     if gated:
         payload["price_labels"] = GATED_PRICE_LABELS
-
     return payload
 
 
@@ -129,7 +113,7 @@ def _billing_status_payload(user_id: str) -> dict:
     methods=["POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def billing_checkout(
     req: func.HttpRequest,
     *,
@@ -221,7 +205,7 @@ def billing_checkout(
 # POST /api/billing/portal  — create a Stripe Customer Portal session
 # ---------------------------------------------------------------------------
 @bp.route(route="billing/portal", methods=["POST", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
+@require_auth(policy="skip")
 def billing_portal(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     if user_id == "anonymous":
         return error_response(401, "Authentication required for billing", req=req)
@@ -501,13 +485,25 @@ def _record_user_profile(user_id: str, auth_claims: dict) -> None:
 # GET /api/billing/status  — current user's subscription status
 # ---------------------------------------------------------------------------
 @bp.route(route="billing/status", methods=["GET", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
-def billing_status(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def billing_status(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict | None = None,
+) -> func.HttpResponse:
     # Record user sign-in profile so ops can look up users by email.
     _record_user_profile(user_id, auth_claims)
 
+    try:
+        payload = _billing_status_payload(user_id, active_org)
+    except Exception:
+        logger.exception("Storage error building billing status for user=%s", user_id)
+        return error_response(503, "Billing status temporarily unavailable", req=req)
+
     return func.HttpResponse(
-        json.dumps(_billing_status_payload(user_id)),
+        json.dumps(payload),
         status_code=200,
         mimetype="application/json",
         headers=cors_headers(req),
@@ -515,8 +511,14 @@ def billing_status(req: func.HttpRequest, *, auth_claims: dict, user_id: str) ->
 
 
 @bp.route(route="billing/emulation", methods=["POST", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
-@require_auth
-def billing_emulation(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def billing_emulation(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict | None = None,
+) -> func.HttpResponse:
     if not _tier_emulation_allowed(user_id):
         if user_id == "anonymous":
             return error_response(401, "Authentication required for billing", req=req)
@@ -543,8 +545,14 @@ def billing_emulation(req: func.HttpRequest, *, auth_claims: dict, user_id: str)
     except ValueError as exc:
         return error_response(400, str(exc), req=req)
 
+    try:
+        payload = _billing_status_payload(user_id, active_org)
+    except Exception:
+        logger.exception("Storage error building billing status for user=%s", user_id)
+        return error_response(503, "Billing status temporarily unavailable", req=req)
+
     return func.HttpResponse(
-        json.dumps(_billing_status_payload(user_id)),
+        json.dumps(payload),
         status_code=200,
         mimetype="application/json",
         headers=cors_headers(req),
@@ -559,7 +567,7 @@ def billing_emulation(req: func.HttpRequest, *, auth_claims: dict, user_id: str)
     methods=["POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def billing_interest(
     req: func.HttpRequest,
     *,
@@ -589,7 +597,7 @@ def billing_interest(
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="required")
 def billing_pool_status(
     req: func.HttpRequest,
     *,
@@ -606,17 +614,7 @@ def billing_pool_status(
     try:
         org = active_org
         if not org:
-            from treesight.security.orgs import get_user_org
-
-            org = get_user_org(user_id)
-        if not org:
-            # Anonymous/no-org user has no pool.
-            return func.HttpResponse(
-                json.dumps({"error": "no_org", "pool": None}),
-                status_code=200,
-                mimetype="application/json",
-                headers=cors_headers(req),
-            )
+            return error_response(403, "Organisation membership required", req=req)
 
         org_id = org.get("org_id")
         if not isinstance(org_id, str) or not org_id:

@@ -67,6 +67,63 @@ roles alone. Before relight, verify the exposed/consented grant in the live CIAM
 registration and obtain a real delegated token; local signed tests do not certify
 that live configuration. No new permission or app registration is provisioned here.
 
+Every `require_auth` and `authenticated_http_route` call declares an explicit
+organization policy. `required` requires a verified principal and successful
+active-org resolution; lookup failures return `503` before handler execution,
+and a successful lookup with no membership returns `403`. `optional` performs
+the same strict lookup and returns `503` on failure, but lets the handler
+process a successful empty membership result. `skip` does not resolve an
+active organization. It does not weaken bearer authentication in production.
+There is no best-effort lookup mode: a failed store read is never treated as
+empty membership.
+
+Email-based identity recovery and invitation acceptance trust only the bearer
+claims `email` plus boolean `email_verified: true`. `preferred_username`, `upn`,
+and `emails` alone are not verification evidence. The CIAM access-token
+configuration must emit the verified email claim for those flows; when it does
+not, recovery is skipped and invite acceptance returns `403` rather than
+inferring verification from the token signature.
+
+| Policy | Routes | Why |
+| --- | --- | --- |
+| `required` | `PATCH /api/org`; `POST /api/org/invite`; `GET /api/org/members`; `PATCH`/`DELETE /api/org/members/{member_id}`; `GET /api/org/invites`; `PATCH /api/org/invites/{email}/revoke` | Org administration operates on membership or tenant state. |
+| `required` | `POST /api/analysis/submit`; `POST /api/upload/token`; `GET /api/upload/status/{submission_id}`; `GET /api/eudr/usage`; `GET /api/eudr/billing`; `GET /api/eudr/summary-export`; `POST /api/eudr/subscribe` | Persisted pipeline, quota reservation, EUDR evidence, usage, and subscription are org-owned. |
+| `required` | `GET /api/orchestrator/{instance_id}`; `GET /api/analysis/history`; `POST /api/analysis/notes`; `POST /api/analysis/override`; `GET /api/analysis/{id}/review`; `POST /api/analysis/{id}/parcel/{aoi_index}/review`; `GET /api/timelapse-data/{instance_id}`; `POST /api/timelapse-analysis-save`; `GET /api/timelapse-analysis-load/{instance_id}`; `GET /api/export/{id}/{fmt}` | Run history, diagnostics, annotations, saved analyses, manifests, and exports require current membership in the selected org before run-backed data access. |
+| `required` | `GET /api/billing/status`; `POST /api/billing/emulation`; `GET /api/billing/pool-status` | These responses consume org-scoped run-pool or quota data. User-only Stripe checkout/portal are `skip`. |
+| `required` | `POST /api/eudr-assessment` | EUDR screening is org-scoped business use even when the assessment is transient and no evidence is persisted; persistence does not define org scope. |
+| `optional` | `GET`/`POST /api/org` | Org discovery and setup must work after successful resolution with no existing membership; outages still return `503`. |
+| `optional` | `DELETE /api/user` | GDPR account erasure must proceed for signed-in users with no org; membership lookup outages still return `503` before deletion. |
+| `optional` | `POST /api/org/invites/{token}/accept` | A verified invitee can establish membership without already belonging to the target org; lookup outages still return `503`. |
+| `skip` | `GET /api/user`; `PATCH /api/user/profile`; `POST /api/timelapse-analysis`; `POST /api/convert-coordinates` | User profile, transient AI analysis, and coordinate conversion do not consume org state. |
+| `skip` | `GET`/`POST /api/monitoring`; `GET`/`PATCH`/`DELETE /api/monitoring/{monitor_id}`; all `GET /api/catalogue` routes | Monitors and catalogue entries are user-partitioned, not org-owned. |
+| `skip` | `POST /api/billing/checkout`; `POST /api/billing/portal`; `POST /api/billing/interest` | These user subscription/contact flows do not read org data. |
+
+The #1300 telemetry-gated `users.org_id` fallback is considered only after a
+successful empty membership query and only for a valid org document with an
+absent or empty `members` list. A populated list excluding the caller overrides
+a stale pointer; malformed member lists do not qualify. Strict lookup propagates
+membership, recovery, and legacy-pointer read failures rather than falling back.
+
+Direct `check_auth` callers must choose `org_policy` explicitly and always
+receive `(claims, user_id, active_org)`. Persisted run routes use `required`,
+so a successful empty membership lookup returns `403` before run-not-found or
+data-access handling; an organization lookup outage returns `503`, and token
+validation failures remain `401`. Run-level denial preserves each route's
+existing `403`/`404` disclosure behavior. User-scoped monitoring and catalogue
+routes use `skip` because their reads and writes are partitioned by `user_id`.
+Durable-bound routes keep auth in their handler-to-guard call path so Azure can
+resolve the Durable client binding against the route handler signature before
+the handler authorizes access.
+
+`REQUIRE_AUTH=false` permits anonymous access only on `skip` routes; `required`
+and `optional` routes still require a verified bearer token in local development.
+The browser upload flow calls `GET /api/org` before requesting an upload token.
+When that successful lookup returns `{ "org": null }`, it creates the caller's
+one-person workspace through `POST /api/org`; lookup failures never trigger
+workspace creation. Invite acceptance records the verified bearer email before
+the existing invitation-token/email match, and returns `503` if profile
+persistence is unavailable.
+
 Diagnostics require verified bearer identity, authoritative stored origin and
 current selected-org membership before Durable or telemetry reads. Anonymous
 requests return `401`; missing/denied/unknown-origin runs return the same `404`;
@@ -101,9 +158,11 @@ means the query completed successfully and found no runs.
 Run records and tickets preserve the authenticated reservation's originating
 `org_id`. History (`scope=user` and `scope=org`), parcel reviews/notes and saved
 analysis require the same selected org and current caller membership. Use the
-existing `org_id` query selector to choose an authorized workspace. Creator
-identity grants no bypass after leaving an org; unknown-origin records are
-excluded/denied. Origin filtering occurs before pagination, output and statistics.
+existing `org_id` query selector to choose an authorized workspace. An explicit
+selector that does not resolve to an authorized org returns `403` on
+`POST /api/org`; omit the selector when creating a new org. Creator identity
+grants no bypass after leaving an org; unknown-origin records are excluded/denied.
+Origin filtering occurs before pagination, output and statistics.
 
 Parcel notes and reviewer assessments are persisted on the run record and loaded
 with its evidence manifest. The evidence UI retains the draft and shows a visible

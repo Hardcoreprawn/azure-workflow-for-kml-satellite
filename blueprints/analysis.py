@@ -93,7 +93,7 @@ def _timelapse_handler(req: func.HttpRequest, context: dict) -> func.HttpRespons
     methods=["POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 @rate_limit(get_pipeline_limiter)
 @validate_body_size(_MAX_AI_BODY_BYTES)
 def timelapse_analysis(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
@@ -181,7 +181,7 @@ def _eudr_handler(req: func.HttpRequest, context: dict) -> func.HttpResponse:
     methods=["POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="required")
 @validate_body_size(_MAX_AI_BODY_BYTES)
 def eudr_assessment(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """AI-generated EUDR deforestation-free due-diligence statement.

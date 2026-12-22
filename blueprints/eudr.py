@@ -15,7 +15,14 @@ from typing import Any
 import azure.durable_functions as df
 import azure.functions as func
 
-from blueprints._helpers import check_auth, cors_headers, cors_preflight, error_response, require_auth
+from blueprints._helpers import (
+    OrgMembershipRequiredError,
+    check_auth,
+    cors_headers,
+    cors_preflight,
+    error_response,
+    require_auth,
+)
 from treesight.eudr.plots import sanitise_name, validate_plot
 from treesight.security.rate_limit import get_client_ip, get_pipeline_limiter
 
@@ -64,7 +71,7 @@ def _validate_convert_request(
         return error_response(429, "Too many requests — please wait before trying again", req=req)
 
     try:
-        check_auth(req)
+        check_auth(req, org_policy="skip")
     except ValueError as exc:
         return error_response(401, str(exc), req=req)
 
@@ -139,7 +146,7 @@ def convert_coordinates(req: func.HttpRequest) -> func.HttpResponse:
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="required")
 def eudr_usage_status(
     req: func.HttpRequest, *, auth_claims: dict, user_id: str, active_org: dict | None = None
 ) -> func.HttpResponse:
@@ -171,20 +178,20 @@ def eudr_usage_status(
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
-def eudr_billing_status(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def eudr_billing_status(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict | None = None,
+) -> func.HttpResponse:
     """GET /api/eudr/billing — EUDR billing status for the caller's org."""
     from treesight.security.eudr_billing import get_eudr_billing_status
-    from treesight.security.orgs import get_user_org
 
-    org = get_user_org(user_id)
+    org = active_org
     if not org:
-        return func.HttpResponse(
-            json.dumps(get_eudr_billing_status("", user_id=user_id)),
-            status_code=200,
-            mimetype="application/json",
-            headers=cors_headers(req),
-        )
+        return error_response(403, "Organisation membership required", req=req)
 
     status = get_eudr_billing_status(org["org_id"], user_id=user_id, org=org)
     return func.HttpResponse(
@@ -200,22 +207,26 @@ def eudr_billing_status(req: func.HttpRequest, *, auth_claims: dict, user_id: st
     methods=["POST", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
-def eudr_subscribe(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
+@require_auth(policy="required")
+def eudr_subscribe(
+    req: func.HttpRequest,
+    *,
+    auth_claims: dict,
+    user_id: str,
+    active_org: dict | None = None,
+) -> func.HttpResponse:
     """POST /api/eudr/subscribe — create Stripe Checkout for EUDR plan.
 
     Owner-only. Creates a checkout session with both the base subscription
     price and the metered usage price.
     """
-    from treesight.security.eudr_billing import is_org_owner
-    from treesight.security.orgs import get_user_org
-
-    org = get_user_org(user_id)
+    org = active_org
     if not org:
-        return error_response(404, "You do not belong to an organisation", req=req)
+        return error_response(403, "Organisation membership required", req=req)
 
     org_id = org["org_id"]
-    if not is_org_owner(org_id, user_id):
+    member = next((entry for entry in org.get("members", []) if entry.get("user_id") == user_id), None)
+    if not member or member.get("role") != "owner":
         return error_response(403, "Only organisation owners can subscribe", req=req)
 
     billing = org.get("billing", {})
@@ -312,15 +323,12 @@ async def _eudr_summary_export(
     if req.method == "OPTIONS":
         return cors_preflight(req)
 
-    try:
-        _, user_id, active_org = check_auth(req, include_active_org=True)
-    except ValueError as exc:
-        return error_response(401, str(exc), req=req)
-    except Exception:
-        return error_response(503, "Organisation lookup unavailable", req=req)
+    user_id, active_org, auth_error = _summary_export_auth_context(req)
+    if auth_error:
+        return auth_error
 
     from treesight.constants import DEFAULT_OUTPUT_CONTAINER
-    from treesight.eudr.export import build_summary_csv, summary_rows_from_manifest
+    from treesight.eudr.export import build_summary_csv
     from treesight.storage.client import BlobStorageClient
 
     run_records, history_error = _summary_history(req, user_id, active_org)
@@ -330,29 +338,7 @@ async def _eudr_summary_export(
 
     all_rows: list[dict[str, Any]] = []
     for record in run_records:
-        instance_id = record.get("instance_id") or record.get("run_id", "")
-        submitted_at = record.get("submitted_at", "")
-        if not instance_id:
-            continue
-
-        try:
-            status = await client.get_status(instance_id, show_input=False)
-            if not status or not status.output:
-                continue
-            output = status.output
-            if isinstance(output, str):
-                with contextlib.suppress(Exception):
-                    output = json.loads(output)
-            manifest_path = _resolve_manifest_path(output)
-            if not manifest_path:
-                continue
-
-            manifest = storage.download_json(DEFAULT_OUTPUT_CONTAINER, manifest_path)
-            rows = summary_rows_from_manifest(instance_id, submitted_at, manifest, record)
-            all_rows.extend(rows)
-        except Exception:
-            logger.warning("summary-export: skipping run %s due to fetch error", instance_id)
-            continue
+        all_rows.extend(await _summary_export_rows_for_run(client, storage, record, DEFAULT_OUTPUT_CONTAINER))
 
     if not all_rows:
         return error_response(404, "No completed EUDR runs found for export", req=req)
@@ -366,3 +352,48 @@ async def _eudr_summary_export(
         mimetype="text/csv",
         headers=headers,
     )
+
+
+def _summary_export_auth_context(
+    req: func.HttpRequest,
+) -> tuple[str, dict[str, Any] | None, func.HttpResponse | None]:
+    try:
+        _, user_id, active_org = check_auth(req, org_policy="required")
+    except OrgMembershipRequiredError as exc:
+        return "", None, error_response(403, str(exc), req=req)
+    except ValueError as exc:
+        return "", None, error_response(401, str(exc), req=req)
+    except Exception:
+        return "", None, error_response(503, "Organisation lookup unavailable", req=req)
+    if user_id == "anonymous":
+        return "", None, error_response(401, "Authentication required", req=req)
+    return user_id, active_org, None
+
+
+async def _summary_export_rows_for_run(
+    client: df.DurableOrchestrationClient,
+    storage: Any,
+    record: dict[str, Any],
+    output_container: str,
+) -> list[dict[str, Any]]:
+    from treesight.eudr.export import summary_rows_from_manifest
+
+    instance_id = record.get("instance_id") or record.get("run_id", "")
+    if not instance_id:
+        return []
+    try:
+        status = await client.get_status(instance_id, show_input=False)
+        if not status or not status.output:
+            return []
+        output = status.output
+        if isinstance(output, str):
+            with contextlib.suppress(Exception):
+                output = json.loads(output)
+        manifest_path = _resolve_manifest_path(output)
+        if not manifest_path:
+            return []
+        manifest = storage.download_json(output_container, manifest_path)
+        return summary_rows_from_manifest(instance_id, record.get("submitted_at", ""), manifest, record)
+    except Exception:
+        logger.warning("summary-export: skipping run %s due to fetch error", instance_id)
+        return []

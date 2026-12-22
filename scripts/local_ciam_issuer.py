@@ -77,6 +77,8 @@ def _mint_token(oid: str, email: str) -> str:
         "nbf": now - 5,
         "exp": now + 900,
         "scp": "User.Read",
+        "email": email,
+        "email_verified": True,
         "preferred_username": email,
     }
     encoded_header = _b64url(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))

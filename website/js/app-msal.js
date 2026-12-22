@@ -34,6 +34,7 @@
   var _loadAnalysisHistory = null;
   var _loadBillingStatus = null;
   var _loadEudrUsage = null;
+  var _ensureWorkspace = null;
   var _setHeroRunSummary = null;
   var _updateHistorySummary = null;
   var _renderAnalysisHistoryList = null;
@@ -96,6 +97,7 @@
     _loadAnalysisHistory = deps.loadAnalysisHistory;
     _loadBillingStatus = deps.loadBillingStatus;
     _loadEudrUsage = deps.loadEudrUsage;
+    _ensureWorkspace = deps.ensureWorkspace;
     _setHeroRunSummary = deps.setHeroRunSummary;
     _updateHistorySummary = deps.updateHistorySummary;
     _renderAnalysisHistoryList = deps.renderAnalysisHistoryList;
@@ -252,9 +254,21 @@
       if (_renderAnalysisHistoryList) _renderAnalysisHistoryList();
     }
 
-    apiReady.then(function () { if (_loadBillingStatus) _loadBillingStatus(); });
-    apiReady.then(function () { if (_loadEudrUsage) _loadEudrUsage(); });
-    apiReady.then(function () { if (_loadAnalysisHistory) _loadAnalysisHistory(); });
+    apiReady.then(function () {
+      if (typeof _ensureWorkspace !== 'function') {
+        throw new Error('Workspace setup is unavailable.');
+      }
+      return _ensureWorkspace();
+    }).then(function () {
+      if (_loadBillingStatus) _loadBillingStatus();
+      if (_loadEudrUsage) _loadEudrUsage();
+      if (_loadAnalysisHistory) _loadAnalysisHistory();
+    }).catch(function (error) {
+      console.warn('[CanopexAuth] Workspace setup before usage loading failed:', error);
+      if (elements.accountNote) {
+        elements.accountNote.textContent = 'Your workspace could not be prepared. Please try again before starting an analysis.';
+      }
+    });
   }
 
   function renderSignedOutUI(elements) {

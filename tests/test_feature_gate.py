@@ -2,6 +2,8 @@
 
 from unittest.mock import patch
 
+import pytest
+
 from tests.conftest import encode_test_principal
 
 
@@ -67,6 +69,7 @@ class TestGatedPriceLabels:
         assert GATED_PRICE_LABELS["enterprise"] == "Price on Enquiry"
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestBillingStatusGating:
     """Integration test: billing status payload includes gating info."""
 
@@ -91,7 +94,17 @@ class TestBillingStatusGating:
             },
             body=b"",
         )
-        resp = billing_status(req)
+        with (
+            patch(
+                "blueprints._helpers._resolve_active_org",
+                return_value={"org_id": "test-org"},
+            ),
+            patch(
+                "treesight.billing.accounting.get_pool_status",
+                return_value={"reserved": 0, "completed": 0, "available": 3},
+            ),
+        ):
+            resp = billing_status(req)
         data = json.loads(resp.get_body())
         assert data["billing_gated"] is True
         assert "price_labels" in data
@@ -120,12 +133,23 @@ class TestBillingStatusGating:
             },
             body=b"",
         )
-        resp = billing_status(req)
+        with (
+            patch(
+                "blueprints._helpers._resolve_active_org",
+                return_value={"org_id": "test-org"},
+            ),
+            patch(
+                "treesight.billing.accounting.get_pool_status",
+                return_value={"reserved": 0, "completed": 0, "available": 3},
+            ),
+        ):
+            resp = billing_status(req)
         data = json.loads(resp.get_body())
         assert data["billing_gated"] is False
         assert "price_labels" not in data
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestCheckoutGating:
     """Checkout endpoint rejects gated users."""
 
@@ -184,6 +208,7 @@ class TestCheckoutGating:
         assert resp.status_code != 403
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestPortalGating:
     """Portal endpoint rejects gated users."""
 
@@ -209,6 +234,7 @@ class TestPortalGating:
         assert resp.status_code == 403
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestBillingInterest:
     """POST /api/billing/interest stores a contact submission."""
 

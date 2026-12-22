@@ -13,6 +13,7 @@ import logging
 import azure.functions as func
 
 from blueprints._helpers import cors_headers, error_response, require_auth
+from treesight.security.orgs import OrganizationMembershipLookupError
 
 logger = logging.getLogger(__name__)
 
@@ -27,15 +28,15 @@ bp = func.Blueprint()
     methods=["GET", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def get_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Get current user profile."""
     del auth_claims  # unused
 
     try:
-        from treesight.security.users import get_user
+        from treesight.security.users import get_user_strict
 
-        user = get_user(user_id)
+        user = get_user_strict(user_id)
         if not user:
             return error_response(404, "User not found", req=req)
         safe_user = {k: v for k, v in user.items() if not k.startswith("_")}
@@ -44,12 +45,11 @@ def get_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: s
             status_code=200,
             headers={**cors_headers(req), "Content-Type": "application/json"},
         )
-    except RuntimeError as e:
-        if "not available" in str(e).lower():
-            return error_response(503, "Cosmos DB is not available", req=req)
-        logger.error("Unexpected error fetching profile: %s", e, exc_info=True)
-        return error_response(500, "Internal server error", req=req)
     except Exception as e:
+        from treesight.security.users import UserStoreUnavailableError
+
+        if isinstance(e, UserStoreUnavailableError):
+            return error_response(503, "Cosmos DB is not available", req=req)
         logger.error("Unexpected error fetching profile: %s", e, exc_info=True)
         return error_response(500, "Internal server error", req=req)
 
@@ -62,7 +62,7 @@ def get_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: s
     methods=["PATCH", "OPTIONS"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="skip")
 def update_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Update user profile (display name)."""
     del auth_claims  # unused
@@ -114,7 +114,7 @@ def update_profile_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id
     methods=["DELETE"],
     auth_level=func.AuthLevel.ANONYMOUS,
 )
-@require_auth
+@require_auth(policy="optional")
 def delete_account_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id: str) -> func.HttpResponse:
     """Delete user account (GDPR-compliant cascading deletion).
 
@@ -140,6 +140,8 @@ def delete_account_endpoint(req: func.HttpRequest, *, auth_claims: dict, user_id
         )
     except ValueError as e:
         return error_response(400, str(e), req=req)
+    except OrganizationMembershipLookupError:
+        return error_response(503, "Organization membership lookup unavailable", req=req)
     except RuntimeError as e:
         if "not available" in str(e).lower():
             return error_response(503, "Cosmos DB is not available", req=req)

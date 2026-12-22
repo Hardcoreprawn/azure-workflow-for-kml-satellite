@@ -405,7 +405,12 @@ class TestEudrConstant:
 class TestEudrAssessmentEndpoint:
     """Test the EUDR assessment endpoint request/response structure."""
 
-    def _make_request(self, body: dict, method: str = "POST"):
+    @pytest.fixture(autouse=True)
+    def _authenticated_org(self, monkeypatch):
+        monkeypatch.setattr("blueprints._helpers.verify_bearer_token", lambda token: {"tid": "tenant", "oid": "user"})
+        monkeypatch.setattr("blueprints._helpers._resolve_active_org", lambda *args, **kwargs: {"org_id": "org"})
+
+    def _make_request(self, body: dict, method: str = "POST", headers: dict | None = None):
         """Create a mock Azure Functions HttpRequest."""
         import azure.functions as func
 
@@ -413,7 +418,7 @@ class TestEudrAssessmentEndpoint:
         return func.HttpRequest(
             method=method,
             url="/api/eudr-assessment",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": "Bearer valid.jwt.token", **(headers or {})},
             body=body_bytes,
         )
 
@@ -446,6 +451,26 @@ class TestEudrAssessmentEndpoint:
         )
         resp = eudr_assessment(req)
         assert resp.status_code == 400
+
+    def test_no_org_is_denied_before_assessment_generation(self):
+        from unittest.mock import patch
+
+        from blueprints.analysis import eudr_assessment
+
+        req = self._make_request(
+            {"context": {"ndvi_timeseries": [{"date": "2021-06-01", "mean": 0.5}]}},
+            headers={"Authorization": "Bearer valid.jwt.token"},
+        )
+        with (
+            patch("blueprints._helpers.verify_bearer_token", return_value={"tid": "tenant", "oid": "user"}),
+            patch("blueprints._helpers._resolve_active_org", return_value=None),
+            patch("blueprints.analysis.build_eudr_prompt", return_value=("prompt", [], [])),
+            patch("blueprints.analysis.generate_analysis", return_value={}) as generate_analysis,
+        ):
+            response = eudr_assessment(req)
+
+        assert response.status_code == 403
+        generate_analysis.assert_not_called()
 
     def test_options_returns_204(self):
         import azure.functions as func

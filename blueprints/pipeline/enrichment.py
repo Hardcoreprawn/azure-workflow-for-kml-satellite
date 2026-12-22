@@ -12,6 +12,7 @@ import azure.durable_functions as df
 import azure.functions as func
 
 from blueprints._helpers import (
+    auth_error_response,
     check_auth,
     cors_headers,
     cors_preflight,
@@ -97,9 +98,9 @@ def timelapse_analysis_save(req: func.HttpRequest) -> func.HttpResponse:
         return cors_preflight(req)
 
     try:
-        _claims, user_id, active_org = check_auth(req, include_active_org=True)
+        _claims, user_id, active_org = check_auth(req, org_policy="required")
     except ValueError as exc:
-        return error_response(401, str(exc), req=req)
+        return auth_error_response(req, exc)
     except Exception:
         return error_response(503, "Organisation lookup unavailable", req=req)
 
@@ -161,9 +162,9 @@ def timelapse_analysis_save(req: func.HttpRequest) -> func.HttpResponse:
 def timelapse_analysis_load(req: func.HttpRequest) -> func.HttpResponse:
     """GET /api/timelapse-analysis-load/{instance_id} — retrieve saved analysis."""
     try:
-        _claims, user_id, active_org = check_auth(req, include_active_org=True)
+        _claims, user_id, active_org = check_auth(req, org_policy="required")
     except ValueError as exc:
-        return error_response(401, str(exc), req=req)
+        return auth_error_response(req, exc)
     except Exception:
         return error_response(503, "Organisation lookup unavailable", req=req)
 

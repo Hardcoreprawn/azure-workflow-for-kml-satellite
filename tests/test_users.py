@@ -29,14 +29,11 @@ class TestRecordUserSignIn:
             ca.assert_not_called()
 
     def test_skips_when_cosmos_unavailable(self):
-        with (
-            patch("treesight.storage.cosmos.cosmos_available", return_value=False),
-            patch("treesight.storage.cosmos.upsert_item") as upsert,
-        ):
+        with patch("treesight.storage.cosmos.cosmos_available", return_value=False):
             from treesight.security.users import record_user_sign_in
 
-            record_user_sign_in("u1", email="a@b.com")
-            upsert.assert_not_called()
+            with pytest.raises(RuntimeError, match="Cosmos DB is not available"):
+                record_user_sign_in("u1", email="a@b.com")
 
     def test_creates_new_user_record(self):
         with (
@@ -78,15 +75,15 @@ class TestRecordUserSignIn:
             assert doc["quota"] == {"used": 3, "runs": []}
             assert doc["email"] == "new@b.com"
 
-    def test_tolerates_cosmos_error(self):
+    def test_propagates_cosmos_error(self):
         with (
             patch("treesight.storage.cosmos.cosmos_available", return_value=True),
             patch("treesight.storage.cosmos.read_item", side_effect=RuntimeError("boom")),
         ):
             from treesight.security.users import record_user_sign_in
 
-            # Should not raise
-            record_user_sign_in("u1", email="a@b.com")
+            with pytest.raises(RuntimeError, match="boom"):
+                record_user_sign_in("u1", email="a@b.com")
 
 
 class TestIsBillingAllowed:
@@ -769,8 +766,22 @@ def _make_account_req(
     )
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestAccountProfileEndpoint:
     """Tests for PATCH /api/user/profile"""
+
+    def test_profile_probe_returns_503_on_cosmos_failure(self):
+        from treesight.security.users import UserStoreUnavailableError
+
+        with patch(
+            "treesight.security.users.get_user_strict",
+            side_effect=UserStoreUnavailableError("User profile store unavailable"),
+        ):
+            from blueprints.account import get_profile_endpoint
+
+            response = get_profile_endpoint(_make_account_req(method="GET", url="/api/user"))
+
+        assert response.status_code == 503
 
     def test_requires_auth(self, monkeypatch):
         monkeypatch.setenv("REQUIRE_AUTH", "true")
@@ -867,6 +878,7 @@ class TestAccountProfileEndpoint:
                     assert resp.status_code == 503
 
 
+@pytest.mark.usefixtures("empty_org_storage")
 class TestAccountDeleteEndpoint:
     """Tests for DELETE /api/user"""
 
