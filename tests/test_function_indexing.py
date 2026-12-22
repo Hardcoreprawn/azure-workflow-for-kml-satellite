@@ -28,7 +28,7 @@ BLUEPRINT_MODULES = sorted(BLUEPRINTS_DIR.glob("*.py"))
 
 @pytest.fixture(
     scope="module",
-    params=[("function_app", "full", 27), ("function_app_orch", "orchestrator", 56)],
+    params=[("function_app", "full", 27), ("function_app_orch", "orchestrator", 55)],
     ids=["worker", "admission"],
 )
 def indexed_functions(request: pytest.FixtureRequest) -> tuple[list[dict[str, object]], int]:

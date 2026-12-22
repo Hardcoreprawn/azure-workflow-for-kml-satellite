@@ -58,7 +58,7 @@
       <a href="/eudr/" class="btn btn-primary" data-track="hero_try_free">Try It Free</a>
       <a href="#sample-report" class="btn btn-secondary" data-track="hero_sample_report">See a Sample Report</a>
     </div>
-    <p class="hero-note">2 free parcel assessments. No credit card required.</p>
+    <p class="hero-note">Free pilot · no charges or invoices.</p>
   </div>
 </header>
 
@@ -211,52 +211,24 @@
 <!-- Pricing -->
 <section id="pricing">
   <div class="container">
-    <div class="section-label">Pricing</div>
-    <h2>Simple, Transparent Pricing</h2>
-    <p class="section-intro">Start with 2 free assessments. Upgrade when you need more. Prices exclude VAT.</p>
+    <div class="section-label">Free Pilot</div>
+    <h2>Validate EUDR Evidence Before Billing Starts</h2>
+    <p class="section-intro">Assess parcels at no charge during the pilot. Your organisation's monthly quota still applies; shadow estimates do not create an invoice.</p>
     <div class="pricing-grid">
-      <div class="pricing-card" data-tier="trial">
-        <div class="tier-name">Free Trial</div>
-        <div class="tier-price">&pound;0</div>
-        <div class="tier-desc">Try before you commit</div>
+      <div class="pricing-card featured" data-tier="pilot">
+        <div class="tier-name">EUDR Pilot</div>
+        <div class="tier-price">&pound;0 <span>during pilot</span></div>
+        <div class="tier-desc">No payment method, subscription, or invoice</div>
         <ul>
-          <li>2 parcel assessments</li>
+          <li>Monthly organisation quota</li>
           <li>Full evidence + PDF report</li>
-          <li>All data sources included</li>
-          <li>No credit card required</li>
+          <li>Shadow estimates for proposed pricing</li>
+          <li>No charges during pilot</li>
         </ul>
-        <a href="/eudr/" class="btn btn-primary" data-track="mid_try_free">Try It Free</a>
-      </div>
-      <div class="pricing-card featured" data-tier="pro">
-        <div class="tier-name">EUDR Pro</div>
-        <div class="tier-price">&pound;49 <span>/month</span></div>
-        <div class="tier-desc">For compliance teams and importers</div>
-        <ul>
-          <li>10 parcel assessments included</li>
-          <li>&pound;3/parcel overage</li>
-          <li>Volume: 100+ parcels &pound;2.50, 500+ &pound;1.80</li>
-          <li>Unlimited team members</li>
-          <li>Audit-grade PDF reports</li>
-          <li>Priority support</li>
-        </ul>
-        <button class="btn btn-primary" id="btn-subscribe" data-track="pricing_subscribe">Subscribe</button>
-      </div>
-      <div class="pricing-card" data-tier="enterprise">
-        <div class="tier-name">Enterprise</div>
-        <div class="tier-price">Custom</div>
-        <div class="tier-desc">For large operators and commodity traders</div>
-        <ul>
-          <li>1,000+ parcels/month</li>
-          <li>Annual commitment (20% discount)</li>
-          <li>SSO / SAML integration</li>
-          <li>Dedicated account manager</li>
-          <li>Custom integrations &amp; API</li>
-          <li>SLA &amp; audit logs</li>
-        </ul>
-        <a href="mailto:hello@canopex.io?subject=Enterprise%20enquiry" class="btn btn-secondary" data-track="pricing_contact_us">Contact Us</a>
+        <a href="/eudr/" class="btn btn-primary" data-track="mid_try_free">Start Pilot</a>
       </div>
     </div>
-    <p class="pricing-note">All plans include Sentinel-2, WorldCover, FIRMS, and weather data via Microsoft Planetary Computer at no extra cost. VAT calculated at checkout. Volume discounts available for 100+ parcels. You can cancel any time. 14-day cancellation right applies under UK Consumer Contracts Regulations 2013.</p>
+    <p class="pricing-note">The shadow estimate uses the proposed £49 monthly base, 10 included parcels, and graduated overage rates. It is for validation only and is not billed.</p>
   </div>
 </section>
 
@@ -268,7 +240,7 @@
     <div id="faq-list">
       <div class="faq-item"><div class="faq-q">Does this meet EUDR evidence requirements?</div><div class="faq-a">Canopex provides satellite-based supporting evidence for EUDR due diligence under Regulation 2023/1115. It produces timestamped, multi-source vegetation analysis with audit-grade reports. However, it does not constitute a complete due-diligence assessment — operators remain responsible for supply-chain traceability, in-country verification, and declaration submission.</div></div>
       <div class="faq-item"><div class="faq-q">What satellite data do you use?</div><div class="faq-a">Sentinel-2 L2A (10 m, global, 5-day revisit) for NDVI vegetation analysis, ESA WorldCover (10 m, 2020/21) for baseline land cover, NASA FIRMS for fire hotspots, and Open-Meteo for weather context. All data is accessed via Microsoft Planetary Computer. See our <a href="/docs/eudr-methodology.html">full methodology</a>.</div></div>
-      <div class="faq-item"><div class="faq-q">How many parcels can I assess?</div><div class="faq-a">Free trial includes 2 parcel assessments with no expiry. EUDR Pro includes 10 parcels/month with additional parcels at £3 each (volume discounts from 100+ parcels). Enterprise plans support 1,000+ parcels/month with annual commitment pricing.</div></div>
+      <div class="faq-item"><div class="faq-q">How many parcels can I assess?</div><div class="faq-a">The free pilot uses your organisation's monthly quota. The app shows shadow estimates against the proposed tariff, but no payment is collected and no invoice is issued during the pilot.</div></div>
       <div class="faq-item"><div class="faq-q">What format is the report?</div><div class="faq-a">Each assessment produces a structured evidence package: an interactive dashboard with NDVI time series and map overlays, plus a downloadable PDF report with deforestation-free determination, confidence level, supporting evidence, data provenance, and methodology reference. GeoJSON and CSV exports are also available.</div></div>
       <div class="faq-item"><div class="faq-q">How long does an assessment take?</div><div class="faq-a">Most single-parcel assessments complete in under 5 minutes. Processing time depends on parcel size and cloud-cover history. Batch assessments run in parallel — 50 parcels typically complete within 15 minutes.</div></div>
       <div class="faq-item"><div class="faq-q">What is the EUDR cutoff date?</div><div class="faq-a">The EU Deforestation Regulation uses 31 December 2020 as the cutoff date. Canopex analyses vegetation from January 2021 onwards, comparing seasonal NDVI against this baseline to detect any post-2020 deforestation.</div></div>

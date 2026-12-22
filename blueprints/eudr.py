@@ -9,7 +9,6 @@ import contextlib
 import json
 import logging
 import math
-import os
 from typing import Any
 
 import azure.durable_functions as df
@@ -196,92 +195,6 @@ def eudr_billing_status(
     status = get_eudr_billing_status(org["org_id"], user_id=user_id, org=org)
     return func.HttpResponse(
         json.dumps(status),
-        status_code=200,
-        mimetype="application/json",
-        headers=cors_headers(req),
-    )
-
-
-@bp.route(
-    route="eudr/subscribe",
-    methods=["POST", "OPTIONS"],
-    auth_level=func.AuthLevel.ANONYMOUS,
-)
-@require_auth(policy="required")
-def eudr_subscribe(
-    req: func.HttpRequest,
-    *,
-    auth_claims: dict,
-    user_id: str,
-    active_org: dict | None = None,
-) -> func.HttpResponse:
-    """POST /api/eudr/subscribe — create Stripe Checkout for EUDR plan.
-
-    Owner-only. Creates a checkout session with both the base subscription
-    price and the metered usage price.
-    """
-    org = active_org
-    if not org:
-        return error_response(403, "Organisation membership required", req=req)
-
-    org_id = org["org_id"]
-    member = next((entry for entry in org.get("members", []) if entry.get("user_id") == user_id), None)
-    if not member or member.get("role") != "owner":
-        return error_response(403, "Only organisation owners can subscribe", req=req)
-
-    billing = org.get("billing", {})
-    if billing.get("eudr_status") == "active":
-        return error_response(409, "Organisation already has an active EUDR subscription", req=req)
-
-    from treesight.config import STRIPE_API_KEY, STRIPE_WEBHOOK_SECRET
-    from treesight.constants import DEFAULT_CURRENCY, SUPPORTED_CURRENCIES
-    from treesight.eudr.stripe_checkout import resolve_eudr_prices
-
-    if not STRIPE_API_KEY or not STRIPE_WEBHOOK_SECRET:
-        return error_response(503, "Billing not configured", req=req)
-
-    currency = req.params.get("currency", "").upper()
-    if not currency and req.get_body():
-        with contextlib.suppress(ValueError, UnicodeDecodeError):
-            body = json.loads(req.get_body())
-            currency = body.get("currency", "").upper() if isinstance(body, dict) else ""
-    if currency not in SUPPORTED_CURRENCIES:
-        currency = DEFAULT_CURRENCY
-
-    base_price, metered_price = resolve_eudr_prices(currency)
-    if not base_price or not metered_price:
-        return error_response(503, f"EUDR pricing not configured for {currency}", req=req)
-
-    import stripe
-
-    stripe.api_key = STRIPE_API_KEY
-
-    from blueprints._helpers import _cors_origin
-
-    origin = _cors_origin(req) or os.environ.get("PRIMARY_SITE_URL", "")
-    if not origin:
-        return error_response(503, "Site URL not configured", req=req)
-
-    from treesight.eudr.stripe_checkout import build_eudr_checkout_kwargs
-
-    checkout_kwargs = build_eudr_checkout_kwargs(
-        user_id=user_id,
-        org_id=org_id,
-        base_price=base_price,
-        metered_price=metered_price,
-        origin=origin,
-        currency=currency,
-    )
-
-    try:
-        session = stripe.checkout.Session.create(**checkout_kwargs)
-    except stripe.StripeError as exc:
-        logger.exception("EUDR Stripe checkout session creation failed")
-        msg = getattr(exc, "user_message", None) or "unknown"
-        return error_response(502, f"Payment provider error: {msg}", req=req)
-
-    return func.HttpResponse(
-        json.dumps({"checkout_url": session.url}),
         status_code=200,
         mimetype="application/json",
         headers=cors_headers(req),

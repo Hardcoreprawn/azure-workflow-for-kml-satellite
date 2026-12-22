@@ -192,7 +192,7 @@ it?
 | ------ | ------ |
 | **Job** | "I need to know what this costs, manage my subscription, understand per-parcel billing, and get invoices for my finance team." |
 | **Current state** | N/A — this is SaaS-specific. |
-| **Canopex today** | ✅ 2 free trial parcels (no card required). ✅ £49/month base subscription. ✅ £3/parcel metered overage (graduated: 100+ £2.50, 500+ £1.80). ✅ Stripe Checkout for subscription. ✅ Stripe Customer Portal for billing management. ✅ Entitlement check before pipeline runs. ✅ Billing status endpoint. |
+| **Canopex today** | ✅ Free EUDR pilot with org-pool monthly quotas. ✅ Local shadow estimate for the proposed £49 base + graduated parcel overage. ✅ No payment method, subscription, invoice, or collection during the pilot. |
 | **Gap 1** | 🟡 **No cost estimator in the UI.** Before running an assessment with 50 parcels, the officer should see "This will use 50 parcel credits, estimated cost: £X." The preflight panel shows parcel count but not cost. |
 | **Gap 2** | 🟡 **No usage dashboard.** "How many parcels have I assessed this month? What's my bill so far? Am I approaching a volume tier break?" |
 | **Gap 3** | 🟢 **No annual billing option.** Enterprise customers prefer annual contracts with upfront payment for budget certainty. |
@@ -217,7 +217,7 @@ Trigger: "EUDR deadline is approaching. My boss says we need a tool."
    → Signs in (Entra External ID / CIAM bearer authentication)
    → Sees first-run experience with checklist
    → Reads methodology page (linked from first-run)
-   → Has 2 free trial parcels
+   → Has free pilot access within the organisation's monthly parcel quota; shadow price estimates are not charged
 
 3. TEST WITH KNOWN DATA
    → Has a KML from Google Earth with 3 test plots
@@ -233,16 +233,16 @@ Trigger: "EUDR deadline is approaching. My boss says we need a tool."
    → Downloads EUDR PDF → shows to legal team / boss
 
 5. DECIDE
-   → "This is faster and cheaper than a consultant"
-   → Subscribes: £49/month (owner does this)
-   → Invites 2 team members to the org
+   → Validates evidence quality and parcel workflow with the team
+   → Reviews the shadow estimate; no payment or invoice is created during the pilot
+   → Shares feedback on quota, tariff assumptions, and corporate invoicing needs
 
-   EXIT CRITERIA: Trial → paid conversion
+   EXIT CRITERIA: Repeatable assessment workflow and validated pricing assumptions
 
    ⚠ RISK POINTS:
    - Step 3: general supplier files still need mapping/validation
    - Step 4: verify saved notes/reviews and investigation quality
-   - Step 5: no cost preview before committing
+   - Step 5: no paid subscription or invoice workflow is available in the pilot
 ```
 
 ### Journey B — Ongoing Compliance Manager (200+ parcels)

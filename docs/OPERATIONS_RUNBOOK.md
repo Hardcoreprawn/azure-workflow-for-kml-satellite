@@ -437,6 +437,23 @@ Local validation loop (no Azure):
 2. `make test` for the suite; `make smoke` for host health.
 3. Exercise the pipeline end-to-end against Azurite with `make test-upload`.
 
+#### EUDR free pilot billing
+
+The EUDR pilot does not call Stripe or Metronome. Org reservations and completed
+parcel usage remain in the org usage record; the UI's graduated overage amount
+is shadow-only and must never be treated as a receivable, invoice, or collection
+request. The existing org monthly quota still gates submissions. Test the
+status and estimate contract with:
+
+```sh
+uv run pytest tests/test_eudr_billing.py tests/test_billing_accounting.py tests/test_eudr_billing_endpoints.py -q
+node --test tests/js/eudr-usage.test.js
+```
+
+A paid EUDR path requires
+a separate owner-approved provider decision, sandbox proof, invoice/access
+policy, and release review. Production deployment remains paused.
+
 The authenticated API-only journey is an explicit, separate gate. The ordinary
 `make verify-local` path remains token-free and does not claim authenticated API
 evidence; its Cosmos probe reads `/api/user`, a user-only route, and accepts only

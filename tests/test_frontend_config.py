@@ -974,21 +974,18 @@ class TestQuotaExhaustedBackendSignal:
 class TestBillingEmulationUi:
     def test_billing_module_defines_fallback_emulation_tiers(self, app_billing_js):
         """Plan emulation selector should remain usable if API omits emulation.tiers."""
-        expected = "['demo', 'free', 'starter', 'pro', 'team', 'enterprise', 'eudr_pro']"
+        expected = "['demo', 'free', 'starter', 'pro', 'team', 'enterprise']"
         assert expected in app_billing_js, "app-billing.js must define a fallback tier list for plan emulation"
-
-    def test_billing_module_formats_eudr_pro_label(self, app_billing_js):
-        """Emulation selector should render eudr_pro with a readable label."""
-        assert "if (tier === 'eudr_pro') return 'EUDR Pro';" in app_billing_js, (
-            "app-billing.js must render eudr_pro as EUDR Pro in plan emulation options"
-        )
 
 
 class TestEudrUsageConsistency:
     def test_eudr_usage_labels_include_scope(self, eudr_index_html):
         """EUDR usage card labels should explicitly communicate metric scope."""
-        assert "Included parcels (current billing period)" in eudr_index_html, (
-            "eudr/index.html must label included parcels as current billing period"
+        assert "Organisation quota used" in eudr_index_html, (
+            "eudr/index.html must label org-pool quota usage separately from tariff inclusion"
+        )
+        assert "Shadow overage (not charged)" in eudr_index_html, (
+            "eudr/index.html must label the EUDR overage as a non-chargeable estimate"
         )
         assert "Last 6 months (org run history)" in eudr_index_html, (
             "eudr/index.html must label history as org run history"
@@ -998,29 +995,6 @@ class TestEudrUsageConsistency:
         """Legacy inline billing script must not wait for window.apiFetch anymore."""
         assert "window.apiFetch" not in eudr_index_html, (
             "eudr/index.html should use CanopexApiClient directly, not window.apiFetch"
-        )
-
-    def test_eudr_subscription_modal_logic_loaded_from_external_script(self, eudr_index_html):
-        """EUDR page must load subscription modal logic via external JS (CSP-safe)."""
-        assert "/js/app-eudr-subscribe-modal.js" in eudr_index_html, (
-            "eudr/index.html must load app-eudr-subscribe-modal.js instead of inline script"
-        )
-        modal_js = WEBSITE / "js" / "app-eudr-subscribe-modal.js"
-        assert modal_js.is_file(), (
-            "app-eudr-subscribe-modal.js must exist on disk so the referenced script "
-            "does not 404 and break the subscribe modal"
-        )
-        assert "window.showEudrSubscribeModal" in modal_js.read_text(), (
-            "app-eudr-subscribe-modal.js must expose window.showEudrSubscribeModal "
-            "for the app shell to call on entitlement failure"
-        )
-
-    def test_eudr_subscribe_modal_binds_auth_token_getter(self):
-        """Subscribe modal API client must use CanopexAuth token getter for signed-in users."""
-        modal_js = (WEBSITE / "js" / "app-eudr-subscribe-modal.js").read_text()
-        assert "client.setGetToken(authModule.getToken);" in modal_js, (
-            "app-eudr-subscribe-modal.js must bind CanopexAuth.getToken on the modal API "
-            "client before posting /api/eudr/subscribe"
         )
 
     def test_app_eudr_updates_hero_parcels_and_unavailable_state(self, app_eudr_js):

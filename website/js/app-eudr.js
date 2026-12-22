@@ -23,34 +23,29 @@
     _getApiReady = deps.getApiReady || _getApiReady;
     _getAccount  = deps.getAccount  || _getAccount;
     // Keep backward compatibility for existing consumers (e.g. cost estimate).
-    window.eudrBillingData = function () { return _billingSnapshot; };
+    window.eudrBillingData = function () {
+      return _billingSnapshot && _billingSnapshot.usage_verified ? _billingSnapshot : null;
+    };
   }
 
-  function setHeroParcels(periodUsed, included, overage, billing) {
+  function setHeroParcels(quotaUsed, quotaAllowance, periodUsed, overage, billing) {
     var labelEl = document.getElementById('eudr-parcels-label');
     var parcelsEl = document.getElementById('eudr-parcels-used');
     var parcelsNoteEl = document.getElementById('eudr-parcels-note');
     if (!parcelsEl || !parcelsNoteEl) return;
 
-    // Free / unsubscribed: show lifetime free assessments, not the monthly billing counter.
-    // The monthly counter is always 0 for non-subscribers and the "10 included" quota
-    // only applies to Pro — showing "0 / 10" to a free user implies they have no parcels.
-    if (billing && !billing.subscribed) {
-      var remaining = billing.trial_remaining != null ? billing.trial_remaining : 0;
-      if (labelEl) labelEl.textContent = 'Free reports';
-      parcelsEl.textContent = remaining + ' left';
-      parcelsNoteEl.textContent = remaining > 0
-        ? 'Try ' + remaining + ' more EUDR report' + (remaining !== 1 ? 's' : '') + ' free — no card needed'
-        : 'Free reports used — subscribe to run more';
+    if (!billing || billing.billing_mode !== 'free_pilot') {
+      if (labelEl) labelEl.textContent = 'Pilot usage';
+      parcelsEl.textContent = '—';
+      parcelsNoteEl.textContent = 'Billing status unavailable';
       return;
     }
 
-    // Subscribed: show monthly parcel billing usage.
-    if (labelEl) labelEl.textContent = 'Parcels this month';
-    parcelsEl.textContent = periodUsed + ' / ' + included;
+    if (labelEl) labelEl.textContent = 'Org quota used';
+    parcelsEl.textContent = quotaUsed + ' / ' + quotaAllowance;
     parcelsNoteEl.textContent = overage > 0
-      ? overage + ' overage parcel' + (overage !== 1 ? 's' : '') + ' this billing period'
-      : 'EUDR parcels assessed this billing period';
+      ? periodUsed + ' EUDR parcels · ' + overage + ' shadow-priced · no charge during pilot'
+      : periodUsed + ' EUDR parcels · no charge during pilot';
   }
 
   function setUsageUnavailable() {
@@ -61,6 +56,7 @@
     var historyListEl = document.getElementById('app-eudr-usage-history-list');
     var parcelsEl = document.getElementById('eudr-parcels-used');
     var parcelsNoteEl = document.getElementById('eudr-parcels-note');
+    var planNoteEl = document.getElementById('app-hero-plan-note');
 
     if (includedEl) includedEl.textContent = '—';
     if (overageEl) overageEl.textContent = '—';
@@ -69,16 +65,15 @@
     if (historyListEl) historyListEl.textContent = 'Usage unavailable right now.';
     if (parcelsEl) parcelsEl.textContent = '—';
     if (parcelsNoteEl) parcelsNoteEl.textContent = 'Usage unavailable right now.';
+    if (planNoteEl) planNoteEl.textContent = 'Billing status unavailable';
   }
 
   async function refreshBillingSnapshot() {
+    _billingSnapshot = null;
     try {
       var billingRes = await _apiFetch('/api/eudr/billing');
       if (!billingRes.ok) return;
       _billingSnapshot = await billingRes.json();
-      if (typeof window.setEudrBillingData === 'function') {
-        window.setEudrBillingData(_billingSnapshot);
-      }
     } catch (_err) {
       // Billing snapshot is best-effort and should not block usage rendering.
     }
@@ -100,34 +95,45 @@
     if (!includedEl) return; // card not present in this build
 
     try {
-      // Billing snapshot must come first — it determines free vs subscribed display.
+      // Billing snapshot confirms that this org is in the no-charge pilot.
       await refreshBillingSnapshot();
-
-      // Overlay the generic Plan note with EUDR-specific trial context.
-      var planNoteEl = document.getElementById('app-hero-plan-note');
-      if (planNoteEl && _billingSnapshot && !_billingSnapshot.subscribed) {
-        var trialLeft = _billingSnapshot.trial_remaining != null ? _billingSnapshot.trial_remaining : 0;
-        planNoteEl.textContent = trialLeft > 0
-          ? trialLeft + ' free report' + (trialLeft !== 1 ? 's' : '') + ' left — no card needed'
-          : 'Free reports used — subscribe to run more.';
-      }
 
       var res = await _apiFetch('/api/eudr/usage');
       if (!res.ok) {
+        _billingSnapshot = null;
         setUsageUnavailable();
         return;
       }
       var data = await res.json();
       var cur = data.current || {};
+      var isNoChargePilot = Boolean(
+        _billingSnapshot && _billingSnapshot.org_id && _billingSnapshot.period_start && _billingSnapshot.period_end &&
+        _billingSnapshot.billing_mode === 'free_pilot' &&
+        _billingSnapshot.chargeable === false && cur.billingMode === 'free_pilot' &&
+        cur.chargeable === false && cur.orgId === _billingSnapshot.org_id &&
+        cur.periodStart === _billingSnapshot.period_start && cur.periodEnd === _billingSnapshot.period_end
+      );
+      var pilotBilling = isNoChargePilot
+        ? Object.assign({}, _billingSnapshot, { usage_verified: true })
+        : null;
+      _billingSnapshot = pilotBilling;
+      var planNoteEl = document.getElementById('app-hero-plan-note');
+      if (planNoteEl) {
+        planNoteEl.textContent = isNoChargePilot ? 'Free pilot · no charges' : 'Billing status unavailable';
+      }
 
       var periodUsed = cur.periodParcelsUsed || 0;
       var included   = cur.includedParcels   || 0;
+      var quotaAllowance = cur.quotaAllowance != null ? cur.quotaAllowance : included;
+      var quotaUsed = cur.quotaUsed != null ? cur.quotaUsed : periodUsed;
       var overage = cur.overageParcels || 0;
-      if (includedEl) includedEl.textContent = periodUsed + ' / ' + included;
+      if (includedEl) includedEl.textContent = quotaUsed + ' / ' + quotaAllowance;
       if (overageEl)  overageEl.textContent  = overage + ' parcels';
       if (spendEl) {
         var spend = cur.estimatedSpendGbp;
-        spendEl.textContent = (spend != null) ? ('£' + spend.toFixed(2)) : '—';
+        spendEl.textContent = isNoChargePilot && spend != null
+          ? ('£' + spend.toFixed(2) + ' · shadow only')
+          : '—';
       }
       if (nextTierEl) {
         if (cur.nextTierThreshold) {
@@ -139,7 +145,7 @@
         }
       }
 
-      setHeroParcels(periodUsed, included, overage, _billingSnapshot);
+      setHeroParcels(quotaUsed, quotaAllowance, periodUsed, overage, pilotBilling);
 
       if (historyListEl && data.history && data.history.length) {
         var html = '<div class="app-usage-history-list">';
@@ -217,10 +223,9 @@
    * @param {object} profile - active app profile (from CanopexAppProfiles.resolveActiveProfile())
    * @param {object|null} [billingSnapshot] - optional EUDR billing snapshot from /api/eudr/billing.
    *   Falls back to window.eudrBillingData() when not supplied. Expected fields:
-   *   - subscribed {boolean}
+  *   - billing_mode {string}
    *   - period_parcels_used {number}
    *   - included_parcels {number}
-   *   - trial_remaining {number} (unsubscribed path only)
    * @returns {string}
    */
   function computeCostEstimate(parcelCount, profile, billingSnapshot) {
@@ -228,27 +233,23 @@
     var billing = billingSnapshot || (typeof window.eudrBillingData === 'function' ? window.eudrBillingData() : null);
     if (!billing) return '—';
 
-    if (!billing.subscribed) {
-      var remaining = billing.trial_remaining != null ? billing.trial_remaining : 0;
-      if (remaining > 0) {
-        return parcelCount + ' parcel' + (parcelCount !== 1 ? 's' : '') + ' · ' +
-          remaining + ' free assessment' + (remaining !== 1 ? 's' : '') + ' left';
-      }
-      return 'Subscribe to continue';
-    }
+    if (
+      billing.billing_mode !== 'free_pilot' ||
+      billing.chargeable !== false ||
+      billing.usage_verified !== true
+    ) return '—';
 
-    // Pro subscriber — estimate only the incremental overage caused by this submission.
     var used = Math.max(Number(billing.period_parcels_used) || 0, 0);
     var included = Math.max(Number(billing.included_parcels) || 0, 0);
     var remainingIncluded = Math.max(included - used, 0);
     if (parcelCount <= remainingIncluded) {
-      return 'Included in your plan (' + (remainingIncluded - parcelCount) + ' remaining after this run)';
+      return 'Within pilot allowance · no charge';
     }
 
     var overageParcels = parcelCount - remainingIncluded;
     var periodUsageBeforeOverage = Math.max(used, included);
     var estimate = estimateTieredEudrOverage(overageParcels, periodUsageBeforeOverage);
-    return formatCurrencyGbp(estimate.total) + ' estimated overage (' + overageParcels + ' × ' + estimate.rateLabel + ')';
+    return formatCurrencyGbp(estimate.total) + ' shadow overage (' + overageParcels + ' × ' + estimate.rateLabel + ') · no charge during pilot';
   }
 
   window.CanopexEudr = {

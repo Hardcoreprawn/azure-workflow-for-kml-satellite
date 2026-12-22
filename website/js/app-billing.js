@@ -33,7 +33,7 @@
   var _latestBillingStatus = null;
 
   var CACHE_TTL_BILLING = 5 * 60 * 1000; // 5 minutes
-  var DEFAULT_EMULATION_TIERS = ['demo', 'free', 'starter', 'pro', 'team', 'enterprise', 'eudr_pro'];
+  var DEFAULT_EMULATION_TIERS = ['demo', 'free', 'starter', 'pro', 'team', 'enterprise'];
 
   function init(deps) {
     _apiFetch = deps.apiFetch;
@@ -83,7 +83,6 @@
   }
 
   function tierLabel(tier) {
-    if (tier === 'eudr_pro') return 'EUDR Pro';
     return tier.charAt(0).toUpperCase() + tier.slice(1);
   }
 

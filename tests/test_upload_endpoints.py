@@ -770,9 +770,8 @@ class TestUploadTokenSingleGate:
         self.mock_reserve_run.assert_called_once()
         assert self.mock_reserve_run.call_args.kwargs["is_eudr"] is True
 
-    @patch("treesight.security.eudr_billing.consume_eudr_trial")
-    def test_eudr_mode_does_not_use_legacy_quota_writers(self, mock_consume_trial):
-        """EUDR upload reservation must be org-pooled and avoid legacy double-debit paths."""
+    def test_eudr_mode_uses_org_pooled_reservation(self):
+        """EUDR upload reservation is accounted by the org pool."""
         from blueprints.upload import upload_token
 
         req = _make_req(
@@ -792,7 +791,6 @@ class TestUploadTokenSingleGate:
         self.mock_reserve_run.assert_called_once()
         assert self.mock_reserve_run.call_args.kwargs["is_eudr"] is True
         assert self.mock_reserve_run.call_args.kwargs["parcel_count"] == 2
-        mock_consume_trial.assert_not_called()
 
     @patch("blueprints.upload.generate_blob_sas")
     @patch("blueprints.upload.get_blob_service_client")
