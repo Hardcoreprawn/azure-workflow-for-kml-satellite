@@ -60,3 +60,16 @@ test('workspace preflight does not create an organization when lookup fails', as
   assert.equal(requests.length, 1);
   assert.equal(requests[0].options.method, 'GET');
 });
+
+test('workspace preflight preserves the sign-in message for rejected 401 responses', async () => {
+  const unauthorized = new Error('Authentication required');
+  unauthorized.status = 401;
+  const lifecycle = loadLifecycle(async () => {
+    throw unauthorized;
+  });
+
+  await assert.rejects(
+    lifecycle.ensureWorkspaceBeforeUpload(),
+    /Sign in before creating a workspace and uploading an analysis/
+  );
+});

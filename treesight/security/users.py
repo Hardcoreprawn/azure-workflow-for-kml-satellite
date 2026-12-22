@@ -345,7 +345,7 @@ def delete_user(user_id: str, *, transfer_to_user_id: str | None = None) -> None
 
 def _validate_org_transfers(user_orgs: list[dict[str, Any]], user_id: str, transfer_to_user_id: str | None) -> set[str]:
     """Validate all sole-owner transfers before changing any organization."""
-    from treesight.security.orgs import get_org
+    from treesight.security.orgs import get_org, member_removal_closure
 
     orgs_to_transfer: set[str] = set()
     for user_org in user_orgs:
@@ -358,17 +358,26 @@ def _validate_org_transfers(user_orgs: list[dict[str, Any]], user_id: str, trans
         org = get_org(org_id)
         if not org:
             raise RuntimeError(f"Organization {org_id} could not be read during erasure")
-        owners = [member for member in org.get("members", []) if member["role"] == "owner"]
-        if len(owners) != 1:
+        members = org.get("members", [])
+        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+            raise RuntimeError(f"Organization {org_id} has a malformed member list during erasure")
+        removal_closure = member_removal_closure(members, user_id)
+        if not removal_closure:
+            raise RuntimeError(f"User {user_id} is not a member of org {org_id} during erasure")
+        remaining_owners = [
+            member
+            for member in members
+            if member.get("role") == "owner" and member.get("user_id") not in removal_closure
+        ]
+        if remaining_owners:
             continue
         if not transfer_to_user_id:
             raise ValueError(f"User {user_id} is sole owner of org {org_id}; must specify transfer_to_user_id")
-        target_member = next(
-            (member for member in org.get("members", []) if member["user_id"] == transfer_to_user_id),
-            None,
-        )
+        target_member = next((member for member in members if member.get("user_id") == transfer_to_user_id), None)
         if not target_member:
             raise ValueError(f"User {transfer_to_user_id} is not a member of org {org_id}")
+        if transfer_to_user_id in removal_closure:
+            raise ValueError(f"Transfer target {transfer_to_user_id} will be removed with user {user_id}")
         orgs_to_transfer.add(org_id)
     return orgs_to_transfer
 

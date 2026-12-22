@@ -104,6 +104,22 @@ class TestOrgInviteAndAcceptance:
 class TestProfileManagement:
     """Workflow: User updates profile."""
 
+    def test_profile_endpoint_reports_storage_outage_as_unavailable(self, monkeypatch):
+        from blueprints.account import get_profile_endpoint
+        from tests.conftest import make_test_request
+        from treesight.security.users import UserStoreUnavailableError
+
+        monkeypatch.setenv("REQUIRE_AUTH", "false")
+        req = make_test_request(url="/api/user", method="GET", auth_header=None)
+        with patch(
+            "treesight.security.users.get_user_strict",
+            side_effect=UserStoreUnavailableError("profile store unavailable"),
+        ):
+            response = get_profile_endpoint(req)
+
+        assert response.status_code == 503
+        assert b"Cosmos DB is not available" in response.get_body()
+
     def test_user_updates_display_name(self):
         """Real: update_user_profile persists new display name."""
         from treesight.security.users import update_user_profile
@@ -189,6 +205,77 @@ class TestAccountDeletionWithTransfer:
         assert new_owner is not None
         assert new_owner["role"] == "owner"
 
+    def test_erasure_transfers_ownership_after_recovered_alias_removal(self):
+        from treesight.security.users import delete_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        org_id = "org-recovered-owner-transfer"
+        store[f"orgs:{org_id}"] = {
+            "id": org_id,
+            "org_id": org_id,
+            "doc_type": "org",
+            "members": [
+                {"user_id": "deleting-owner", "email": "shared@example.com", "role": "owner"},
+                {
+                    "user_id": "recovered-owner",
+                    "email": "shared@example.com",
+                    "role": "owner",
+                    "_email_recovered": True,
+                },
+                {"user_id": "surviving-member", "email": "member@example.com", "role": "member"},
+            ],
+        }
+        store["users:deleting-owner"] = {
+            "id": "deleting-owner",
+            "user_id": "deleting-owner",
+            "email": "shared@example.com",
+        }
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            delete_user("deleting-owner", transfer_to_user_id="surviving-member")
+
+        members = store[f"orgs:{org_id}"]["members"]
+        assert {member["user_id"] for member in members} == {"surviving-member"}
+        assert members[0]["role"] == "owner"
+        assert store.get("users:deleting-owner") is None
+
+    def test_erasure_rejects_recovered_alias_as_transfer_target(self):
+        from treesight.security.users import delete_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        org_id = "org-recovered-owner-target"
+        store[f"orgs:{org_id}"] = {
+            "id": org_id,
+            "org_id": org_id,
+            "doc_type": "org",
+            "members": [
+                {"user_id": "deleting-owner", "email": "shared@example.com", "role": "owner"},
+                {
+                    "user_id": "recovered-target",
+                    "email": "shared@example.com",
+                    "role": "owner",
+                    "_email_recovered": True,
+                },
+            ],
+        }
+        store["users:deleting-owner"] = {
+            "id": "deleting-owner",
+            "user_id": "deleting-owner",
+            "email": "shared@example.com",
+        }
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            with pytest.raises(ValueError, match="will be removed"):
+                delete_user("deleting-owner", transfer_to_user_id="recovered-target")
+
+        assert store.get("users:deleting-owner") is not None
+        assert {member["user_id"] for member in store[f"orgs:{org_id}"]["members"]} == {
+            "deleting-owner",
+            "recovered-target",
+        }
+
     def test_delete_account_member_no_transfer_needed(self):
         """Real: non-owner member can delete account without specifying transfer_to."""
         from treesight.security.orgs import add_member, create_org
@@ -216,6 +303,32 @@ class TestAccountDeletionWithTransfer:
 
 class TestErasureHardening:
     """GDPR erasure: fail-closed org lookup, partial failure, invite cleanup, billing cancel."""
+
+    def test_erasure_retains_only_org_scoped_hashed_membership_revocation(self):
+        import hashlib
+        import json
+
+        from treesight.security.orgs import add_member, create_org
+        from treesight.security.users import delete_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        store["users:deleted-member"] = {
+            "id": "deleted-member",
+            "user_id": "deleted-member",
+            "email": "member@example.com",
+        }
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner", email="owner@example.com")
+            add_member(org["org_id"], "deleted-member", email="member@example.com")
+            delete_user("deleted-member")
+
+        marker = hashlib.sha256(f"treesight:revoked-member:{org['org_id']}:deleted-member".encode()).hexdigest()
+        org_doc = store[f"orgs:{org['org_id']}"]
+        assert store.get("users:deleted-member") is None
+        assert marker in org_doc["_revoked_member_hashes"]
+        assert "deleted-member" not in json.dumps(org_doc)
 
     def test_org_lookup_failure_aborts_erasure(self):
         """Fail-closed: storage error during org lookup aborts erasure; user doc preserved."""

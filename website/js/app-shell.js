@@ -453,6 +453,7 @@
       loadAnalysisHistory: appRuns.loadHistory,
       loadBillingStatus: billingModule.load,
       loadEudrUsage: eudrModule.loadUsage,
+      ensureWorkspace: runLifecycleModule.ensureWorkspaceBeforeUpload,
       setHeroRunSummary: setHeroRunSummary,
       updateHistorySummary: summaryUiModule.updateHistorySummary,
       renderAnalysisHistoryList: historyUiModule.renderAnalysisHistoryList,

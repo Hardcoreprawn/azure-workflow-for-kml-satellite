@@ -135,14 +135,65 @@ def personal_org_id_for_user(user_id: str) -> str:
     return f"personal-{digest}"
 
 
+def _personal_org_id_for_generation(user_id: str, generation: int) -> str:
+    base_id = personal_org_id_for_user(user_id)
+    if generation == 0:
+        return base_id
+    return f"{base_id}-g{generation}"
+
+
 def create_personal_org(
     user_id: str,
     *,
     name: str = "My Organisation",
     email: str = "",
 ) -> dict[str, Any]:
-    """Create or safely reuse the caller's single personal org using atomic create-if-absent."""
-    return create_org(user_id, name=name, email=email, org_id=personal_org_id_for_user(user_id))
+    """Create a new personal workspace generation after a caller leaves one."""
+    from treesight.storage.cosmos import query_items, read_item
+
+    personal_key = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+    base_id = personal_org_id_for_user(user_id)
+    try:
+        previous_orgs = query_items(
+            "orgs",
+            "SELECT c.id, c.org_id, c._personal_org_generation, c.members"
+            " FROM c WHERE c.doc_type = 'org' AND c._personal_org_key = @personal_org_key",
+            parameters=[{"name": "@personal_org_key", "value": personal_key}],
+        )
+        base_org = read_item("orgs", base_id, base_id)
+    except Exception as exc:
+        raise OrganizationMutationUnavailableError("Organization creation temporarily unavailable") from exc
+
+    if base_org and not any(org.get("org_id") == base_id for org in previous_orgs):
+        previous_orgs.append(base_org)
+
+    owned_orgs = [
+        org
+        for org in previous_orgs
+        if isinstance(org.get("members"), list)
+        and any(isinstance(member, dict) and member.get("user_id") == user_id for member in org["members"])
+    ]
+    if owned_orgs:
+        latest = max(owned_orgs, key=lambda org: int(org.get("_personal_org_generation", 0)))
+        return create_org(user_id, name=name, email=email, org_id=str(latest["org_id"]))
+
+    highest_generation = max(
+        (int(org.get("_personal_org_generation", 0)) for org in previous_orgs),
+        default=-1,
+    )
+    for generation in range(highest_generation + 1, highest_generation + 6):
+        try:
+            return create_org(
+                user_id,
+                name=name,
+                email=email,
+                org_id=_personal_org_id_for_generation(user_id, generation),
+                personal_org_key=personal_key,
+                personal_org_generation=generation,
+            )
+        except OrganizationIdCollisionError:
+            continue
+    raise OrganizationMutationUnavailableError("Personal workspace generation could not be allocated")
 
 
 def create_org(
@@ -151,6 +202,8 @@ def create_org(
     name: str = "My Organisation",
     email: str = "",
     org_id: str | None = None,
+    personal_org_key: str | None = None,
+    personal_org_generation: int | None = None,
 ) -> dict[str, Any]:
     """Create a new organisation with *user_id* as the initial owner."""
     from treesight.storage.cosmos import create_item_if_absent, read_item
@@ -175,8 +228,14 @@ def create_org(
         ],
         "billing": {},
     }
+    if personal_org_key is not None and personal_org_generation is not None:
+        doc["_personal_org_key"] = personal_org_key
+        doc["_personal_org_generation"] = personal_org_generation
 
-    created = create_item_if_absent("orgs", doc)
+    try:
+        created = create_item_if_absent("orgs", doc)
+    except Exception as exc:
+        raise OrganizationMutationUnavailableError("Organization creation temporarily unavailable") from exc
     if created is not None:
         _set_user_org(user_id, org_id, "owner")
         logger.info("Org created org_id=%s by user=%s", org_id, user_id)
@@ -478,6 +537,9 @@ def _heal_membership_candidate(
         members = org.get("members", [])
         if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
             return None
+        revoked_hashes = org.get("_revoked_member_hashes", [])
+        if not isinstance(revoked_hashes, list) or _revoked_member_hash(org_id, user_id) in revoked_hashes:
+            return None
 
         existing_uid_member = next((member for member in members if member.get("user_id") == user_id), None)
         if existing_uid_member is not None:
@@ -612,6 +674,9 @@ def add_member(
         members = org.get("members", [])
         if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
             raise ValueError("Organization member list is malformed")
+        revoked_hashes = org.get("_revoked_member_hashes", [])
+        if not isinstance(revoked_hashes, list):
+            raise ValueError("Organization member revocations are malformed")
         if any(member.get("user_id") == user_id for member in members):
             raise ValueError(f"User {user_id} is already a member")
         new_member = {
@@ -620,7 +685,13 @@ def add_member(
             "role": role,
             "joined_at": joined_at,
         }
-        return {**org, "members": [*members, new_member]}
+        return {
+            **org,
+            "members": [*members, new_member],
+            "_revoked_member_hashes": [
+                value for value in revoked_hashes if value != _revoked_member_hash(org_id, user_id)
+            ],
+        }
 
     org = update_org_with_etag(org_id, add)
     if org is None:
@@ -631,40 +702,77 @@ def add_member(
 
 def remove_member(org_id: str, user_id: str) -> dict[str, Any]:
     """Remove a member from an org.  Cannot remove the last owner."""
-
-    def remove(org: dict[str, Any]) -> dict[str, Any]:
-        members = org.get("members", [])
-        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
-            raise ValueError("Organization member list is malformed")
-        target = next((member for member in members if member.get("user_id") == user_id), None)
-        if target is None:
-            raise ValueError(f"User {user_id} is not a member")
-
-        if target.get("role") == "owner":
-            owners = [member for member in members if member.get("role") == "owner"]
-            if len(owners) <= 1:
-                raise ValueError("Cannot remove the last owner — transfer ownership first")
-
-        target_email = str(target.get("email", "")).strip().lower()
-        remaining: list[dict[str, Any]] = []
-        for member in members:
-            if member.get("user_id") == user_id:
-                continue
-            member_email = str(member.get("email", "")).strip().lower()
-            same_email = bool(target_email) and member_email == target_email
-            if same_email and member.get("_email_recovered", False):
-                continue
-            if same_email:
-                remaining.append({**member, "_email_recovery_disabled": True})
-            else:
-                remaining.append(member)
-        return {**org, "members": remaining}
-
-    org = update_org_with_etag(org_id, remove)
+    org = update_org_with_etag(org_id, lambda latest: _remove_member_transform(latest, org_id, user_id))
     if org is None:
         raise ValueError(f"Org {org_id} not found")
     _clear_user_org(user_id)
     return org
+
+
+def _remove_member_transform(org: dict[str, Any], org_id: str, user_id: str) -> dict[str, Any]:
+    members = org.get("members", [])
+    if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+        raise ValueError("Organization member list is malformed")
+    revoked_hashes = org.get("_revoked_member_hashes", [])
+    if not isinstance(revoked_hashes, list):
+        raise ValueError("Organization member revocations are malformed")
+    target = next((member for member in members if member.get("user_id") == user_id), None)
+    if target is None:
+        raise ValueError(f"User {user_id} is not a member")
+
+    remaining = _remaining_members_after_removal(members, user_id, target)
+    if not any(member.get("role") == "owner" for member in remaining):
+        raise ValueError("Cannot remove the last owner — transfer ownership first")
+    revoked_hash = _revoked_member_hash(org_id, user_id)
+    if revoked_hash not in revoked_hashes:
+        revoked_hashes = [*revoked_hashes, revoked_hash]
+    return {**org, "members": remaining, "_revoked_member_hashes": revoked_hashes}
+
+
+def _remaining_members_after_removal(
+    members: list[dict[str, Any]],
+    user_id: str,
+    target: dict[str, Any],
+) -> list[dict[str, Any]]:
+    removal_closure = member_removal_closure(members, user_id)
+    target_email = str(target.get("email", "")).strip().lower()
+    remaining: list[dict[str, Any]] = []
+    for member in members:
+        if member.get("user_id") in removal_closure:
+            continue
+        member_email = str(member.get("email", "")).strip().lower()
+        same_email = bool(target_email) and member_email == target_email
+        if same_email and member.get("_email_recovered", False):
+            continue
+        if same_email:
+            remaining.append({**member, "_email_recovery_disabled": True})
+        else:
+            remaining.append(member)
+    return remaining
+
+
+def member_removal_closure(members: list[dict[str, Any]], user_id: str) -> set[str]:
+    """Return the identity IDs removed with a member, including recovered aliases."""
+    target = next((member for member in members if member.get("user_id") == user_id), None)
+    if target is None:
+        return set()
+    target_email = str(target.get("email", "")).strip().lower()
+    closure = {user_id}
+    if target_email:
+        for member in members:
+            member_id = member.get("user_id")
+            if (
+                isinstance(member_id, str)
+                and member.get("_email_recovered", False)
+                and str(member.get("email", "")).strip().lower() == target_email
+            ):
+                closure.add(member_id)
+    return closure
+
+
+def _revoked_member_hash(org_id: str, user_id: str) -> str:
+    """Return an org-scoped non-plaintext marker for a removed identity."""
+    return hashlib.sha256(f"treesight:revoked-member:{org_id}:{user_id}".encode()).hexdigest()
 
 
 def change_member_role(org_id: str, user_id: str, new_role: str) -> dict[str, Any]:

@@ -43,7 +43,7 @@ No automatic backfill or partition-key migration is performed by this contract.
 | --- | --- |
 | User | CIAM `tid:oid`, not email; [user records](../treesight/models/records.py) and [users](../treesight/security/users.py) |
 | Organisation | `org_id`; embedded members and `usage`; [org service](../treesight/security/orgs.py) |
-| Membership | Member identity/role on the org plus current singular `org_id`/`org_role` on the user; explicit removals also record the CIAM user ID in the org's private `_revoked_member_ids`; not a general M:N join |
+| Membership | Member identity/role on the org plus current singular `org_id`/`org_role` on the user; explicit removals also record an org-scoped hash in the private `_revoked_member_hashes`; not a general M:N join |
 | Invite | Separate `orgs` document: `invite:{org_id}:{normalized_email}`, `doc_type=invite`; JWT is a field, not the ID |
 | Subscription | User-scoped subscription record; effective entitlement resolution in [billing](../treesight/security/billing.py) |
 | Reservation | Org usage entry keyed by `instance_id`, with parcel count and member identity; [accounting](../treesight/billing/accounting.py) |
@@ -98,11 +98,19 @@ Partition keys describe persistence/query routing, not the complete authorizatio
 policy. Some run access is already shared with org members. A future org-partition
 migration must preserve access, query behavior, historical records and accounting.
 
-`_revoked_member_ids` is an optional private array on org documents. Member removal adds
-the removed CIAM user ID so verified-email identity healing cannot silently
-restore that identity. Deliberate `add_member` and invite acceptance clear the
-same ID; older org documents without the field behave as an empty array. No
-backfill is required.
+`_revoked_member_hashes` is an optional private array on org documents. Member
+removal adds a SHA-256 hash scoped to that org, never the raw CIAM user ID, so
+verified-email identity healing cannot silently restore the removed identity.
+The hash is a retained pseudonymous security marker, not anonymized data.
+Deliberate `add_member` clears only the same identity's hash. Older org
+documents without the field behave as an empty array; no backfill is required.
+
+Personal workspaces use the stable `personal-{user-hash}` ID for the first
+generation. If the creator later leaves that workspace, it remains owned by
+its remaining members and a subsequent personal workspace uses the next
+`-gN` generation. Private `_personal_org_key` and
+`_personal_org_generation` fields allow atomic retries to identify those
+generations; they are not returned by the public org API.
 
 ### Query and Failure Behavior
 

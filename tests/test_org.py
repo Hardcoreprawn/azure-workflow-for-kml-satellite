@@ -241,6 +241,43 @@ class TestOrgService:
         ):
             create_org("owner", org_id="org-race")
 
+    def test_create_org_write_failure_is_typed_unavailable(self):
+        from treesight.security.orgs import OrganizationMutationUnavailableError, create_org
+
+        with (
+            patch(
+                "treesight.storage.cosmos.create_item_if_absent",
+                side_effect=RuntimeError("write unavailable"),
+            ),
+            pytest.raises(OrganizationMutationUnavailableError, match="temporarily unavailable"),
+        ):
+            create_org("owner", org_id="org-write-failure")
+
+    def test_departed_personal_workspace_creator_gets_a_new_generation(self):
+        from treesight.security.orgs import add_member, create_personal_org, remove_member
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            original = create_personal_org("tenant:creator", email="creator@example.com")
+            original["billing"] = {"eudr_status": "active"}
+            add_member(original["org_id"], "promoted-owner", role="owner")
+            remove_member(original["org_id"], "tenant:creator")
+
+            replacement = create_personal_org("tenant:creator", email="creator@example.com")
+
+        assert replacement["org_id"] != original["org_id"]
+        assert replacement["members"] == [
+            {
+                "user_id": "tenant:creator",
+                "email": "creator@example.com",
+                "role": "owner",
+                "joined_at": replacement["members"][0]["joined_at"],
+            }
+        ]
+        assert store[f"orgs:{original['org_id']}"]["billing"] == {"eudr_status": "active"}
+        assert store[f"orgs:{original['org_id']}"]["members"][0]["user_id"] == "promoted-owner"
+
     def test_add_member(self):
         from treesight.security.orgs import add_member, create_org
 
@@ -1460,6 +1497,42 @@ class TestMembershipHealingFromVerifiedEmail:
         )
         assert not explicitly_added.get("_email_recovery_disabled", False)
 
+    def test_new_same_email_identity_does_not_restore_removed_identity_recovery(self):
+        from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("owner", email="shared@example.com", org_id="org-recovery-revocation")
+            add_member(org["org_id"], "removed-identity", email="shared@example.com")
+            remove_member(org["org_id"], "removed-identity")
+            add_member(org["org_id"], "new-identity", email="shared@example.com")
+
+            recovered = resolve_active_org_for_user(
+                "removed-identity",
+                verified_email="shared@example.com",
+            )
+
+        assert recovered is None
+        recovered_members = store["orgs:org-recovery-revocation"]["members"]
+        assert "removed-identity" not in [member["user_id"] for member in recovered_members]
+
+    def test_removing_original_owner_cannot_delete_recovered_last_owner(self):
+        from treesight.security.orgs import create_org, remove_member, resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("original-owner", email="shared@example.com", org_id="org-last-owner")
+            resolve_active_org_for_user("recovered-owner", verified_email="shared@example.com")
+
+            with pytest.raises(ValueError, match="last owner"):
+                remove_member(org["org_id"], "original-owner")
+
+        members = store["orgs:org-last-owner"]["members"]
+        assert any(member["user_id"] == "original-owner" and member["role"] == "owner" for member in members)
+        assert any(member["user_id"] == "recovered-owner" and member["role"] == "owner" for member in members)
+
     def test_revoked_candidate_does_not_block_recovery_in_another_org(self):
         from treesight.security.orgs import resolve_active_org_for_user
 
@@ -1504,6 +1577,7 @@ class TestMembershipHealingFromVerifiedEmail:
         assert old_alias.get("_email_recovery_disabled") is True
         returning_identity = next(member for member in rejoined["members"] if member["user_id"] == "returning-identity")
         assert not returning_identity.get("_email_recovery_disabled", False)
+        assert not rejoined.get("_revoked_member_hashes")
         assert healed is not None
         assert healed["org_id"] == org["org_id"]
         assert "returning-identity" in [member["user_id"] for member in rejoined["members"]]

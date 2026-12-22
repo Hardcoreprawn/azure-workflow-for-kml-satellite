@@ -517,7 +517,15 @@
       throw new Error('Authenticated API access is required to create a workspace.');
     }
 
-    var response = await apiFetchFn('/api/org', { method: 'GET' });
+    var response;
+    try {
+      response = await apiFetchFn('/api/org', { method: 'GET' });
+    } catch (error) {
+      if (error && error.status === 401) {
+        throw new Error('Sign in before creating a workspace and uploading an analysis.');
+      }
+      throw error;
+    }
     if (!response || response.status !== 200) {
       if (response && response.status === 401) {
         throw new Error('Sign in before creating a workspace and uploading an analysis.');
