@@ -195,6 +195,8 @@ def test_export_csv_rejects_invalid_columns_rows_and_identities(mutation: str) -
         {"type": "Polygon", "coordinates": []},
         {"type": "Polygon", "coordinates": [[[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]]},
         {"type": "Polygon", "coordinates": [[[181, 0], [182, 0], [182, 1], [181, 0]]]},
+        {"type": "Polygon", "coordinates": [[["0", 0], [1, 0], [1, 1], [0, 0]]]},
+        {"type": "Polygon", "coordinates": [[[False, 0], [1, 0], [1, 1], [0, 0]]]},
     ],
 )
 def test_export_geojson_rejects_invalid_success_geometry(geometry: object) -> None:
@@ -209,6 +211,22 @@ def test_export_geojson_rejects_invalid_success_geometry(geometry: object) -> No
     payload["features"][0]["geometry"] = geometry
     invalid = httpx.Response(200, headers=response.headers, json=payload)
     assert not _valid_export_response("eudr-geojson", "run-1", invalid, parcel_names=parcels)
+
+
+def test_export_geojson_accepts_valid_body_above_default_json_contract_limit() -> None:
+    from verify_local_stack import DEFAULT_KML, _valid_export_response
+
+    from treesight.parsers import parse_kml_lxml
+
+    kml = DEFAULT_KML.read_bytes()
+    parcels = tuple(feature.name for feature in parse_kml_lxml(kml))
+    response = _producer_exports(kml)["eudr-geojson"]
+    payload = response.json()
+    payload["features"][0]["properties"]["supporting_text"] = "x" * (70 * 1024)
+    large_response = httpx.Response(200, headers=response.headers, json=payload)
+
+    assert len(large_response.content) > 65_536
+    assert _valid_export_response("eudr-geojson", "run-1", large_response, parcel_names=parcels)
 
 
 def test_exports_stop_reading_at_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:

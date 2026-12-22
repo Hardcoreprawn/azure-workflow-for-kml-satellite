@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import math
 import os
 import subprocess
 import sys
@@ -392,7 +393,7 @@ def _valid_api_csv(content: bytes, parcel_names: tuple[str, ...]) -> bool:
 
 
 def _valid_api_geojson(content: bytes, parcel_names: tuple[str, ...]) -> bool:
-    payload = decode(content)
+    payload = decode(content, max_bytes=LOCAL_AUDIT_MAX_ARTIFACT_BYTES)
     if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
         return False
     features = payload.get("features")
@@ -401,6 +402,24 @@ def _valid_api_geojson(content: bytes, parcel_names: tuple[str, ...]) -> bool:
     if not all(_valid_api_feature(feature) for feature in features):
         return False
     return Counter(feature["properties"]["parcel_name"] for feature in features) == Counter(parcel_names)
+
+
+def _has_strict_numeric_coordinates(coordinates: object) -> bool:
+    pending = [coordinates]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            continue
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return False
+            continue
+        if not isinstance(value, list):
+            return False
+        pending.extend(value)
+    return True
 
 
 def _valid_api_feature(feature: object) -> bool:
@@ -414,6 +433,8 @@ def _valid_api_feature(feature: object) -> bool:
         error = properties.get("error")
         return "geometry" in feature and isinstance(error, str) and bool(error.strip())
     if not isinstance(geometry, dict) or properties.get("determination_status") not in get_args(ScreeningOutcome):
+        return False
+    if not _has_strict_numeric_coordinates(geometry.get("coordinates")):
         return False
     PolygonGeometry.from_geojson(geometry)
     return True
