@@ -276,6 +276,42 @@ class TestAccountDeletionWithTransfer:
             "recovered-target",
         }
 
+    def test_erasure_plans_transfer_when_member_removal_closure_contains_last_owner(self):
+        from treesight.security.users import delete_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        org_id = "org-member-removes-last-owner"
+        store[f"orgs:{org_id}"] = {
+            "id": org_id,
+            "org_id": org_id,
+            "doc_type": "org",
+            "members": [
+                {"user_id": "deleting-member", "email": "shared@example.com", "role": "member"},
+                {
+                    "user_id": "recovered-owner",
+                    "email": "shared@example.com",
+                    "role": "owner",
+                    "_email_recovered": True,
+                },
+                {"user_id": "surviving-member", "email": "member@example.com", "role": "member"},
+            ],
+        }
+        store["users:deleting-member"] = {
+            "id": "deleting-member",
+            "user_id": "deleting-member",
+            "email": "shared@example.com",
+            "org_id": org_id,
+            "org_role": "member",
+        }
+
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            delete_user("deleting-member", transfer_to_user_id="surviving-member")
+
+        members = store[f"orgs:{org_id}"]["members"]
+        assert {member["user_id"] for member in members} == {"surviving-member"}
+        assert members[0]["role"] == "owner"
+
     def test_delete_account_member_no_transfer_needed(self):
         """Real: non-owner member can delete account without specifying transfer_to."""
         from treesight.security.orgs import add_member, create_org

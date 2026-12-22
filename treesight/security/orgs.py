@@ -723,9 +723,9 @@ def _remove_member_transform(org: dict[str, Any], org_id: str, user_id: str) -> 
     remaining = _remaining_members_after_removal(members, user_id, target)
     if not any(member.get("role") == "owner" for member in remaining):
         raise ValueError("Cannot remove the last owner — transfer ownership first")
-    revoked_hash = _revoked_member_hash(org_id, user_id)
-    if revoked_hash not in revoked_hashes:
-        revoked_hashes = [*revoked_hashes, revoked_hash]
+    removal_closure = member_removal_closure(members, user_id)
+    removal_hashes = [_revoked_member_hash(org_id, identity) for identity in removal_closure]
+    revoked_hashes = list(dict.fromkeys([*revoked_hashes, *removal_hashes]))
     return {**org, "members": remaining, "_revoked_member_hashes": revoked_hashes}
 
 

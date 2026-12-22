@@ -353,10 +353,10 @@ def _validate_org_transfers(user_orgs: list[dict[str, Any]], user_id: str, trans
         if not isinstance(org_id, str) or not org_id:
             logger.warning("Skipping org entry with missing org_id for user %s", user_id)
             continue
-        if user_org.get("org_role") != "owner":
-            continue
         org = get_org(org_id)
         if not org:
+            if user_org.get("org_role") != "owner":
+                continue
             raise RuntimeError(f"Organization {org_id} could not be read during erasure")
         members = org.get("members", [])
         if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):

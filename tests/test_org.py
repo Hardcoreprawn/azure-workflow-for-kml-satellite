@@ -1517,6 +1517,32 @@ class TestMembershipHealingFromVerifiedEmail:
         recovered_members = store["orgs:org-recovery-revocation"]["members"]
         assert "removed-identity" not in [member["user_id"] for member in recovered_members]
 
+    def test_removed_recovered_aliases_remain_revoked_after_new_same_email_add(self):
+        from treesight.security.orgs import add_member, create_org, remove_member, resolve_active_org_for_user
+
+        store, upsert, read, delete, query = _mock_cosmos()
+        with ExitStack() as stack:
+            _apply_patches(stack, store, upsert, read, delete, query)
+            org = create_org("old-identity", email="shared@example.com", org_id="org-alias-closure")
+            add_member(org["org_id"], "surviving-owner", email="owner@example.com", role="owner")
+            resolve_active_org_for_user("recovered-alias", verified_email="shared@example.com")
+            remove_member(org["org_id"], "old-identity")
+            add_member(org["org_id"], "new-same-email", email="shared@example.com")
+
+            removed_original = resolve_active_org_for_user(
+                "old-identity",
+                verified_email="shared@example.com",
+            )
+            removed_alias = resolve_active_org_for_user(
+                "recovered-alias",
+                verified_email="shared@example.com",
+            )
+
+        assert removed_original is None
+        assert removed_alias is None
+        members = store["orgs:org-alias-closure"]["members"]
+        assert {member["user_id"] for member in members} == {"surviving-owner", "new-same-email"}
+
     def test_removing_original_owner_cannot_delete_recovered_last_owner(self):
         from treesight.security.orgs import create_org, remove_member, resolve_active_org_for_user
 
