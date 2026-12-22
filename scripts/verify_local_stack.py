@@ -46,6 +46,7 @@ import os
 import subprocess
 import sys
 import uuid
+import zlib
 from collections import Counter
 from email.message import Message
 from pathlib import Path
@@ -318,18 +319,44 @@ def _download_valid_export(
     with client.stream(
         "GET",
         f"{api_base.rstrip('/')}/api/export/{instance_id}/{fmt}",
-        headers=_bearer_headers(token),
+        headers={**_bearer_headers(token), "Accept-Encoding": "identity"},
         timeout=30.0,
     ) as response:
         if response.status_code != 200:
             return False
+        encoding = response.headers.get("content-encoding", "identity").strip().lower()
+        if encoding in ("", "identity"):
+            decoder = None
+        elif encoding == "gzip":
+            decoder = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        elif encoding == "deflate":
+            decoder = zlib.decompressobj()
+        else:
+            return False
+
         content = bytearray()
-        for chunk in response.iter_bytes(chunk_size=LOCAL_AUDIT_MAX_ARTIFACT_BYTES + 1):
+        raw_size = 0
+        for raw_chunk in response.iter_raw(chunk_size=64 * 1024):
+            raw_size += len(raw_chunk)
+            if raw_size > LOCAL_AUDIT_MAX_ARTIFACT_BYTES:
+                return False
+            try:
+                if decoder is None:
+                    chunk = raw_chunk
+                else:
+                    remaining = LOCAL_AUDIT_MAX_ARTIFACT_BYTES - len(content)
+                    chunk = decoder.decompress(raw_chunk, remaining + 1)
+            except zlib.error:
+                return False
             if len(content) + len(chunk) > LOCAL_AUDIT_MAX_ARTIFACT_BYTES:
                 return False
             content.extend(chunk)
+            if decoder is not None and decoder.unconsumed_tail:
+                return False
+        if decoder is not None and (not decoder.eof or decoder.unused_data):
+            return False
         headers = dict(response.headers)
-        headers.pop("content-encoding", None)  # iter_bytes already decoded the bounded body.
+        headers.pop("content-encoding", None)
         buffered = httpx.Response(response.status_code, headers=headers, content=bytes(content))
     return _valid_export_response(fmt, instance_id, buffered, parcel_names=parcel_names)
 

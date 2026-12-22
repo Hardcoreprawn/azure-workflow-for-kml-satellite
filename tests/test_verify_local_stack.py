@@ -235,7 +235,7 @@ def test_exports_stop_reading_at_byte_limit(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(verifier, "LOCAL_AUDIT_MAX_ARTIFACT_BYTES", 32)
 
     def chunks(*, chunk_size: int) -> Iterator[bytes]:
-        assert chunk_size == 33
+        assert chunk_size == 64 * 1024
         yield b"x" * 32
         yield b"x"
         pytest.fail("Oversized export must not be consumed")
@@ -243,10 +243,37 @@ def test_exports_stop_reading_at_byte_limit(monkeypatch: pytest.MonkeyPatch) -> 
     with patch("verify_local_stack.httpx.Client") as factory:
         response = factory.return_value.__enter__.return_value.stream.return_value.__enter__.return_value
         response.status_code = 200
-        response.iter_bytes.side_effect = chunks
+        response.iter_raw.side_effect = chunks
         with patch("verify_local_stack._valid_export_response") as validate:
             results = verifier.check_exports("run-1", token="verified-token", parcel_names=("parcel",))
         validate.assert_not_called()
+    assert results == [(f"export:{fmt}", False) for fmt in EXPORT_FORMATS]
+
+
+def test_exports_reject_gzip_body_that_exceeds_decoded_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import gzip
+
+    import verify_local_stack as verifier
+
+    monkeypatch.setattr(verifier, "LOCAL_AUDIT_MAX_ARTIFACT_BYTES", 32)
+    oversized = gzip.compress(b"x" * 33)
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(oversized),
+            headers={
+                "content-type": "application/geo+json",
+                "content-disposition": 'attachment; filename="treesight_run-1_eudr.geojson"',
+                "content-encoding": "gzip",
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        with patch("verify_local_stack.httpx.Client") as factory:
+            factory.return_value.__enter__.return_value = client
+            results = verifier.check_exports("run-1", token="verified-token", parcel_names=("parcel",))
+
     assert results == [(f"export:{fmt}", False) for fmt in EXPORT_FORMATS]
 
 
@@ -356,7 +383,14 @@ def test_exports_use_authenticated_owned_run() -> None:
 
     with patch("verify_local_stack.httpx.Client") as client_factory:
         client = client_factory.return_value.__enter__.return_value
-        client.stream.return_value.__enter__.side_effect = [exports[fmt] for fmt in EXPORT_FORMATS]
+        client.stream.return_value.__enter__.side_effect = [
+            httpx.Response(
+                exports[fmt].status_code,
+                headers=exports[fmt].headers,
+                stream=httpx.ByteStream(exports[fmt].content),
+            )
+            for fmt in EXPORT_FORMATS
+        ]
 
         results = check_exports(
             "owned-run-id", token="verified-token", api_base="http://api.test", parcel_names=parcels
@@ -365,7 +399,10 @@ def test_exports_use_authenticated_owned_run() -> None:
     assert all(ok for _, ok in results)
     assert len(client.stream.call_args_list) == len(EXPORT_FORMATS)
     for call in client.stream.call_args_list:
-        assert call.kwargs["headers"] == {"Authorization": "Bearer verified-token"}
+        assert call.kwargs["headers"] == {
+            "Authorization": "Bearer verified-token",
+            "Accept-Encoding": "identity",
+        }
         assert call.args[:1] == ("GET",)
         assert call.args[1].startswith("http://api.test/api/export/owned-run-id/")
 
@@ -772,7 +809,12 @@ def test_api_journey_rejects_malformed_exports(
 
     @contextmanager
     def stream(method: str, url: str, **kwargs: object) -> Iterator[httpx.Response]:
-        yield response(url, **kwargs)
+        source = response(url, **kwargs)
+        yield httpx.Response(
+            source.status_code,
+            headers=source.headers,
+            stream=httpx.ByteStream(source.content),
+        )
 
     api_journey_probe.client.get.side_effect = response
     api_journey_probe.client.stream.side_effect = stream
@@ -787,7 +829,12 @@ def test_api_journey_accepts_producer_exports(api_journey_probe: SimpleNamespace
     @contextmanager
     def stream(method: str, url: str, **kwargs: object) -> Iterator[httpx.Response]:
         exports = _producer_exports(api_journey_probe.upload.call_args.kwargs["kml_bytes"])
-        yield exports[url.rsplit("/", 1)[-1]]
+        source = exports[url.rsplit("/", 1)[-1]]
+        yield httpx.Response(
+            source.status_code,
+            headers=source.headers,
+            stream=httpx.ByteStream(source.content),
+        )
 
     api_journey_probe.client.stream.side_effect = stream
     with patch("verify_local_stack.check_exports", api_journey_probe.check_exports):
