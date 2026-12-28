@@ -1827,11 +1827,12 @@ class TestBlobTriggerIngress:
                 marker.update(value)
                 return True
 
-            def reclaim_json_if_older_than(self, _container, _path, _max_age):
+            def replace_json_if_older_than(self, _container, _path, _max_age, value):
                 if not marker:
                     return None
                 prior = dict(marker)
                 marker.clear()
+                marker.update(value)
                 return prior
 
             def delete_json_if_owner(self, _container, _path, *, claim_id):
@@ -2045,7 +2046,7 @@ class TestBlobTriggerIngress:
                 "user_id": "user-abc",
             }
             mock_storage_cls.return_value.create_json_if_absent.return_value = False
-            mock_storage_cls.return_value.reclaim_json_if_older_than.return_value = None
+            mock_storage_cls.return_value.replace_json_if_older_than.return_value = None
             with pytest.raises(RuntimeError, match="admission marker is pending"):
                 asyncio.run(_process_blob_trigger(event, client))
 

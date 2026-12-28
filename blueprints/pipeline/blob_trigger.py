@@ -189,17 +189,16 @@ async def _claim_orchestration_marker(
         logger.info("Reused existing orchestration instance=%s", instance_id)
         return False, None
 
-    expired_marker = marker.reclaim_json_if_older_than(
+    expired_marker = marker.replace_json_if_older_than(
         DEFAULT_INPUT_CONTAINER,
         marker_path,
         ORCHESTRATION_MARKER_MAX_AGE_SECONDS,
+        marker_data,
     )
     if expired_marker is None:
         raise RuntimeError(f"Orchestration admission marker is pending for instance={instance_id}")
     stored_claim_id = expired_marker.get("claim_id")
     previous_claim_id = stored_claim_id if isinstance(stored_claim_id, str) else None
-    if marker.create_json_if_absent(DEFAULT_INPUT_CONTAINER, marker_path, marker_data) is False:
-        raise RuntimeError(f"Orchestration admission marker was claimed concurrently for instance={instance_id}")
     logger.info("Reclaimed expired orchestration marker instance=%s", instance_id)
     return True, previous_claim_id
 

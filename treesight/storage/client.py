@@ -130,10 +130,14 @@ class BlobStorageClient:
             return False
         return True
 
-    def reclaim_json_if_older_than(
-        self, container: str, blob_path: str, max_age_seconds: float
+    def replace_json_if_older_than(
+        self,
+        container: str,
+        blob_path: str,
+        max_age_seconds: float,
+        data: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """Delete an expired JSON marker and return its prior value if this call wins."""
+        """Atomically replace an expired JSON marker and return its prior value."""
         blob_path = _safe_blob_path(blob_path)
         blob = self._client.get_blob_client(container, blob_path)
         try:
@@ -145,13 +149,20 @@ class BlobStorageClient:
                 etag=properties.etag,
                 match_condition=MatchConditions.IfNotModified,
             ).readall()
-            value = json.loads(raw)
-            if not isinstance(value, dict):
+            prior_value = json.loads(raw)
+            if not isinstance(prior_value, dict):
                 return None
-            blob.delete_blob(etag=properties.etag, match_condition=MatchConditions.IfNotModified)
+            payload = json.dumps(data, indent=2, default=str).encode("utf-8")
+            blob.upload_blob(
+                payload,
+                overwrite=True,
+                content_settings=ContentSettings(content_type="application/json"),
+                etag=properties.etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
         except (ResourceModifiedError, ResourceNotFoundError):
             return None
-        return cast(dict[str, Any], value)
+        return cast(dict[str, Any], prior_value)
 
     def delete_json_if_owner(self, container: str, blob_path: str, *, claim_id: str) -> bool:
         """Delete a JSON marker only when its current claim ID matches, using ETag protection."""
