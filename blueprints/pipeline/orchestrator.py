@@ -212,7 +212,7 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
     inp = cast("dict[str, Any]", context.get_input() or {})
     instance_id = context.instance_id
     ctx = derive_project_context(inp.get("blob_name", ""), context.current_utc_datetime)
-    user_id, tier = inp.get("user_id", ""), inp.get("tier", "")
+    user_id = inp.get("user_id", "")
     output_container = inp.get("output_container", DEFAULT_OUTPUT_CONTAINER)
     started_at = context.current_utc_datetime.isoformat()
     try:
@@ -236,11 +236,11 @@ def treesight_orchestrator(context: df.DurableOrchestrationContext):  # type: ig
         _apply_enrichment_to_summary(summary, enrichment)
         summary = yield from _store_summary_details(context, summary, instance_id, output_container, ctx)
         context.set_custom_status({"phase": "completed", "step": "done"})
-        if user_id and tier != "demo" and inp.get("org_id"):
+        if user_id and inp.get("org_id"):
             yield from _safe_finalize_run(context, inp["org_id"], instance_id, "completed")
         yield from _safe_write_pipeline_stats(context, inp, ing, acq_s, ful_s, enrichment, instance_id, started_at)
         return summary
     except Exception:
-        if user_id and tier != "demo" and inp.get("org_id"):
+        if user_id and inp.get("org_id"):
             yield from _safe_finalize_run(context, inp["org_id"], instance_id, "failed")
         raise

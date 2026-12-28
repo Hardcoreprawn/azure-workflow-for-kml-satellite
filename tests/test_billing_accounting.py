@@ -472,6 +472,62 @@ class TestReserveRunRejections:
 
 
 class TestPeriodRollover:
+    def test_claim_transfer_and_release_are_owned_by_attempt(self):
+        from treesight.billing.accounting import claim_run, release_run_claim
+
+        org = _org(
+            usage={
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-owned": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": True,
+                        "ts": "2026-06-10T00:00:00+00:00",
+                        "claimed": True,
+                        "claim_id": "attempt-a",
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        _state, read, replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch("treesight.billing.accounting._now", return_value=datetime(2026, 6, 15, tzinfo=UTC)),
+        ):
+            assert (
+                claim_run(
+                    org_id="org-1",
+                    instance_id="inst-owned",
+                    claim_id="attempt-b",
+                    previous_claim_id="attempt-a",
+                )
+                is True
+            )
+            assert release_run_claim(org_id="org-1", instance_id="inst-owned", claim_id="attempt-a") is False
+
+        reservation = org["usage"]["reservations"]["inst-owned"]
+        assert reservation["claim_id"] == "attempt-b"
+        assert reservation["claimed"] is True
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch("treesight.billing.accounting._now", return_value=datetime(2026, 6, 15, tzinfo=UTC)),
+        ):
+            assert release_run_claim(org_id="org-1", instance_id="inst-owned", claim_id="attempt-b") is True
+
+        assert "claimed" not in org["usage"]["reservations"]["inst-owned"]
+        assert "claim_id" not in org["usage"]["reservations"]["inst-owned"]
+
     def test_record_terminal_status_updates_claimed_reservation(self):
         from treesight.billing.accounting import record_run_terminal_status
 
@@ -596,7 +652,7 @@ class TestPeriodRollover:
             patch(_REPLACE_ETAG, side_effect=replace_org),
             patch("treesight.billing.accounting._now", return_value=now),
         ):
-            assert claim_run(org_id="org-1", instance_id="inst-race") is False
+            assert claim_run(org_id="org-1", instance_id="inst-race", claim_id="late-attempt") is False
 
         assert conflict_injected is True
         assert org["usage"]["reservations"] == {}
@@ -723,6 +779,7 @@ class TestPeriodRollover:
                         "is_eudr": False,
                         "ts": "2026-04-10T00:00:00+00:00",
                         "claimed": True,
+                        "claim_id": "failed-attempt",
                     }
                 },
                 "finalized_instance_ids": [],
@@ -735,7 +792,7 @@ class TestPeriodRollover:
             patch(_READ_ETAG, side_effect=read),
             patch(_REPLACE_ETAG, side_effect=replace),
         ):
-            assert release_run_claim(org_id="org-1", instance_id="inst-start-failed") is True
+            assert release_run_claim(org_id="org-1", instance_id="inst-start-failed", claim_id="failed-attempt") is True
 
         reservation = org["usage"]["reservations"]["inst-start-failed"]
         assert "claimed" not in reservation
@@ -751,8 +808,8 @@ class TestPeriodRollover:
                 return_value=datetime(2026, 4, 10, tzinfo=UTC),
             ),
         ):
-            assert claim_run(org_id="org-1", instance_id="inst-start-failed") is True
-            assert release_run_claim(org_id="org-1", instance_id="inst-start-failed") is True
+            assert claim_run(org_id="org-1", instance_id="inst-start-failed", claim_id="retry-attempt") is True
+            assert release_run_claim(org_id="org-1", instance_id="inst-start-failed", claim_id="retry-attempt") is True
 
         _expire_orphaned_reservations(
             org["usage"],
@@ -810,8 +867,8 @@ class TestPeriodRollover:
             patch(_GET_SUB, return_value=_sub("pro")),
             patch("treesight.billing.accounting._now", return_value=claim_time),
         ):
-            assert claim_run(org_id="org-1", instance_id="inst-claimed") is True
-            assert claim_run(org_id="org-1", instance_id="inst-claimed") is True
+            assert claim_run(org_id="org-1", instance_id="inst-claimed", claim_id="delivery-a") is True
+            assert claim_run(org_id="org-1", instance_id="inst-claimed", claim_id="delivery-a") is True
 
         with (
             patch(_READ_ETAG, side_effect=_read),

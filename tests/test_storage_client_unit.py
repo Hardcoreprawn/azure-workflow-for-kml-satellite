@@ -18,11 +18,12 @@ class _FakeBlob:
         self.upload_calls: list[tuple[bytes, bool, object]] = []
         self.exists_value = True
         self.download_value = b"{}"
+        self.delete_calls = []
 
     def upload_blob(self, data, *, overwrite, content_settings):
         self.upload_calls.append((data, overwrite, content_settings))
 
-    def download_blob(self):
+    def download_blob(self, **_kwargs):
         return SimpleNamespace(readall=lambda: self.download_value)
 
     def exists(self):
@@ -37,7 +38,8 @@ class _FakeBlob:
             etag='"etag-1"',
         )
 
-    def delete_blob(self, **_kwargs):
+    def delete_blob(self, **kwargs):
+        self.delete_calls.append(kwargs)
         return None
 
 
@@ -201,6 +203,32 @@ class TestBlobStorageClientMethods:
         client._client = fake
 
         assert client.delete_blob_if_older_than("kml-input", "marker.json", 1) is True
+
+    def test_reclaim_json_if_older_than_returns_deleted_marker_owner(self):
+        fake = _FakeServiceClient()
+        client = storage_client.BlobStorageClient.__new__(storage_client.BlobStorageClient)
+        client._client = fake
+        fake.blob.download_value = b'{"claim_id":"attempt-a"}'
+
+        reclaimed = client.reclaim_json_if_older_than("kml-input", "marker.json", 1)
+
+        assert reclaimed == {"claim_id": "attempt-a"}
+        assert fake.blob.delete_calls == [
+            {"etag": '"etag-1"', "match_condition": storage_client.MatchConditions.IfNotModified}
+        ]
+
+    def test_delete_json_if_owner_requires_matching_owner_and_etag(self):
+        fake = _FakeServiceClient()
+        client = storage_client.BlobStorageClient.__new__(storage_client.BlobStorageClient)
+        client._client = fake
+        fake.blob.download_value = b'{"claim_id":"attempt-a"}'
+
+        assert client.delete_json_if_owner("kml-input", "marker.json", claim_id="attempt-b") is False
+        assert fake.blob.delete_calls == []
+        assert client.delete_json_if_owner("kml-input", "marker.json", claim_id="attempt-a") is True
+        assert fake.blob.delete_calls == [
+            {"etag": '"etag-1"', "match_condition": storage_client.MatchConditions.IfNotModified}
+        ]
 
     def test_download_json_requires_dict(self):
         fake = _FakeServiceClient()

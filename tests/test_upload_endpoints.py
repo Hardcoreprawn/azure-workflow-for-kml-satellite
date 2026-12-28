@@ -205,6 +205,7 @@ class TestUploadToken:
         ticket_data = json.loads(mock_blob_client.upload_blob.call_args[0][0])
         assert ticket_data["user_id"] == "test-user"
         assert "created_at" in ticket_data
+        assert ticket_data["reservation_created_at"] == ticket_data["created_at"]
         assert ticket_data["submission_context"]["feature_count"] == 5
         assert ticket_data["parcel_count"] == 4
 

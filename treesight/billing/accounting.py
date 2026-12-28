@@ -363,13 +363,21 @@ def reserve_run(
     )
 
 
-def claim_run(*, org_id: str, instance_id: str) -> bool:
+def claim_run(
+    *,
+    org_id: str,
+    instance_id: str,
+    claim_id: str,
+    previous_claim_id: str | None = None,
+) -> bool:
     """Claim a live reservation before orchestration admission.
 
-    A repeated claim remains successful so Event Grid can retry after an
-    orchestration-start failure. Claim and expiration both replace the same
-    org document with its ETag, so exactly one lifecycle transition wins.
+    Repeated claims by the same attempt are idempotent. A new attempt may
+    transfer ownership only from the token in an expired start marker.
     """
+    if not claim_id:
+        raise ValueError("claim_id must be non-empty")
+
     from treesight.storage.cosmos import (
         EtagPreconditionFailedError,
         read_item_with_etag,
@@ -386,9 +394,17 @@ def claim_run(*, org_id: str, instance_id: str) -> bool:
 
         _ensure_usage_block(org, _now())
         _usage, reservation = _find_usage_for_finalization(org, instance_id)
-        claimed = reservation is not None
-        if claimed:
-            reservation["claimed"] = True
+        claimed = False
+        if reservation is not None:
+            current_claim_id = reservation.get("claim_id")
+            currently_claimed = reservation.get("claimed") is True
+            claim_is_available = not currently_claimed and not current_claim_id
+            claim_is_reentrant = current_claim_id == claim_id
+            claim_is_transferable = bool(previous_claim_id) and current_claim_id == previous_claim_id
+            claimed = claim_is_available or claim_is_reentrant or claim_is_transferable
+            if claimed:
+                reservation["claimed"] = True
+                reservation["claim_id"] = claim_id
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)
@@ -408,8 +424,11 @@ def claim_run(*, org_id: str, instance_id: str) -> bool:
     )
 
 
-def release_run_claim(*, org_id: str, instance_id: str) -> bool:
-    """Release an orchestration claim without refunding its reservation."""
+def release_run_claim(*, org_id: str, instance_id: str, claim_id: str) -> bool:
+    """Release an orchestration claim only when owned by this attempt."""
+    if not claim_id:
+        raise ValueError("claim_id must be non-empty")
+
     from treesight.storage.cosmos import (
         EtagPreconditionFailedError,
         read_item_with_etag,
@@ -425,9 +444,10 @@ def release_run_claim(*, org_id: str, instance_id: str) -> bool:
         org, etag = loaded
 
         _usage, reservation = _find_usage_for_finalization(org, instance_id)
-        if reservation is None or reservation.get("claimed") is not True:
+        if reservation is None or reservation.get("claimed") is not True or reservation.get("claim_id") != claim_id:
             return False
         del reservation["claimed"]
+        del reservation["claim_id"]
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)

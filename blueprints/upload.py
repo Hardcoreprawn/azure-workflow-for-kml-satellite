@@ -172,9 +172,11 @@ def _resolve_provider(body: dict, submission_context: dict) -> str:
 
 def _build_ticket(body: dict, user_id: str, submission_context: dict, org_id: str = "") -> dict:
     """Assemble the ticket blob payload from request body and user metadata."""
+    created_at = datetime.datetime.now(datetime.UTC).isoformat()
     ticket: dict = {
         "user_id": user_id,
-        "created_at": datetime.datetime.now(datetime.UTC).isoformat(),
+        "created_at": created_at,
+        "reservation_created_at": created_at,
     }
     if org_id:
         ticket["org_id"] = org_id

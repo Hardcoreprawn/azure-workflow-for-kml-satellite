@@ -130,6 +130,47 @@ class BlobStorageClient:
             return False
         return True
 
+    def reclaim_json_if_older_than(
+        self, container: str, blob_path: str, max_age_seconds: float
+    ) -> dict[str, Any] | None:
+        """Delete an expired JSON marker and return its prior value if this call wins."""
+        blob_path = _safe_blob_path(blob_path)
+        blob = self._client.get_blob_client(container, blob_path)
+        try:
+            properties = blob.get_blob_properties()
+            last_modified = properties.last_modified
+            if last_modified is None or datetime.now(UTC) - last_modified < timedelta(seconds=max_age_seconds):
+                return None
+            raw = blob.download_blob(
+                etag=properties.etag,
+                match_condition=MatchConditions.IfNotModified,
+            ).readall()
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                return None
+            blob.delete_blob(etag=properties.etag, match_condition=MatchConditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return None
+        return cast(dict[str, Any], value)
+
+    def delete_json_if_owner(self, container: str, blob_path: str, *, claim_id: str) -> bool:
+        """Delete a JSON marker only when its current claim ID matches, using ETag protection."""
+        blob_path = _safe_blob_path(blob_path)
+        blob = self._client.get_blob_client(container, blob_path)
+        try:
+            properties = blob.get_blob_properties()
+            raw = blob.download_blob(
+                etag=properties.etag,
+                match_condition=MatchConditions.IfNotModified,
+            ).readall()
+            value = json.loads(raw)
+            if not isinstance(value, dict) or value.get("claim_id") != claim_id:
+                return False
+            blob.delete_blob(etag=properties.etag, match_condition=MatchConditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return False
+        return True
+
     def download_bytes(self, container: str, blob_path: str) -> bytes:
         """Download a blob and return its raw bytes."""
         blob_path = _safe_blob_path(blob_path)
