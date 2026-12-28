@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+
+from treesight.constants import RESERVATION_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -107,12 +109,47 @@ def _current_period_bounds(now: datetime) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 
+def _expire_orphaned_reservations(usage: dict[str, Any], now: datetime) -> None:
+    reservations = usage.get("reservations")
+    if not isinstance(reservations, dict):
+        return
+
+    cutoff = now - timedelta(days=RESERVATION_RETENTION_DAYS)
+    for instance_id, reservation in list(reservations.items()):
+        if not isinstance(reservation, dict):
+            continue
+        try:
+            reserved_at = datetime.fromisoformat(str(reservation.get("ts", "")).replace("Z", "+00:00"))
+        except ValueError:
+            reserved_at = cutoff - timedelta(microseconds=1)
+        if reserved_at.tzinfo is None:
+            reserved_at = reserved_at.replace(tzinfo=UTC)
+        if reserved_at >= cutoff:
+            continue
+
+        parcel_count = int(reservation["parcel_count"])
+        usage["runs_reserved"] = max(0, int(usage.get("runs_reserved", 0)) - parcel_count)
+        usage["runs_refunded"] = int(usage.get("runs_refunded", 0)) + parcel_count
+        user_id = reservation.get("user_id")
+        if user_id:
+            member_used = usage.setdefault("member_used", {})
+            member_used[user_id] = max(0, int(member_used.get(user_id, 0)) - parcel_count)
+        del reservations[instance_id]
+
+
 def _ensure_usage_block(org: dict[str, Any], now: datetime) -> None:
     """Initialise or roll over the ``usage`` block in place.
 
     A rollover retains unfinished reservation periods for late finalization
     and caps completed history to the most recent twelve entries.
     """
+    current_usage = org.get("usage")
+    if isinstance(current_usage, dict):
+        _expire_orphaned_reservations(current_usage, now)
+    for historical_usage in org.get("usage_history", []):
+        if isinstance(historical_usage, dict):
+            _expire_orphaned_reservations(historical_usage, now)
+
     period_start, period_end = _current_period_bounds(now)
     usage = org.get("usage")
     if usage and usage.get("period_end") == period_end:

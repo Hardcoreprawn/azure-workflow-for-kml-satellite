@@ -979,13 +979,20 @@ class TestBillingEmulationUi:
 
 
 class TestEudrUsageConsistency:
+    def test_landing_shadow_estimate_excludes_proposed_base(self, index_html):
+        assert "proposed 10-parcel inclusion" in index_html
+        assert "excludes the proposed " + chr(163) + "49 monthly base" in index_html
+
     def test_eudr_usage_labels_include_scope(self, eudr_index_html):
         """EUDR usage card labels should explicitly communicate metric scope."""
         assert "Organisation quota used" in eudr_index_html, (
             "eudr/index.html must label org-pool quota usage separately from tariff inclusion"
         )
-        assert "Shadow overage (not charged)" in eudr_index_html, (
-            "eudr/index.html must label the EUDR overage as a non-chargeable estimate"
+        assert "Shadow overage estimate" in eudr_index_html, (
+            "eudr/index.html must use neutral wording until usage verification succeeds"
+        )
+        assert "Shadow overage (not charged)" not in eudr_index_html, (
+            "eudr/index.html must not claim a charge status before the current responses are verified"
         )
         assert "Last 6 months (org run history)" in eudr_index_html, (
             "eudr/index.html must label history as org run history"

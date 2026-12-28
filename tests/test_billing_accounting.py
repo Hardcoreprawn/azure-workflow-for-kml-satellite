@@ -472,6 +472,74 @@ class TestReserveRunRejections:
 
 
 class TestPeriodRollover:
+    def test_rollover_expires_old_orphans_but_preserves_recent_inflight_work(self):
+        now = datetime(2026, 12, 28, tzinfo=UTC)
+        stale_reservations = {
+            f"orphan-{index}": {
+                "user_id": "u-pro",
+                "parcel_count": 1,
+                "is_eudr": False,
+                "ts": "2026-10-01T00:00:00+00:00",
+            }
+            for index in range(15)
+        }
+        org = _org(
+            members=[{"user_id": "u-pro", "role": "owner"}],
+            usage={
+                "period_start": "2026-11-01T00:00:00+00:00",
+                "period_end": "2026-12-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "recent-inflight": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": False,
+                        "ts": "2026-12-27T00:00:00+00:00",
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            },
+        )
+        org["usage_history"] = [
+            {
+                "period_start": f"2025-{index:02d}-01T00:00:00+00:00",
+                "period_end": f"2025-{index:02d}-28T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {instance_id: reservation},
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+            for index, (instance_id, reservation) in enumerate(stale_reservations.items(), start=1)
+        ]
+        _state, _read, _replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(_GET_SUB, return_value=_sub("pro")),
+            patch("treesight.billing.accounting._now", return_value=now),
+        ):
+            reserve_run(
+                org_id="org-1",
+                user_id="u-pro",
+                parcel_count=1,
+                is_eudr=False,
+                instance_id="current-run",
+            )
+
+        history = org["usage_history"]
+        assert len(history) == 13
+        assert sum(len(block["reservations"]) for block in history) == 1
+        retained = next(block for block in history if "recent-inflight" in block["reservations"])
+        assert retained["runs_reserved"] == 1
+        assert retained["member_used"]["u-pro"] == 1
+        assert all(block["runs_refunded"] == 1 for block in history if block is not retained)
+
     def test_stale_usage_archived_on_new_month(self):
         """When the existing usage block belongs to a previous period, archive it."""
         org = _org(

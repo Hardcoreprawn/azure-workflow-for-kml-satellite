@@ -219,6 +219,7 @@ class TestEudrUsagePayload:
                 "included_parcels": 10,
                 "quota_allowance": 5,
                 "quota_remaining": 0,
+                "quota_overage_parcels": 2,
             },
         )
 
@@ -230,7 +231,7 @@ class TestEudrUsagePayload:
         assert payload["current"]["includedParcels"] == 10
         assert payload["current"]["quotaAllowance"] == 5
         assert payload["current"]["quotaRemaining"] == 0
-        assert payload["current"]["quotaUsed"] == 5
+        assert payload["current"]["quotaUsed"] == 7
 
     def test_estimated_spend_below_tier_threshold(self):
         from treesight.eudr.usage import eudr_usage_payload as _eudr_usage_payload

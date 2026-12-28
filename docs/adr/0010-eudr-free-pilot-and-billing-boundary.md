@@ -26,11 +26,11 @@ evidence that the pricing or corporate billing journey is right.
 2. Keep `reserve_run` and `finalize_run` on the org usage document as the sole
    quota and completed-usage owners. Keep member-derived monthly org quota
    unchanged. A failed run refunds its reservation locally.
-3. Show shadow pricing using the proposed £49 monthly base, 10 included parcels,
-   and graduated parcel rates (£3, £2.50 from 100, £1.80 from 500). Keep tariff
-   inclusion separate from the current org quota. Every estimate is explicitly
-   non-chargeable; it is not an invoice, payment instruction, or promise to
-   collect.
+3. Show graduated parcel overage estimates using the proposed 10-parcel tariff
+  inclusion and rates (£3, £2.50 from 100, £1.80 from 500). The estimate
+  excludes the proposed £49 monthly base. Keep tariff inclusion separate from
+  the current org quota. Every estimate is explicitly non-chargeable; it is
+  not an invoice, payment instruction, or promise to collect.
 4. Do not build a generic provider plugin layer during the pilot. Domain usage
    and quota remain vendor-independent. Add a narrow billing adapter only when
    a paid path is authorized and its provider is selected. Provider IDs and

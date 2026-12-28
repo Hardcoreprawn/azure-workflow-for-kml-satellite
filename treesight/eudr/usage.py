@@ -72,7 +72,8 @@ def eudr_usage_payload(
     included = int(billing.get("included_parcels", EUDR_INCLUDED_PARCELS) or EUDR_INCLUDED_PARCELS)
     quota_allowance = int(billing.get("quota_allowance", included) or 0)
     quota_remaining = int(billing.get("quota_remaining", max(quota_allowance - period_used, 0)) or 0)
-    quota_used = max(quota_allowance - quota_remaining, 0)
+    quota_overage = int(billing.get("quota_overage_parcels", 0) or 0)
+    quota_used = max(quota_allowance - quota_remaining, 0) + quota_overage
     overage_parcels = max(period_used - included, 0)
 
     next_threshold, next_rate = eudr_next_tier(period_used)

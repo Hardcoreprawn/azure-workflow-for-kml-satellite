@@ -292,8 +292,12 @@ def _handle_event(event: dict[str, Any]) -> None:
     obj = event_data.get("object", {}) if isinstance(event_data, dict) else {}
     obj = obj if isinstance(obj, dict) else {}
 
-    # Map Stripe customer to our user_id via client_reference_id or metadata
     metadata = obj.get("metadata", {})
+    if isinstance(metadata, dict) and str(metadata.get("product", "")).strip().lower() == "eudr":
+        logger.info("Ignoring retired EUDR Stripe event %s", event_type)
+        return
+
+    # Map Stripe customer to our user_id via client_reference_id or metadata
     user_id = (
         obj.get("client_reference_id")
         or (metadata.get("user_id") if isinstance(metadata, dict) else None)

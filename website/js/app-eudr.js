@@ -16,16 +16,47 @@
   var _apiFetch = null;
   var _getApiReady = null;
   var _getAccount = null;
+  var _onVerificationChange = null;
   var _billingSnapshot = null;
+  var _periodRefreshTimer = null;
 
   function init(deps) {
     _apiFetch    = deps.apiFetch    || _apiFetch;
     _getApiReady = deps.getApiReady || _getApiReady;
     _getAccount  = deps.getAccount  || _getAccount;
+    _onVerificationChange = deps.onVerificationChange || _onVerificationChange;
     // Keep backward compatibility for existing consumers (e.g. cost estimate).
     window.eudrBillingData = function () {
-      return _billingSnapshot && _billingSnapshot.usage_verified ? _billingSnapshot : null;
+      if (!_billingSnapshot || !_billingSnapshot.usage_verified) return null;
+      if (Date.parse(_billingSnapshot.period_end) > Date.now()) return _billingSnapshot;
+      setBillingSnapshot(null);
+      return null;
     };
+    if (document.addEventListener) {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible' && _getAccount && _getAccount()) loadUsage();
+      });
+    }
+    if (window.addEventListener) {
+      window.addEventListener('focus', function () {
+        if (_getAccount && _getAccount()) loadUsage();
+      });
+    }
+  }
+
+  function setBillingSnapshot(snapshot) {
+    if (!snapshot && _periodRefreshTimer !== null) {
+      clearTimeout(_periodRefreshTimer);
+      _periodRefreshTimer = null;
+    }
+    _billingSnapshot = snapshot;
+    if (_onVerificationChange) {
+      try {
+        _onVerificationChange();
+      } catch (e) {
+        console.warn('EUDR preflight refresh error:', e);
+      }
+    }
   }
 
   function setHeroParcels(quotaUsed, quotaAllowance, periodUsed, overage, billing) {
@@ -69,7 +100,7 @@
   }
 
   async function refreshBillingSnapshot() {
-    _billingSnapshot = null;
+    setBillingSnapshot(null);
     try {
       var billingRes = await _apiFetch('/api/eudr/billing');
       if (!billingRes.ok) return;
@@ -80,9 +111,15 @@
   }
 
   async function loadUsage() {
-    if (_getApiReady) await _getApiReady();
+    try {
+      if (_getApiReady) await _getApiReady();
+    } catch (e) {
+      setBillingSnapshot(null);
+      setUsageUnavailable();
+      return;
+    }
     if (!_getAccount || !_getAccount()) {
-      _billingSnapshot = null;
+      setBillingSnapshot(null);
       setUsageUnavailable();
       return;
     }
@@ -100,23 +137,34 @@
 
       var res = await _apiFetch('/api/eudr/usage');
       if (!res.ok) {
-        _billingSnapshot = null;
+        setBillingSnapshot(null);
         setUsageUnavailable();
         return;
       }
       var data = await res.json();
       var cur = data.current || {};
+      var periodParcelsUsed = cur.periodParcelsUsed;
+      var tariffIncludedParcels = cur.includedParcels;
+      var billingPeriodEnd = _billingSnapshot ? Date.parse(_billingSnapshot.period_end) : NaN;
       var isNoChargePilot = Boolean(
         _billingSnapshot && _billingSnapshot.org_id && _billingSnapshot.period_start && _billingSnapshot.period_end &&
         _billingSnapshot.billing_mode === 'free_pilot' &&
         _billingSnapshot.chargeable === false && cur.billingMode === 'free_pilot' &&
         cur.chargeable === false && cur.orgId === _billingSnapshot.org_id &&
-        cur.periodStart === _billingSnapshot.period_start && cur.periodEnd === _billingSnapshot.period_end
+        cur.periodStart === _billingSnapshot.period_start && cur.periodEnd === _billingSnapshot.period_end &&
+        Number.isFinite(periodParcelsUsed) && periodParcelsUsed >= 0 &&
+        Number.isFinite(tariffIncludedParcels) && tariffIncludedParcels >= 0 &&
+        Number.isFinite(billingPeriodEnd) && billingPeriodEnd > Date.now()
       );
       var pilotBilling = isNoChargePilot
-        ? Object.assign({}, _billingSnapshot, { usage_verified: true })
+        ? Object.assign({}, _billingSnapshot, {
+          period_parcels_used: periodParcelsUsed,
+          included_parcels: tariffIncludedParcels,
+          usage_verified: true,
+        })
         : null;
-      _billingSnapshot = pilotBilling;
+      setBillingSnapshot(pilotBilling);
+      if (isNoChargePilot) schedulePeriodRefresh(_billingSnapshot.period_end);
       var planNoteEl = document.getElementById('app-hero-plan-note');
       if (planNoteEl) {
         planNoteEl.textContent = isNoChargePilot ? 'Free pilot · no charges' : 'Billing status unavailable';
@@ -164,8 +212,21 @@
       }
     } catch (e) {
       console.warn('EUDR usage load error:', e);
+      setBillingSnapshot(null);
       setUsageUnavailable();
     }
+  }
+
+  function schedulePeriodRefresh(periodEnd) {
+    if (typeof setTimeout !== 'function') return;
+    if (_periodRefreshTimer !== null) clearTimeout(_periodRefreshTimer);
+    var periodEndMs = Date.parse(periodEnd);
+    if (!Number.isFinite(periodEndMs) || periodEndMs <= Date.now()) return;
+    var delay = Math.min(periodEndMs - Date.now() + 1, 2147483647);
+    _periodRefreshTimer = setTimeout(function () {
+      _periodRefreshTimer = null;
+      return loadUsage();
+    }, delay);
   }
 
   function formatCurrencyGbp(amount) {
@@ -232,24 +293,31 @@
     if (!profile || !profile.enableParcelCostEstimate || !parcelCount) return '—';
     var billing = billingSnapshot || (typeof window.eudrBillingData === 'function' ? window.eudrBillingData() : null);
     if (!billing) return '—';
+    var billingPeriodEnd = Date.parse(billing.period_end);
 
     if (
       billing.billing_mode !== 'free_pilot' ||
       billing.chargeable !== false ||
-      billing.usage_verified !== true
+      billing.usage_verified !== true ||
+      !Number.isFinite(billing.period_parcels_used) ||
+      billing.period_parcels_used < 0 ||
+      !Number.isFinite(billing.included_parcels) ||
+      billing.included_parcels < 0 ||
+      !Number.isFinite(billingPeriodEnd) ||
+      billingPeriodEnd <= Date.now()
     ) return '—';
 
-    var used = Math.max(Number(billing.period_parcels_used) || 0, 0);
-    var included = Math.max(Number(billing.included_parcels) || 0, 0);
+    var used = billing.period_parcels_used;
+    var included = billing.included_parcels;
     var remainingIncluded = Math.max(included - used, 0);
     if (parcelCount <= remainingIncluded) {
-      return 'Within pilot allowance · no charge';
+      return 'Within proposed ' + included + '-parcel tariff inclusion · excludes proposed £49 monthly base · no charge during pilot; organisation quota still applies';
     }
 
     var overageParcels = parcelCount - remainingIncluded;
     var periodUsageBeforeOverage = Math.max(used, included);
     var estimate = estimateTieredEudrOverage(overageParcels, periodUsageBeforeOverage);
-    return formatCurrencyGbp(estimate.total) + ' shadow overage (' + overageParcels + ' × ' + estimate.rateLabel + ') · no charge during pilot';
+    return formatCurrencyGbp(estimate.total) + ' shadow overage (' + overageParcels + ' × ' + estimate.rateLabel + ') · excludes proposed £49 monthly base · no charge during pilot; organisation quota still applies';
   }
 
   window.CanopexEudr = {

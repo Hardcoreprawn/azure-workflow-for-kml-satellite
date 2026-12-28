@@ -38,6 +38,7 @@
 
   // KMZ bytes to upload — set by loadAnalysisFile, cleared on manual text edit.
   var _pendingKmzBytes = null;
+  var _lastPreflightAoiCount = null;
 
   // ── KMZ ZIP builder ───────────────────────────────────────────
   // Uses vendored fflate (website/vendor/fflate/fflate.js, MIT licensed) —
@@ -235,6 +236,12 @@
     costEl.textContent = estimateText;
   }
 
+  function refreshCostEstimate() {
+    renderPreflightCost(_lastPreflightAoiCount === null
+      ? null
+      : computeEudrCostEstimate(_lastPreflightAoiCount));
+  }
+
   // ── Input tab switching (KML / CSV) ──────────────────────────
 
   function switchInputTab(tabName) {
@@ -337,6 +344,7 @@
 
     var trimmed = parseKmlText(text);
     if (!trimmed) {
+      _lastPreflightAoiCount = null;
       if (_onPreflightUpdate) _onPreflightUpdate(null);
       headlineEl.textContent = 'Awaiting KML';
       modeEl.textContent = 'No file yet';
@@ -356,6 +364,7 @@
     var preflight = buildAnalysisPreflight(trimmed);
     if (_onPreflightUpdate) _onPreflightUpdate(preflight);
     if (preflight && preflight.error) {
+      _lastPreflightAoiCount = null;
       headlineEl.textContent = 'KML needs attention';
       modeEl.textContent = 'Check geometry';
       summaryEl.textContent = preflight.error;
@@ -370,6 +379,7 @@
     }
 
     headlineEl.textContent = preflight.aoiCount + '-AOI request ready';
+    _lastPreflightAoiCount = preflight.aoiCount;
     modeEl.textContent = preflight.processingMode;
     summaryEl.textContent = preflight.summary;
     featuresEl.textContent = String(preflight.featureCount);
@@ -466,6 +476,7 @@
   window.CanopexAnalysisPreflight = {
     init: init,
     updateAnalysisPreflight: updateAnalysisPreflight,
+    refreshCostEstimate: refreshCostEstimate,
     loadAnalysisFile: loadAnalysisFile,
     switchInputTab: switchInputTab,
     convertCSVToKml: convertCSVToKml,

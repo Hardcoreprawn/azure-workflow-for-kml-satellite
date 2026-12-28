@@ -9,11 +9,26 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '../..');
 const SCRIPT = fs.readFileSync(path.join(ROOT, 'website/js/app-run-lifecycle.js'), 'utf8');
 
-function loadLifecycle(apiFetch) {
+function loadLifecycle(apiFetch, dependencies = {}) {
   const window = {};
-  const sandbox = vm.createContext({ window, console });
+  const nodes = dependencies.nodes || {};
+  const document = { getElementById: (id) => nodes[id] || null };
+  const sandbox = vm.createContext({ window, document, console, setTimeout: () => 1, clearTimeout: () => {} });
   vm.runInContext(SCRIPT, sandbox);
-  window.CanopexRunLifecycle.init({ apiFetch });
+  window.CanopexRunLifecycle.init({
+    apiFetch,
+    getAccount: () => ({ id: 'user-1' }),
+    authEnabled: () => false,
+    getAnalysisDraftSummary: () => ({
+      featureCount: 1,
+      aoiCount: 1,
+      maxSpreadKm: 0,
+      totalAreaHa: 1,
+      largestAreaHa: 1,
+      processingMode: 'standard',
+    }),
+    ...dependencies,
+  });
   return window.CanopexRunLifecycle;
 }
 
@@ -73,3 +88,45 @@ test('workspace preflight preserves the sign-in message for rejected 401 respons
     /Sign in before creating a workspace and uploading an analysis/
   );
 });
+
+test('successful analysis queue refreshes EUDR usage after reservation', async () => {
+  const nodes = {
+    'app-analysis-submit-btn': { disabled: false, textContent: '' },
+    'app-analysis-kml': { value: '<kml></kml>' },
+  };
+  let usageRefreshes = 0;
+  const lifecycle = loadLifecycle(async (url, options) => {
+    if (url === '/api/org') {
+      return { status: 200, json: async () => ({ org: { org_id: 'org-1' } }) };
+    }
+    if (url === '/api/upload/token') {
+      return { json: async () => ({}) };
+    }
+    if (url === '/api/analysis/submit') {
+      return { json: async () => ({ instance_id: 'run-1' }) };
+    }
+    throw new Error('Unexpected request: ' + url + ' ' + JSON.stringify(options));
+  }, {
+    nodes,
+    loadEudrUsage: async () => { usageRefreshes += 1; },
+  });
+
+  await lifecycle.queueAnalysis();
+
+  assert.equal(usageRefreshes, 1);
+});
+
+for (const runtimeStatus of ['Completed', 'Failed']) {
+  test(`terminal ${runtimeStatus.toLowerCase()} run refreshes EUDR usage`, async () => {
+    let usageRefreshes = 0;
+    const lifecycle = loadLifecycle(async () => ({
+      json: async () => ({ runtimeStatus }),
+    }), {
+      loadEudrUsage: async () => { usageRefreshes += 1; },
+    });
+
+    await lifecycle.pollAnalysisRun('run-terminal');
+
+    assert.equal(usageRefreshes, 1);
+  });
+}

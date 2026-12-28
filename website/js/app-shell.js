@@ -280,6 +280,9 @@
     getApiReady: function () { return apiDiscoveryReady; },
     getAccount: runtimeModule.getAccount,
     authEnabled: authEnabled,
+    onVerificationChange: function () {
+      if (preflightModule.refreshCostEstimate) preflightModule.refreshCostEstimate();
+    },
   });
 
   initModule(evidencePanelsModule, {
@@ -371,6 +374,7 @@
       setAnalysisHistoryLoaded: runtimeModule.setAnalysisHistoryLoaded,
       selectAnalysisRun: historyUiModule.selectAnalysisRun,
       loadBillingStatus: billingModule.load,
+      loadEudrUsage: eudrModule.loadUsage,
       loadAnalysisHistory: appRuns.loadHistory,
       openBillingUpgrade: billingModule.manage,
       loadRunEvidence: evidenceDisplayModule.load,
