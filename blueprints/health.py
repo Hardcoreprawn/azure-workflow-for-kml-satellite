@@ -4,6 +4,8 @@ NOTE: Do NOT add ``from __future__ import annotations`` to blueprint modules.
 See blueprints/pipeline.py module docstring for details.
 """
 
+import base64
+import binascii
 import json
 import logging
 import re
@@ -14,7 +16,7 @@ from urllib.parse import urlparse
 import azure.functions as func
 
 from treesight import __git_sha__, __version__
-from treesight.constants import API_CONTRACT_VERSION
+from treesight.constants import API_CONTRACT_VERSION, MAX_FEATURES_PER_KML, MAX_KML_FILE_SIZE_BYTES
 
 from ._helpers import cors_headers, cors_preflight
 
@@ -37,6 +39,38 @@ def _pipeline_smoke_allowed(req: func.HttpRequest) -> bool:
     hostname = (urlparse(req.url).hostname or "").lower()
     match = _INTERNAL_SMOKE_HOST_RE.fullmatch(hostname)
     return bool(match and match.group(1) == "dev")
+
+
+def _decode_pipeline_smoke_request(req: func.HttpRequest) -> tuple[str, bytes] | None:
+    try:
+        request_body = req.get_json()
+        instance_id = request_body.get("instance_id") if isinstance(request_body, dict) else None
+        kml_base64 = request_body.get("kml_base64") if isinstance(request_body, dict) else None
+        if (
+            not isinstance(request_body, dict)
+            or set(request_body) != {"instance_id", "kml_base64"}
+            or not isinstance(instance_id, str)
+            or str(uuid.UUID(instance_id)) != instance_id
+            or not isinstance(kml_base64, str)
+            or len(kml_base64) > ((MAX_KML_FILE_SIZE_BYTES + 2) // 3) * 4
+        ):
+            return None
+        kml_bytes = base64.b64decode(kml_base64, validate=True)
+    except (ValueError, TypeError, AttributeError, binascii.Error):
+        return None
+    if len(kml_bytes) > MAX_KML_FILE_SIZE_BYTES:
+        return None
+    return instance_id, kml_bytes
+
+
+def _pipeline_smoke_parcel_count(kml_bytes: bytes) -> int | None:
+    try:
+        from treesight.pipeline.ingestion import parse_kml_bytes
+
+        parcel_count = len(parse_kml_bytes(kml_bytes, source_file="pipeline-smoke.kml"))
+    except ValueError:
+        return None
+    return parcel_count if 0 < parcel_count <= MAX_FEATURES_PER_KML else None
 
 
 @probes_bp.route(route="health", methods=["GET", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
@@ -133,12 +167,12 @@ def pipeline_smoke_reservation(req: func.HttpRequest) -> func.HttpResponse:
     if not _pipeline_smoke_allowed(req):
         return func.HttpResponse(status_code=404)
 
-    try:
-        request_body = req.get_json()
-        instance_id = request_body.get("instance_id") if isinstance(request_body, dict) else None
-        if not isinstance(instance_id, str) or str(uuid.UUID(instance_id)) != instance_id:
-            return func.HttpResponse(status_code=400)
-    except (ValueError, TypeError, AttributeError):
+    request_data = _decode_pipeline_smoke_request(req)
+    if request_data is None:
+        return func.HttpResponse(status_code=400)
+    instance_id, kml_bytes = request_data
+    parcel_count = _pipeline_smoke_parcel_count(kml_bytes)
+    if parcel_count is None:
         return func.HttpResponse(status_code=400)
 
     from treesight.billing.accounting import QuotaExhaustedError, reserve_run
@@ -173,7 +207,7 @@ def pipeline_smoke_reservation(req: func.HttpRequest) -> func.HttpResponse:
         reservation = reserve_run(
             org_id=_PIPELINE_SMOKE_ORG_ID,
             user_id=_PIPELINE_SMOKE_USER_ID,
-            parcel_count=1,
+            parcel_count=parcel_count,
             is_eudr=False,
             instance_id=instance_id,
         )
@@ -194,6 +228,7 @@ def pipeline_smoke_reservation(req: func.HttpRequest) -> func.HttpResponse:
                 "org_id": reservation.org_id,
                 "user_id": reservation.user_id,
                 "instance_id": reservation.instance_id,
+                "parcel_count": reservation.parcel_count,
             }
         ),
         status_code=200,

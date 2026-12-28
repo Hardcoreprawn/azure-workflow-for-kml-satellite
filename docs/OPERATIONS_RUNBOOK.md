@@ -877,7 +877,7 @@ until separately authorized. No ownership migration is made by this documentatio
    Deploy workflow note: compute and orchestrator readiness probes run in parallel and both must pass.
    Rollback is conditional on captured previous images and updated hosts, followed by health checks. It does not restore infrastructure, app settings or the website, and is not full transaction verification.
 8. Verify Event Grid subscription reconciliation succeeds.
-9. Require the applicable workflow smoke steps to pass and inspect their actual evidence limits below. The nonproduction async smoke reserves one parcel in the stable internal org, creates a demo-tier ticket/source blob and polls Durable management status; it is not an authenticated browser upload journey.
+9. Require the applicable workflow smoke steps to pass and inspect their actual evidence limits below. The nonproduction async smoke reserves the parsed KML parcel count in the stable internal org, creates an enterprise-tier ticket/source blob and polls Durable management status; it is not an authenticated browser upload journey.
 10. `/api/analysis/submit` must reject unauthenticated callers before any upload or orchestration work begins.
 11. `/api/analysis/submit` persists the ticket/source and returns `202`; Event Grid admits the run asynchronously. Verify that admission and idempotency, not merely HTTP acceptance, succeeded.
 12. Treat Function App managed identity as a deploy contract (both apps must remain `SystemAssigned` with non-empty `principalId`); deploy fails fast if identity drifts.
@@ -959,7 +959,7 @@ calls `/api/internal-smoke` on the allowed API-facing hostname. The latter is a
 static response check, not a pipeline transaction. The nonproduction
 [pipeline smoke](../scripts/pipeline_smoke.py) writes a demo ticket/KML and polls
 the keyed Durable management endpoint for `Completed`, printing output counts.
-It first obtains a function-scoped key and reserves one parcel through the
+It first obtains a function-scoped key and reserves the parsed parcel count through the
 dev-only `POST /api/pipeline-smoke-reservation` endpoint. That endpoint lazily
 creates `org-canopex-pipeline-smoke` for the synthetic user
 `canopex-pipeline-smoke`; the user receives the standard enterprise limit of
@@ -1018,7 +1018,7 @@ parcel through org accounting. The synthetic user receives the standard
 enterprise plan limit (10,000 parcels per UTC month) through the subscription
 owner, with no Stripe customer/subscription record. The endpoint refuses to
 reuse the org if it has additional members or the synthetic identity has
-Stripe-backed billing. Successful smoke runs consume one parcel, and quota
+Stripe-backed billing. Successful smoke runs consume the parsed parcel count, and quota
 exhaustion fails the deployment smoke rather than bypassing accounting. The
 endpoint is not exposed on production ingress and does not accept caller-selected
 orgs, users or parcel counts.

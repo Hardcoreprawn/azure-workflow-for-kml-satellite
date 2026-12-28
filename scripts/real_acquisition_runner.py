@@ -72,7 +72,7 @@ from e2e_local import (
     stop_func_host,
     wait_for_func_host,
 )
-from simulate_upload import DEFAULT_CONTAINER, fire_event_grid, upload_kml
+from simulate_upload import DEFAULT_CONTAINER, EventGridDeliveryError, fire_event_grid, upload_kml
 
 from treesight.billing.accounting import finalize_run, reserve_run
 from treesight.constants import LOCAL_AUDIT_MAX_ARTIFACT_BYTES
@@ -385,8 +385,9 @@ def run_fixture(fixture: Path, *, formats: tuple[str, ...], org_id: str) -> bool
     blob_name, blob_url, content_length = upload_kml(fixture, DEFAULT_CONTAINER)
     try:
         fire_event_grid(blob_url, blob_name, content_length, DEFAULT_CONTAINER, event_id=instance_id)
-    except RuntimeError:
-        _refund_unpublished_reservation(org_id, instance_id)
+    except EventGridDeliveryError as exc:
+        if exc.status_code in {400, 401, 403, 404, 405}:
+            _refund_unpublished_reservation(org_id, instance_id)
         raise
     print(f"  instance_id: {instance_id}")
     dest_dir = OUTPUT_DIR / fixture.stem / instance_id

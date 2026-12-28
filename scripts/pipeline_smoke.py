@@ -35,6 +35,7 @@ Azure CLI (``az``) must be authenticated before this script is invoked.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import subprocess
 import sys
@@ -44,10 +45,18 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import TypedDict, cast
 
 _TASK_HUB = "DurableFunctionsHub"
 _INPUT_CONTAINER = "kml-input"
 _TERMINAL_STATUSES = frozenset({"Completed", "Failed", "Canceled", "Terminated"})
+
+
+class PipelineSmokeReservation(TypedDict):
+    org_id: str
+    user_id: str
+    instance_id: str
+    parcel_count: int
 
 
 def get_storage_key(storage_account: str, resource_group: str) -> str:
@@ -94,7 +103,7 @@ def upload_smoke_blobs(
     """Write the smoke ticket then the KML blob to trigger the Durable pipeline.
 
     The ticket must land before the KML blob so the blob_trigger can read it.
-    The stable internal smoke org's one-parcel reservation is finalized like
+    The stable internal smoke org's KML-derived reservation is finalized like
     any other org-backed run; its synthetic enterprise entitlement is the
     safety bound and has no Stripe customer or subscription.
     Uses ``az storage blob upload --account-key`` so no Storage Blob Data RBAC
@@ -102,7 +111,7 @@ def upload_smoke_blobs(
     """
     ticket: dict[str, str] = {
         "user_id": user_id,
-        "tier": "demo",
+        "tier": "enterprise",
         "correlation_id": instance_id,
         "org_id": org_id,
     }
@@ -268,12 +277,15 @@ def create_pipeline_smoke_reservation(
     orch_hostname: str,
     function_key: str,
     instance_id: str,
-) -> dict[str, str]:
+    kml_bytes: bytes,
+) -> PipelineSmokeReservation:
     """Ask the dev orchestrator to reserve one run for its stable smoke org."""
     request = urllib.request.Request(
         f"https://{orch_hostname}/api/pipeline-smoke-reservation",
-        data=json.dumps({"instance_id": instance_id}).encode(),
-        headers={"x-functions-key": function_key},
+        data=json.dumps(
+            {"instance_id": instance_id, "kml_base64": base64.b64encode(kml_bytes).decode("ascii")}
+        ).encode(),
+        headers={"x-functions-key": function_key, "Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=30) as response:
@@ -282,9 +294,12 @@ def create_pipeline_smoke_reservation(
         not isinstance(payload.get(key), str) or not payload[key] for key in ("org_id", "user_id", "instance_id")
     ):
         raise RuntimeError("Pipeline smoke reservation endpoint returned an invalid receipt")
+    parcel_count = payload.get("parcel_count")
+    if not isinstance(parcel_count, int) or isinstance(parcel_count, bool) or parcel_count <= 0:
+        raise RuntimeError("Pipeline smoke reservation endpoint returned an invalid parcel count")
     if payload["instance_id"] != instance_id:
         raise RuntimeError("Pipeline smoke reservation endpoint returned a different instance ID")
-    return payload
+    return cast(PipelineSmokeReservation, payload)
 
 
 def poll_orchestration(
@@ -357,8 +372,8 @@ def main() -> None:
     smoke_function_key = get_pipeline_smoke_function_key(args.resource_group, args.orch_app_name)
 
     instance_id = str(uuid.uuid4())
-    print("Reserving one parcel in the stable pipeline smoke org…")
-    reservation = create_pipeline_smoke_reservation(args.orch_hostname, smoke_function_key, instance_id)
+    print("Reserving the parsed parcels in the stable pipeline smoke org…")
+    reservation = create_pipeline_smoke_reservation(args.orch_hostname, smoke_function_key, instance_id, kml_bytes)
     instance_id = reservation["instance_id"]
     print(f"Pipeline smoke test  instance_id={instance_id}")
 

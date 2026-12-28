@@ -89,13 +89,28 @@ def test_fire_event_grid_raises_on_rejected_webhook(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(simulate_upload.httpx, "post", _fake_post)
 
-    with pytest.raises(RuntimeError, match="HTTP 401"):
+    with pytest.raises(simulate_upload.EventGridDeliveryError, match="HTTP 401") as raised:
         simulate_upload.fire_event_grid(
             blob_url="http://127.0.0.1:10000/devstoreaccount1/kml-input/file.kml",
             blob_name="file.kml",
             content_length=123,
             container="kml-input",
         )
+    assert raised.value.status_code == 401
+
+
+def test_fire_event_grid_preserves_ambiguous_server_error_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(simulate_upload.httpx, "post", lambda *_args, **_kwargs: _DummyResponse(500, "unknown"))
+
+    with pytest.raises(simulate_upload.EventGridDeliveryError) as raised:
+        simulate_upload.fire_event_grid(
+            blob_url="http://127.0.0.1:10000/devstoreaccount1/kml-input/file.kml",
+            blob_name="file.kml",
+            content_length=123,
+            container="kml-input",
+        )
+
+    assert raised.value.status_code == 500
 
 
 def test_fire_event_grid_honours_func_base_override(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -568,10 +568,25 @@ def test_ticket_failure_prevents_event(monkeypatch: pytest.MonkeyPatch, proof_ru
 
 
 def test_rejected_event_refunds_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
-    monkeypatch.setattr(runner, "fire_event_grid", Mock(side_effect=RuntimeError("event rejected")))
+    monkeypatch.setattr(
+        runner,
+        "fire_event_grid",
+        Mock(side_effect=runner.EventGridDeliveryError(401, "event rejected")),
+    )
     with pytest.raises(RuntimeError, match="event rejected"):
         runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
     runner.finalize_run.assert_called_once_with(org_id="local-org", instance_id="current-run", status="failed")
+
+
+def test_ambiguous_event_grid_5xx_keeps_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
+    monkeypatch.setattr(
+        runner,
+        "fire_event_grid",
+        Mock(side_effect=runner.EventGridDeliveryError(500, "Event Grid response HTTP 500")),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_not_called()
 
 
 def test_ambiguous_blob_upload_keeps_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:

@@ -1817,7 +1817,7 @@ class TestBlobTriggerIngress:
         from blueprints.pipeline.blob_trigger import _start_or_reuse_orchestration
 
         marker = {}
-        claim_owner = {"value": None}
+        claim_owner = {"value": None, "generation": 0}
         started = []
 
         class MarkerClient:
@@ -1860,11 +1860,16 @@ class TestBlobTriggerIngress:
                 await _start_or_reuse_orchestration(winner, "inst-overlap", {}, org_id="org-1")
                 return None
 
-        def claim_run(*, org_id, instance_id, claim_id, previous_claim_id):
+        def claim_run(*, org_id, instance_id, claim_id, previous_claim_id, claim_generation):
             assert org_id == "org-1"
             assert instance_id == "inst-overlap"
-            if claim_owner["value"] in (None, previous_claim_id, claim_id):
+            if (
+                claim_owner["value"] is None
+                or claim_owner["value"] == claim_id
+                or (claim_owner["value"] == previous_claim_id and claim_generation > claim_owner["generation"])
+            ):
                 claim_owner["value"] = claim_id
+                claim_owner["generation"] = claim_generation
                 return True
             return False
 
@@ -1892,7 +1897,9 @@ class TestBlobTriggerIngress:
         assert mock_claim.call_args_list[1].kwargs["previous_claim_id"] == "attempt-a"
         mock_release.assert_called_once_with(org_id="org-1", instance_id="inst-overlap", claim_id="attempt-a")
         assert claim_owner["value"] == "attempt-b"
+        assert claim_owner["generation"] == 2
         assert marker["claim_id"] == "attempt-b"
+        assert marker["claim_generation"] == 2
 
     def test_marker_takeover_preserves_reservation_owner_across_claim_crash(self):
         from types import SimpleNamespace
@@ -1955,7 +1962,7 @@ class TestBlobTriggerIngress:
             assert asyncio.run(_start_or_reuse_orchestration(client, "inst-crash-window", {}, org_id="org-1")) is True
 
         assert [call["previous_claim_id"] for call in claim_calls] == ["attempt-a", "attempt-a"]
-        assert started == ["inst-crash-window"]
+        assert [call["claim_generation"] for call in claim_calls] == [2, 3]
         assert started == ["inst-crash-window"]
 
     def test_uncertain_reservation_claim_failure_keeps_marker_for_retry(self):

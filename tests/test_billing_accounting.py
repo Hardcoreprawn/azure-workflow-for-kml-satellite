@@ -632,6 +632,7 @@ class TestPeriodRollover:
                         "ts": "2026-06-10T00:00:00+00:00",
                         "claimed": True,
                         "claim_id": "attempt-a",
+                        "claim_generation": 1,
                     }
                 },
                 "finalized_instance_ids": [],
@@ -651,6 +652,7 @@ class TestPeriodRollover:
                     instance_id="inst-owned",
                     claim_id="attempt-b",
                     previous_claim_id="attempt-a",
+                    claim_generation=2,
                 )
                 is True
             )
@@ -669,6 +671,56 @@ class TestPeriodRollover:
 
         assert "claimed" not in org["usage"]["reservations"]["inst-owned"]
         assert "claim_id" not in org["usage"]["reservations"]["inst-owned"]
+        assert "claim_generation" not in org["usage"]["reservations"]["inst-owned"]
+
+    def test_stale_claim_generation_cannot_take_ownership_back(self):
+        from treesight.billing.accounting import claim_run, release_run_claim
+
+        org = _org(
+            usage={
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-fenced": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": False,
+                        "ts": "2026-06-10T00:00:00+00:00",
+                        "claimed": True,
+                        "claim_id": "attempt-c",
+                        "claim_root_id": "attempt-a",
+                        "claim_generation": 3,
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        _state, read, replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch("treesight.billing.accounting._now", return_value=datetime(2026, 6, 15, tzinfo=UTC)),
+        ):
+            assert (
+                claim_run(
+                    org_id="org-1",
+                    instance_id="inst-fenced",
+                    claim_id="attempt-b",
+                    previous_claim_id="attempt-a",
+                    claim_generation=2,
+                )
+                is False
+            )
+            assert release_run_claim(org_id="org-1", instance_id="inst-fenced", claim_id="attempt-b") is False
+
+        reservation = org["usage"]["reservations"]["inst-fenced"]
+        assert reservation["claim_id"] == "attempt-c"
+        assert reservation["claim_generation"] == 3
 
     def test_record_terminal_status_updates_claimed_reservation(self):
         from treesight.billing.accounting import record_run_terminal_status

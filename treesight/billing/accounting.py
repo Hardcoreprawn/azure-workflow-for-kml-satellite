@@ -381,6 +381,7 @@ def claim_run(
     instance_id: str,
     claim_id: str,
     previous_claim_id: str | None = None,
+    claim_generation: int | None = None,
 ) -> bool:
     """Claim a live reservation before orchestration admission.
 
@@ -389,6 +390,10 @@ def claim_run(
     """
     if not claim_id:
         raise ValueError("claim_id must be non-empty")
+    if claim_generation is not None and (
+        not isinstance(claim_generation, int) or isinstance(claim_generation, bool) or claim_generation <= 0
+    ):
+        raise ValueError("claim_generation must be a positive integer")
 
     from treesight.storage.cosmos import (
         EtagPreconditionFailedError,
@@ -406,33 +411,15 @@ def claim_run(
 
         _ensure_usage_block(org, _now())
         _usage, reservation = _find_usage_for_finalization(org, instance_id)
-        if reservation is not None and reservation.get("terminal_status") in {"completed", "failed"}:
-            finalize_run(
-                org_id=org_id,
-                instance_id=instance_id,
-                status=reservation["terminal_status"],
-            )
-            logger.info("claim_run org=%s instance=%s is terminal; refusing restart", org_id, instance_id)
+        if reservation is not None and _finalize_terminal_claim(org_id, instance_id, reservation):
             return False
 
-        claimed = False
-        if reservation is not None:
-            current_claim_id = reservation.get("claim_id")
-            current_claim_root_id = reservation.get("claim_root_id")
-            currently_claimed = reservation.get("claimed") is True
-            claim_is_available = not currently_claimed and not current_claim_id
-            claim_is_reentrant = current_claim_id == claim_id
-            claim_is_transferable = bool(previous_claim_id) and (
-                current_claim_id == previous_claim_id or current_claim_root_id == previous_claim_id
-            )
-            claimed = claim_is_available or claim_is_reentrant or claim_is_transferable
-            if claimed:
-                reservation["claimed"] = True
-                reservation["claim_id"] = claim_id
-                if current_claim_id != claim_id:
-                    reservation["claimed_at"] = _now().isoformat()
-                if not current_claim_root_id:
-                    reservation["claim_root_id"] = previous_claim_id or claim_id
+        claimed = reservation is not None and _claim_reservation(
+            reservation,
+            claim_id=claim_id,
+            previous_claim_id=previous_claim_id,
+            claim_generation=claim_generation,
+        )
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)
@@ -450,6 +437,52 @@ def claim_run(
     raise ConcurrencyError(
         f"claim_run org={org_id} instance={instance_id}: {MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
     )
+
+
+def _finalize_terminal_claim(org_id: str, instance_id: str, reservation: dict[str, Any]) -> bool:
+    status = reservation.get("terminal_status")
+    if status not in {"completed", "failed"}:
+        return False
+    finalize_run(org_id=org_id, instance_id=instance_id, status=status)
+    logger.info("claim_run org=%s instance=%s is terminal; refusing restart", org_id, instance_id)
+    return True
+
+
+def _claim_reservation(
+    reservation: dict[str, Any],
+    *,
+    claim_id: str,
+    previous_claim_id: str | None,
+    claim_generation: int | None,
+) -> bool:
+    current_claim_id = reservation.get("claim_id")
+    current_claim_root_id = reservation.get("claim_root_id")
+    current_generation = reservation.get("claim_generation", 0)
+    if not isinstance(current_generation, int) or isinstance(current_generation, bool):
+        current_generation = 0
+
+    claim_is_available = reservation.get("claimed") is not True and not current_claim_id
+    claim_is_reentrant = current_claim_id == claim_id and (
+        claim_generation is None or current_generation == claim_generation
+    )
+    claim_is_transferable = (
+        bool(previous_claim_id)
+        and (current_claim_id == previous_claim_id or reservation.get("claim_root_id") == previous_claim_id)
+        and claim_generation is not None
+        and claim_generation > current_generation
+    )
+    if not (claim_is_available or claim_is_reentrant or claim_is_transferable):
+        return False
+
+    reservation["claimed"] = True
+    reservation["claim_id"] = claim_id
+    if claim_generation is not None:
+        reservation["claim_generation"] = claim_generation
+    if current_claim_id != claim_id:
+        reservation["claimed_at"] = _now().isoformat()
+    if not current_claim_root_id:
+        reservation["claim_root_id"] = previous_claim_id or claim_id
+    return True
 
 
 def release_run_claim(*, org_id: str, instance_id: str, claim_id: str) -> bool:
@@ -478,6 +511,7 @@ def release_run_claim(*, org_id: str, instance_id: str, claim_id: str) -> bool:
         del reservation["claim_id"]
         reservation.pop("claim_root_id", None)
         reservation.pop("claimed_at", None)
+        reservation.pop("claim_generation", None)
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)

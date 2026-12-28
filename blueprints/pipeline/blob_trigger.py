@@ -175,26 +175,38 @@ async def _claim_orchestration_marker(
     instance_id: str,
     marker_path: str,
     claim_id: str,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, int | None]:
     marker_data = {
         "instance_id": instance_id,
         "orchestrator": "treesight_orchestrator",
         "claim_id": claim_id,
         "reservation_claim_root_id": claim_id,
+        "claim_generation": 1,
     }
     if marker.create_json_if_absent(DEFAULT_INPUT_CONTAINER, marker_path, marker_data):
-        return True, None
+        return True, None, 1
 
     existing = await client.get_status(instance_id)
     if existing is not None:
         logger.info("Reused existing orchestration instance=%s", instance_id)
-        return False, None
+        return False, None, None
+
+    replacement_generation = 2
 
     def replacement_for_expired_marker(previous_marker: dict[str, Any]) -> dict[str, Any]:
+        nonlocal replacement_generation
         root_id = previous_marker.get("reservation_claim_root_id")
         if not isinstance(root_id, str) or not root_id:
             root_id = previous_marker.get("claim_id")
-        return {**marker_data, "reservation_claim_root_id": root_id or claim_id}
+        previous_generation = previous_marker.get("claim_generation", 1)
+        if not isinstance(previous_generation, int) or isinstance(previous_generation, bool) or previous_generation < 1:
+            previous_generation = 1
+        replacement_generation = previous_generation + 1
+        return {
+            **marker_data,
+            "reservation_claim_root_id": root_id or claim_id,
+            "claim_generation": replacement_generation,
+        }
 
     expired_marker = marker.replace_json_if_older_than(
         DEFAULT_INPUT_CONTAINER,
@@ -207,7 +219,7 @@ async def _claim_orchestration_marker(
     stored_root_id = expired_marker.get("reservation_claim_root_id") or expired_marker.get("claim_id")
     previous_claim_id = stored_root_id if isinstance(stored_root_id, str) else None
     logger.info("Reclaimed expired orchestration marker instance=%s", instance_id)
-    return True, previous_claim_id
+    return True, previous_claim_id, replacement_generation
 
 
 async def _start_or_reuse_orchestration(
@@ -222,7 +234,7 @@ async def _start_or_reuse_orchestration(
     claim_id = uuid.uuid4().hex
     marker_path = _orchestration_marker_path(instance_id)
     marker = BlobStorageClient()
-    marker_claimed, previous_claim_id = await _claim_orchestration_marker(
+    marker_claimed, previous_claim_id, claim_generation = await _claim_orchestration_marker(
         client,
         marker,
         instance_id,
@@ -241,6 +253,7 @@ async def _start_or_reuse_orchestration(
                 instance_id=instance_id,
                 claim_id=claim_id,
                 previous_claim_id=previous_claim_id,
+                claim_generation=claim_generation,
             )
         except Exception:
             logger.exception(
