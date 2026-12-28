@@ -472,6 +472,96 @@ class TestReserveRunRejections:
 
 
 class TestPeriodRollover:
+    def test_expired_claim_lease_refunds_and_rejects_late_claim(self):
+        from treesight.billing.accounting import claim_run
+        from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS
+
+        now = datetime(2026, 6, 15, tzinfo=UTC)
+        org = _org(
+            usage={
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-expired-claim": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": True,
+                        "ts": (now - timedelta(days=RESERVATION_CLAIM_LEASE_DAYS + 2)).isoformat(),
+                        "claimed": True,
+                        "claim_id": "lost-attempt",
+                        "claimed_at": (now - timedelta(days=RESERVATION_CLAIM_LEASE_DAYS + 1)).isoformat(),
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        _state, read, replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch("treesight.billing.accounting._now", return_value=now),
+        ):
+            assert claim_run(org_id="org-1", instance_id="inst-expired-claim", claim_id="late-attempt") is False
+
+        assert org["usage"]["reservations"] == {}
+        assert org["usage"]["runs_reserved"] == 0
+        assert org["usage"]["runs_refunded"] == 1
+        assert org["usage"]["member_used"]["u-pro"] == 0
+
+    def test_finalized_instance_replay_after_rollover_does_not_reserve_again(self):
+        from treesight.billing.accounting import ReservationAlreadyFinalizedError
+
+        now = datetime(2026, 7, 5, tzinfo=UTC)
+        org = _org(
+            usage={
+                "period_start": "2026-07-01T00:00:00+00:00",
+                "period_end": "2026-08-01T00:00:00+00:00",
+                "runs_reserved": 0,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {},
+                "finalized_instance_ids": [],
+                "member_used": {},
+            },
+        )
+        org["usage_history"] = [
+            {
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 0,
+                "runs_completed": 2,
+                "runs_refunded": 0,
+                "reservations": {},
+                "finalized_instance_ids": ["inst-finalized"],
+                "member_used": {"u-pro": 2},
+            }
+        ]
+        _state, read, replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch(_GET_SUB, return_value=_sub("pro")),
+            patch("treesight.billing.accounting._now", return_value=now),
+        ):
+            with pytest.raises(ReservationAlreadyFinalizedError):
+                reserve_run(
+                    org_id="org-1",
+                    user_id="u-pro",
+                    parcel_count=1,
+                    is_eudr=True,
+                    instance_id="inst-finalized",
+                )
+
+        assert org["usage"]["runs_reserved"] == 0
+        assert org["usage"]["reservations"] == {}
+        assert org["usage_history"][0]["finalized_instance_ids"] == ["inst-finalized"]
+
     def test_claim_transfer_and_release_are_owned_by_attempt(self):
         from treesight.billing.accounting import claim_run, release_run_claim
 
@@ -823,10 +913,10 @@ class TestPeriodRollover:
 
     def test_claimed_historical_reservation_survives_expiry_and_finalizes(self):
         from treesight.billing.accounting import claim_run
-        from treesight.constants import RESERVATION_RETENTION_DAYS
+        from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS
 
         claim_time = datetime(2026, 5, 31, tzinfo=UTC)
-        cleanup_time = claim_time + timedelta(days=RESERVATION_RETENTION_DAYS + 32)
+        cleanup_time = claim_time + timedelta(days=RESERVATION_CLAIM_LEASE_DAYS - 1)
         org = _org(
             members=[{"user_id": "u-pro", "role": "owner"}],
             usage={

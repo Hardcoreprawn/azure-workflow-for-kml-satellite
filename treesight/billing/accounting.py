@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from treesight.constants import RESERVATION_RETENTION_DAYS
+from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS, RESERVATION_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,10 @@ class QuotaExhaustedError(AccountingError):
 
 class MemberCapExceededError(AccountingError):
     reason = "member_cap_exceeded"
+
+
+class ReservationAlreadyFinalizedError(AccountingError):
+    reason = "reservation_already_finalized"
 
 
 class ConcurrencyError(AccountingError):
@@ -109,26 +113,41 @@ def _current_period_bounds(now: datetime) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 
+def _reservation_is_expired(reservation: dict[str, Any], now: datetime) -> bool:
+    retention_cutoff = now - timedelta(days=RESERVATION_RETENTION_DAYS)
+    try:
+        reserved_at = datetime.fromisoformat(str(reservation.get("ts", "")).replace("Z", "+00:00"))
+    except ValueError:
+        reserved_at = retention_cutoff - timedelta(microseconds=1)
+    if reserved_at.tzinfo is None:
+        reserved_at = reserved_at.replace(tzinfo=UTC)
+    if reserved_at >= retention_cutoff:
+        return False
+
+    terminal_status = reservation.get("terminal_status")
+    if reservation.get("claimed") is True and terminal_status not in {"completed", "failed"}:
+        claim_cutoff = now - timedelta(days=RESERVATION_CLAIM_LEASE_DAYS)
+        try:
+            claimed_at = datetime.fromisoformat(str(reservation.get("claimed_at", "")).replace("Z", "+00:00"))
+        except ValueError:
+            claimed_at = reserved_at
+        if claimed_at.tzinfo is None:
+            claimed_at = claimed_at.replace(tzinfo=UTC)
+        return claimed_at < claim_cutoff
+    return True
+
+
 def _expire_orphaned_reservations(usage: dict[str, Any], now: datetime) -> None:
     reservations = usage.get("reservations")
     if not isinstance(reservations, dict):
         return
 
-    cutoff = now - timedelta(days=RESERVATION_RETENTION_DAYS)
     for instance_id, reservation in list(reservations.items()):
         if not isinstance(reservation, dict):
             continue
-        try:
-            reserved_at = datetime.fromisoformat(str(reservation.get("ts", "")).replace("Z", "+00:00"))
-        except ValueError:
-            reserved_at = cutoff - timedelta(microseconds=1)
-        if reserved_at.tzinfo is None:
-            reserved_at = reserved_at.replace(tzinfo=UTC)
-        terminal_status = reservation.get("terminal_status")
-        if reserved_at >= cutoff or (
-            reservation.get("claimed") is True and terminal_status not in {"completed", "failed"}
-        ):
+        if not _reservation_is_expired(reservation, now):
             continue
+        terminal_status = reservation.get("terminal_status")
 
         parcel_count = int(reservation["parcel_count"])
         usage["runs_reserved"] = max(0, int(usage.get("runs_reserved", 0)) - parcel_count)
@@ -285,19 +304,21 @@ def reserve_run(
         _ensure_usage_block(org, now)
         usage = org["usage"]
 
-        # Idempotency — replay returns the existing receipt.
-        existing = usage.get("reservations", {}).get(instance_id)
-        if existing:
+        # Idempotency spans the current and retained historical periods.
+        existing_usage, existing_reservation = _find_usage_for_finalization(org, instance_id)
+        if existing_usage is not None and existing_reservation is None:
+            raise ReservationAlreadyFinalizedError(f"run {instance_id} was already finalized")
+        if existing_reservation is not None and existing_usage is not None:
             allowance = compute_pool_allowance(org)
-            in_flight = int(usage.get("runs_reserved", 0)) + int(usage.get("runs_completed", 0))
+            in_flight = int(existing_usage.get("runs_reserved", 0)) + int(existing_usage.get("runs_completed", 0))
             return Reservation(
                 org_id=org_id,
-                user_id=existing["user_id"],
+                user_id=existing_reservation["user_id"],
                 instance_id=instance_id,
-                parcel_count=int(existing["parcel_count"]),
-                is_eudr=bool(existing.get("is_eudr", False)),
-                period_start=usage["period_start"],
-                period_end=usage["period_end"],
+                parcel_count=int(existing_reservation["parcel_count"]),
+                is_eudr=bool(existing_reservation.get("is_eudr", False)),
+                period_start=existing_usage["period_start"],
+                period_end=existing_usage["period_end"],
                 pool_remaining=max(allowance - in_flight, 0),
             )
 
@@ -405,6 +426,8 @@ def claim_run(
             if claimed:
                 reservation["claimed"] = True
                 reservation["claim_id"] = claim_id
+                if current_claim_id != claim_id:
+                    reservation["claimed_at"] = _now().isoformat()
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)
@@ -448,6 +471,7 @@ def release_run_claim(*, org_id: str, instance_id: str, claim_id: str) -> bool:
             return False
         del reservation["claimed"]
         del reservation["claim_id"]
+        reservation.pop("claimed_at", None)
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)
