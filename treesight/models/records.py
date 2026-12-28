@@ -57,9 +57,8 @@ class RunRecord(BaseModel):
     tier_at_submission: str | None = None
     billing_type: str | None = None  # included | overage | free | demo
     overage_unit_price: float | None = None
-    billing_status: str | None = None  # pending | charged | refunded
-    payment_ref: str | None = None  # external ID from payment provider
-    refund_reason: str | None = None  # reason recorded when a charge is refunded
+    billing_status: str | None = None  # pending | shadow | refunded
+    refund_reason: str | None = None  # reason a local shadow entry is not chargeable
 
     # Resource consumption (#666)
     resource_summary: dict[str, Any] | None = None

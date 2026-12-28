@@ -437,6 +437,23 @@ Local validation loop (no Azure):
 2. `make test` for the suite; `make smoke` for host health.
 3. Exercise the pipeline end-to-end against Azurite with `make test-upload`.
 
+#### EUDR free pilot billing
+
+The EUDR pilot does not call Stripe or Metronome. Org reservations and completed
+parcel usage remain in the org usage record; the UI's graduated overage amount
+is shadow-only and must never be treated as a receivable, invoice, or collection
+request. The existing org monthly quota still gates submissions. Test the
+status and estimate contract with:
+
+```sh
+uv run pytest tests/test_eudr_billing.py tests/test_billing_accounting.py tests/test_eudr_billing_endpoints.py -q
+node --test tests/js/eudr-usage.test.js
+```
+
+A paid EUDR path requires
+a separate owner-approved provider decision, sandbox proof, invoice/access
+policy, and release review. Production deployment remains paused.
+
 The authenticated API-only journey is an explicit, separate gate. The ordinary
 `make verify-local` path remains token-free and does not claim authenticated API
 evidence; its Cosmos probe reads `/api/user`, a user-only route, and accepts only
@@ -860,7 +877,7 @@ until separately authorized. No ownership migration is made by this documentatio
    Deploy workflow note: compute and orchestrator readiness probes run in parallel and both must pass.
    Rollback is conditional on captured previous images and updated hosts, followed by health checks. It does not restore infrastructure, app settings or the website, and is not full transaction verification.
 8. Verify Event Grid subscription reconciliation succeeds.
-9. Require the applicable workflow smoke steps to pass and inspect their actual evidence limits below. The nonproduction async smoke creates a demo ticket/source blob and polls Durable management status; it is not an authenticated browser upload journey.
+9. Require the applicable workflow smoke steps to pass and inspect their actual evidence limits below. The nonproduction async smoke reserves the parsed KML parcel count in the stable internal org, creates an enterprise-tier ticket/source blob and polls Durable management status; it is not an authenticated browser upload journey.
 10. `/api/analysis/submit` must reject unauthenticated callers before any upload or orchestration work begins.
 11. `/api/analysis/submit` persists the ticket/source and returns `202`; Event Grid admits the run asynchronously. Verify that admission and idempotency, not merely HTTP acceptance, succeeded.
 12. Treat Function App managed identity as a deploy contract (both apps must remain `SystemAssigned` with non-empty `principalId`); deploy fails fast if identity drifts.
@@ -942,7 +959,14 @@ calls `/api/internal-smoke` on the allowed API-facing hostname. The latter is a
 static response check, not a pipeline transaction. The nonproduction
 [pipeline smoke](../scripts/pipeline_smoke.py) writes a demo ticket/KML and polls
 the keyed Durable management endpoint for `Completed`, printing output counts.
-It does not validate artifact existence or a signed-in user journey.
+It first obtains a function-scoped key and reserves the parsed parcel count through the
+dev-only `POST /api/pipeline-smoke-reservation` endpoint. That endpoint lazily
+creates `org-canopex-pipeline-smoke` for the synthetic user
+`canopex-pipeline-smoke`; the user receives the standard enterprise limit of
+10,000 parcels per UTC month without Stripe billing identifiers. The endpoint
+refuses to reuse an org with additional members or a Stripe-backed subscription.
+Successful deployment smokes consume org quota and exhaustion fails closed. It
+does not validate artifact existence or a signed-in user journey.
 
 **Proposed release gate (not wired into deploy):**
 [e2e_smoke_gate.py](../scripts/e2e_smoke_gate.py) is a separate tool, not invoked
@@ -986,6 +1010,18 @@ python scripts/pipeline_smoke.py \
 
 Uses `tests/fixtures/sample.kml` by default (`--kml-file` to override).
 Asserts `runtimeStatus == Completed` and prints `featureCount` / `aoiCount`.
+Before upload, the script requests a reservation from the Function-key-protected
+`POST /api/pipeline-smoke-reservation` endpoint on dev orchestrator ingress.
+That endpoint lazily provisions the fixed synthetic identity
+`canopex-pipeline-smoke` in `org-canopex-pipeline-smoke` and reserves exactly one
+parcel through org accounting. The synthetic user receives the standard
+enterprise plan limit (10,000 parcels per UTC month) through the subscription
+owner, with no Stripe customer/subscription record. The endpoint refuses to
+reuse the org if it has additional members or the synthetic identity has
+Stripe-backed billing. Successful smoke runs consume the parsed parcel count, and quota
+exhaustion fails the deployment smoke rather than bypassing accounting. The
+endpoint is not exposed on production ingress and does not accept caller-selected
+orgs, users or parcel counts.
 
 ### Duplicate-named AOI back-to-back smoke (local Azurite stack)
 

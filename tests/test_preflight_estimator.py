@@ -32,6 +32,10 @@ const context = {{
   console,
 }};
 vm.createContext(context);
+const fixedNow = Date.parse('2026-12-15T12:00:00+00:00');
+context.Date = class extends Date {{
+    static now() {{ return fixedNow; }}
+}};
 vm.runInContext(source, context);
 const profile = {{ enableParcelCostEstimate: true }};
 const billing = {json.dumps(billing)};
@@ -47,58 +51,89 @@ process.stdout.write(JSON.stringify(result));
     return json.loads(proc.stdout)
 
 
+def _pilot_billing(**fields: object) -> dict:
+    return {
+        "billing_mode": "free_pilot",
+        "chargeable": False,
+        "usage_verified": True,
+        "period_end": "2027-01-01T00:00:00+00:00",
+        **fields,
+    }
+
+
 class TestEudrCostEstimate:
     def test_fully_included_submission(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=6,
-            billing={"subscribed": True, "period_parcels_used": 4, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=4, included_parcels=10),
         )
-        assert result == "Included in your plan (0 remaining after this run)"
+        assert result == (
+            "Within proposed 10-parcel tariff inclusion · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_included_edge_exact_fills_quota(self) -> None:
         # Submitting exactly as many parcels as remain in quota → 0 remaining
         result = _compute_eudr_cost_estimate(
             parcel_count=10,
-            billing={"subscribed": True, "period_parcels_used": 0, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=0, included_parcels=10),
         )
-        assert result == "Included in your plan (0 remaining after this run)"
+        assert result == (
+            "Within proposed 10-parcel tariff inclusion · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_submission_partially_exceeds_included_quota(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=8,
-            billing={"subscribed": True, "period_parcels_used": 6, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=6, included_parcels=10),
         )
-        assert result == "£12 estimated overage (4 × £3/parcel)"
+        assert result == (
+            "£12 shadow overage (4 × £3/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_submission_crosses_100_parcel_threshold(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=20,
-            billing={"subscribed": True, "period_parcels_used": 96, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=96, included_parcels=10),
         )
-        assert result == "£52 estimated overage (20 × £2.60 avg/parcel)"
+        assert result == (
+            "£52 shadow overage (20 × £2.60 avg/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_submission_99_to_101_crosses_first_threshold(self) -> None:
         # used=99, submit 2 → parcel 100 at £3, parcel 101 at £2.50 → £5.50
         result = _compute_eudr_cost_estimate(
             parcel_count=2,
-            billing={"subscribed": True, "period_parcels_used": 99, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=99, included_parcels=10),
         )
-        assert result == "£5.50 estimated overage (2 × £2.75 avg/parcel)"
+        assert result == (
+            "£5.50 shadow overage (2 × £2.75 avg/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_submission_crosses_500_parcel_threshold(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=20,
-            billing={"subscribed": True, "period_parcels_used": 495, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=495, included_parcels=10),
         )
-        assert result == "£39.50 estimated overage (20 × £1.98 avg/parcel)"
+        assert result == (
+            "£39.50 shadow overage (20 × £1.98 avg/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_submission_490_to_510_crosses_second_threshold(self) -> None:
         # used=490, submit 20 → 10 at £2.50 (491-500) + 10 at £1.80 (501-510) → £25+£18=£43
         result = _compute_eudr_cost_estimate(
             parcel_count=20,
-            billing={"subscribed": True, "period_parcels_used": 490, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=490, included_parcels=10),
         )
-        assert result == "£43 estimated overage (20 × £2.15 avg/parcel)"
+        assert result == (
+            "£43 shadow overage (20 × £2.15 avg/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_browser_estimate_matches_backend_pricing_across_quota_and_tiers(self) -> None:
         scenarios = [
@@ -117,56 +152,87 @@ class TestEudrCostEstimate:
         for period_used, parcel_count in scenarios:
             result = _compute_eudr_cost_estimate(
                 parcel_count=parcel_count,
-                billing={
-                    "subscribed": True,
-                    "period_parcels_used": period_used,
-                    "included_parcels": EUDR_INCLUDED_PARCELS,
-                },
+                billing=_pilot_billing(
+                    period_parcels_used=period_used,
+                    included_parcels=EUDR_INCLUDED_PARCELS,
+                ),
             )
             previous_charge = eudr_graduated_overage_gbp(period_used, EUDR_INCLUDED_PARCELS)
             final_charge = eudr_graduated_overage_gbp(period_used + parcel_count, EUDR_INCLUDED_PARCELS)
             expected = round(final_charge - previous_charge, 2)
 
             if expected == 0:
-                assert result.startswith("Included in your plan")
+                assert result.startswith("Within proposed ")
+                assert "organisation quota still applies" in result
             else:
-                displayed = float(result.split(" estimated overage (", 1)[0].removeprefix("£"))
+                displayed = float(result.split(" shadow overage (", 1)[0].removeprefix("£"))
                 assert displayed == pytest.approx(expected), (period_used, parcel_count, result)
 
     def test_already_above_100_threshold(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=3,
-            billing={"subscribed": True, "period_parcels_used": 140, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=140, included_parcels=10),
         )
-        assert result == "£7.50 estimated overage (3 × £2.50/parcel)"
+        assert result == (
+            "£7.50 shadow overage (3 × £2.50/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
     def test_already_above_500_threshold(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=3,
-            billing={"subscribed": True, "period_parcels_used": 520, "included_parcels": 10},
+            billing=_pilot_billing(period_parcels_used=520, included_parcels=10),
         )
-        assert result == "£5.40 estimated overage (3 × £1.80/parcel)"
+        assert result == (
+            "£5.40 shadow overage (3 × £1.80/parcel) · excludes proposed £49 monthly base · "
+            "no charge during pilot; organisation quota still applies"
+        )
 
-    def test_free_or_unsubscribed_state(self) -> None:
-        trial_remaining = _compute_eudr_cost_estimate(
+    def test_chargeable_pilot_mode_hides_estimate(self) -> None:
+        result = _compute_eudr_cost_estimate(
             parcel_count=1,
-            billing={"subscribed": False, "trial_remaining": 1},
+            billing={
+                "billing_mode": "free_pilot",
+                "chargeable": True,
+                "usage_verified": True,
+                "period_parcels_used": 0,
+                "included_parcels": 10,
+            },
         )
-        assert trial_remaining == "1 parcel · 1 free assessment left"
+        assert result == "—"
 
-        exhausted = _compute_eudr_cost_estimate(
+    def test_unverified_pilot_mode_hides_estimate(self) -> None:
+        result = _compute_eudr_cost_estimate(
             parcel_count=1,
-            billing={"subscribed": False, "trial_remaining": 0},
+            billing={
+                "billing_mode": "free_pilot",
+                "chargeable": False,
+                "period_parcels_used": 0,
+                "included_parcels": 10,
+            },
         )
-        assert exhausted == "Subscribe to continue"
+        assert result == "—"
 
-    def test_canceled_subscription_shows_subscribe_prompt(self) -> None:
-        # A canceled subscription: subscribed=False, no trial_remaining
+    def test_expired_explicit_snapshot_hides_estimate(self) -> None:
+        result = _compute_eudr_cost_estimate(
+            parcel_count=1,
+            billing=_pilot_billing(period_parcels_used=0, included_parcels=10, period_end="2026-12-01T00:00:00+00:00"),
+        )
+        assert result == "—"
+
+    def test_verified_snapshot_without_tariff_counts_hides_estimate(self) -> None:
+        result = _compute_eudr_cost_estimate(
+            parcel_count=1,
+            billing=_pilot_billing(),
+        )
+        assert result == "—"
+
+    def test_unknown_billing_mode_hides_estimate(self) -> None:
         result = _compute_eudr_cost_estimate(
             parcel_count=5,
-            billing={"subscribed": False, "trial_remaining": 0},
+            billing={"billing_mode": "unavailable"},
         )
-        assert result == "Subscribe to continue"
+        assert result == "—"
 
     def test_missing_billing_snapshot_hides_estimate(self) -> None:
         result = _compute_eudr_cost_estimate(parcel_count=4, billing=None)
@@ -180,3 +246,10 @@ class TestPreflightEstimatorIntegration:
         assert "computeEudrCostEstimate: eudrModule.computeCostEstimate" in shell_content
         assert "period_parcels_used" not in preflight_content
         assert "included_parcels" not in preflight_content
+
+    def test_pricing_docs_state_the_base_fee_is_excluded(self) -> None:
+        adr = (ROOT / "docs/adr/0010-eudr-free-pilot-and-billing-boundary.md").read_text()
+        journey = (ROOT / "docs/EUDR_USER_JOURNEYS.md").read_text()
+
+        assert "excludes the proposed £49 monthly base" in adr
+        assert "excludes the proposed £49 monthly base" in journey

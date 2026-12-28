@@ -13,7 +13,7 @@ extraction.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -315,3 +315,88 @@ class TestSafeWritePipelineStats:
         gen.send(None)
         with pytest.raises(StopIteration):
             gen.throw(RuntimeError("cosmos write failed"))
+
+
+class TestOrgDemoFinalization:
+    @staticmethod
+    def _gen_return(value):
+        if False:
+            yield None
+        return value
+
+    @staticmethod
+    def _context():
+        context = MagicMock()
+        context.instance_id = "demo-org-run"
+        context.current_utc_datetime = datetime(2026, 12, 28, tzinfo=UTC)
+        context.get_input.return_value = {
+            "user_id": "demo-user",
+            "tier": "demo",
+            "org_id": "org-1",
+            "blob_name": "uploads/sample.kml",
+        }
+        return context
+
+    def test_completed_demo_run_finalizes_org_reservation(self):
+        from blueprints.pipeline import orchestrator
+
+        context = self._context()
+        with (
+            patch.object(
+                orchestrator,
+                "derive_project_context",
+                return_value={"project_name": "sample", "timestamp": "20261228T000000Z"},
+            ),
+            patch.object(
+                orchestrator,
+                "_phase_ingestion",
+                side_effect=lambda *_args: self._gen_return({"aoi_refs": [], "aoi_area_by_key": {}, "ingestion": {}}),
+            ),
+            patch.object(orchestrator, "_dispatch_acq_ful", side_effect=lambda *_args: self._gen_return(({}, {}))),
+            patch.object(orchestrator, "_phase_enrichment", side_effect=lambda *_args: self._gen_return({})),
+            patch.object(orchestrator, "build_pipeline_summary", return_value={"summary": True}),
+            patch.object(
+                orchestrator,
+                "_store_summary_details",
+                side_effect=lambda _context, summary, *_args: self._gen_return(summary),
+            ),
+            patch.object(
+                orchestrator,
+                "_safe_finalize_run",
+                side_effect=lambda *_args: self._gen_return(None),
+            ) as finalize,
+            patch.object(
+                orchestrator,
+                "_safe_write_pipeline_stats",
+                side_effect=lambda *_args: self._gen_return(None),
+            ),
+        ):
+            _drain(orchestrator.treesight_orchestrator._function._func.orchestrator_function(context), [])
+
+        finalize.assert_called_once_with(context, "org-1", "demo-org-run", "completed")
+
+    def test_failed_demo_run_refunds_org_reservation(self):
+        from blueprints.pipeline import orchestrator
+
+        context = self._context()
+
+        def fail_ingestion(*_args):
+            raise RuntimeError("demo pipeline failed")
+
+        with (
+            patch.object(
+                orchestrator,
+                "derive_project_context",
+                return_value={"project_name": "sample", "timestamp": "20261228T000000Z"},
+            ),
+            patch.object(orchestrator, "_phase_ingestion", side_effect=fail_ingestion),
+            patch.object(
+                orchestrator,
+                "_safe_finalize_run",
+                side_effect=lambda *_args: self._gen_return(None),
+            ) as finalize,
+        ):
+            with pytest.raises(RuntimeError, match="demo pipeline failed"):
+                _drain(orchestrator.treesight_orchestrator._function._func.orchestrator_function(context), [])
+
+        finalize.assert_called_once_with(context, "org-1", "demo-org-run", "failed")

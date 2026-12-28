@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, cast
@@ -124,6 +125,59 @@ class BlobStorageClient:
             properties = blob.get_blob_properties()
             last_modified = properties.last_modified
             if last_modified is None or datetime.now(UTC) - last_modified < timedelta(seconds=max_age_seconds):
+                return False
+            blob.delete_blob(etag=properties.etag, match_condition=MatchConditions.IfNotModified)
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return False
+        return True
+
+    def replace_json_if_older_than(
+        self,
+        container: str,
+        blob_path: str,
+        max_age_seconds: float,
+        data: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Atomically replace an expired JSON marker and return its prior value."""
+        blob_path = _safe_blob_path(blob_path)
+        blob = self._client.get_blob_client(container, blob_path)
+        try:
+            properties = blob.get_blob_properties()
+            last_modified = properties.last_modified
+            if last_modified is None or datetime.now(UTC) - last_modified < timedelta(seconds=max_age_seconds):
+                return None
+            raw = blob.download_blob(
+                etag=properties.etag,
+                match_condition=MatchConditions.IfNotModified,
+            ).readall()
+            prior_value = json.loads(raw)
+            if not isinstance(prior_value, dict):
+                return None
+            replacement = data(prior_value) if callable(data) else data
+            payload = json.dumps(replacement, indent=2, default=str).encode("utf-8")
+            blob.upload_blob(
+                payload,
+                overwrite=True,
+                content_settings=ContentSettings(content_type="application/json"),
+                etag=properties.etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except (ResourceModifiedError, ResourceNotFoundError):
+            return None
+        return cast(dict[str, Any], prior_value)
+
+    def delete_json_if_owner(self, container: str, blob_path: str, *, claim_id: str) -> bool:
+        """Delete a JSON marker only when its current claim ID matches, using ETag protection."""
+        blob_path = _safe_blob_path(blob_path)
+        blob = self._client.get_blob_client(container, blob_path)
+        try:
+            properties = blob.get_blob_properties()
+            raw = blob.download_blob(
+                etag=properties.etag,
+                match_condition=MatchConditions.IfNotModified,
+            ).readall()
+            value = json.loads(raw)
+            if not isinstance(value, dict) or value.get("claim_id") != claim_id:
                 return False
             blob.delete_blob(etag=properties.etag, match_condition=MatchConditions.IfNotModified)
         except (ResourceModifiedError, ResourceNotFoundError):

@@ -64,7 +64,14 @@ current ID scheme as a proven unique per-AOI key; correction is tracked by #1523
 | Cosmos DB for NoSQL | Application records, org accounting, subscriptions, queryable catalogue and feature controls | Raster/source bytes, waking workers, replacing Durable execution history |
 | Azure Blob Storage | Uploaded source, tickets, claim-check payloads, manifests and large evidence artifacts | Cross-record transactions or ownership authorization by path alone |
 | Durable task hub | Orchestration execution/history, queued work and timers | Product entitlement truth or complete scientific evidence |
-| Stripe | External payment/subscription/metering state | Atomic commits with Cosmos and Blob Storage |
+| Stripe | Fixed-price user subscription/payment state for the separate Pro product | Atomic commits with Cosmos and Blob Storage; EUDR has no provider state during its free pilot |
+
+During the EUDR free pilot, org `usage` is authoritative for quota and completed
+parcel counts. EUDR billing status reports the monthly org quota separately from
+the proposed tariff's included parcels; projected overage is a shadow estimate
+only and cannot create a payment or invoice. A future billing integration must
+consume these local usage facts through a narrow adapter without owning quota or
+entitlement decisions.
 
 Cosmos already exists; no additional database is required to make these contracts
 clear. [The transport](../treesight/storage/cosmos.py) uses managed identity unless
@@ -138,13 +145,16 @@ generations; they are not returned by the public org API.
 
 Organisation `usage` is the pooled-accounting record. Reservations and finalization
 are keyed by instance identity. Fields such as `runs_reserved`, `runs_completed`
-and `runs_refunded` account for parcel quantities; one orchestration may contain
-multiple parcels. Retained EUDR billing fields must not be silently reinterpreted.
+`eudr_runs_completed` and `runs_refunded` account for parcel quantities; one
+orchestration may contain multiple parcels. `eudr_runs_completed` is only the
+EUDR shadow-pricing counter for the current quota period; it does not authorize
+or collect a charge.
 
 Accounting uses an ETag-conditional replacement of one org document, with bounded
 conflict retries. It does not atomically commit the run record, catalogue, blob
-artifacts and Stripe event together. External metering can precede the conditional
-replace; instance-keyed idempotency and retry state matter. See
+artifacts and an external billing event. The EUDR pilot emits no external billing
+event. A future billing adapter must use instance-keyed idempotency and explicit
+reconciliation because provider delivery cannot be atomic with the org record. See
 [accounting tests](../tests/test_billing_accounting.py) for supported failure paths.
 
 `UserRecord` no longer declares the old per-user quota counter. Legacy stored

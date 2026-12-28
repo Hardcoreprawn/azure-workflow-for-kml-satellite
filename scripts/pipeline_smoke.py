@@ -13,20 +13,20 @@ Usage (requires ``az login`` to be active and ARM Contributor on the resource gr
 
 How it works
 ------------
-1. Generates a UUID as the instance / correlation ID.
-2. Fetches the storage account key via ``az storage account keys list``.
+1. Fetches the storage account key via ``az storage account keys list`` and
+    the Durable extension key via ``az functionapp keys list``.
    ARM Contributor on the resource group is sufficient; no Storage Blob Data
    RBAC role is required on the deploy principal.
-3. Writes a minimal smoke ticket to ``.tickets/{id}.json`` in the ``kml-input``
-   container (``tier=demo`` → billing finalization is skipped by the orchestrator).
-4. Uploads ``tests/fixtures/sample.kml`` as ``kml-input/analysis/{id}.kml`` via
+2. Fetches the Durable extension key and scoped pipeline-smoke function key.
+3. Requests one reservation for the stable internal smoke org.
+4. Writes its user/org metadata to ``.tickets/{id}.json`` and uploads
+    ``tests/fixtures/sample.kml`` as ``kml-input/analysis/{id}.kml`` via
    ``az storage blob upload --account-key``.
    Event Grid fires ``blob_trigger`` automatically — no synthetic event needed.
-5. Fetches the Durable extension system key via ``az functionapp keys list``.
-6. Polls the Durable management API (urllib.request — stdlib only) until the
+5. Polls the Durable management API (urllib.request — stdlib only) until the
    orchestration reaches a terminal state.
-7. Asserts ``runtimeStatus == "Completed"`` and prints key output fields.
-8. Cleans up both blobs (pass ``--no-cleanup`` to retain them for debugging).
+6. Asserts ``runtimeStatus == "Completed"`` and prints key output fields.
+7. Cleans up both blobs (pass ``--no-cleanup`` to retain them for debugging).
 
 Dependencies: standard library only — no pip install required.
 Azure CLI (``az``) must be authenticated before this script is invoked.
@@ -35,6 +35,7 @@ Azure CLI (``az``) must be authenticated before this script is invoked.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import subprocess
 import sys
@@ -44,10 +45,18 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import TypedDict, cast
 
 _TASK_HUB = "DurableFunctionsHub"
 _INPUT_CONTAINER = "kml-input"
 _TERMINAL_STATUSES = frozenset({"Completed", "Failed", "Canceled", "Terminated"})
+
+
+class PipelineSmokeReservation(TypedDict):
+    org_id: str
+    user_id: str
+    instance_id: str
+    parcel_count: int
 
 
 def get_storage_key(storage_account: str, resource_group: str) -> str:
@@ -87,19 +96,24 @@ def upload_smoke_blobs(
     account_key: str,
     instance_id: str,
     kml_bytes: bytes,
+    *,
+    org_id: str,
+    user_id: str,
 ) -> None:
     """Write the smoke ticket then the KML blob to trigger the Durable pipeline.
 
     The ticket must land before the KML blob so the blob_trigger can read it.
-    Using ``tier=demo`` makes the orchestrator skip billing finalization;
-    no quota is consumed.
+    The stable internal smoke org's KML-derived reservation is finalized like
+    any other org-backed run; its synthetic enterprise entitlement is the
+    safety bound and has no Stripe customer or subscription.
     Uses ``az storage blob upload --account-key`` so no Storage Blob Data RBAC
     role is required on the deploy principal.
     """
     ticket: dict[str, str] = {
-        "user_id": "ci-smoke-test",
-        "tier": "demo",
+        "user_id": user_id,
+        "tier": "enterprise",
         "correlation_id": instance_id,
+        "org_id": org_id,
     }
 
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
@@ -229,6 +243,65 @@ def get_durable_key(resource_group: str, orch_app_name: str) -> str:
     return key
 
 
+def get_pipeline_smoke_function_key(resource_group: str, orch_app_name: str) -> str:
+    """Fetch only the key for the pipeline smoke reservation function."""
+    result = subprocess.run(
+        [
+            "az",
+            "functionapp",
+            "function",
+            "keys",
+            "list",
+            "--name",
+            orch_app_name,
+            "--resource-group",
+            resource_group,
+            "--function-name",
+            "pipeline_smoke_reservation",
+            "--query",
+            "default",
+            "-o",
+            "tsv",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    key = result.stdout.strip()
+    if not key:
+        raise RuntimeError(f"Azure CLI returned an empty pipeline smoke function key for {orch_app_name}")
+    return key
+
+
+def create_pipeline_smoke_reservation(
+    orch_hostname: str,
+    function_key: str,
+    instance_id: str,
+    kml_bytes: bytes,
+) -> PipelineSmokeReservation:
+    """Ask the dev orchestrator to reserve one run for its stable smoke org."""
+    request = urllib.request.Request(
+        f"https://{orch_hostname}/api/pipeline-smoke-reservation",
+        data=json.dumps(
+            {"instance_id": instance_id, "kml_base64": base64.b64encode(kml_bytes).decode("ascii")}
+        ).encode(),
+        headers={"x-functions-key": function_key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read())
+    if not isinstance(payload, dict) or any(
+        not isinstance(payload.get(key), str) or not payload[key] for key in ("org_id", "user_id", "instance_id")
+    ):
+        raise RuntimeError("Pipeline smoke reservation endpoint returned an invalid receipt")
+    parcel_count = payload.get("parcel_count")
+    if not isinstance(parcel_count, int) or isinstance(parcel_count, bool) or parcel_count <= 0:
+        raise RuntimeError("Pipeline smoke reservation endpoint returned an invalid parcel count")
+    if payload["instance_id"] != instance_id:
+        raise RuntimeError("Pipeline smoke reservation endpoint returned a different instance ID")
+    return cast(PipelineSmokeReservation, payload)
+
+
 def poll_orchestration(
     orch_hostname: str,
     durable_key: str,
@@ -287,18 +360,32 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    instance_id = str(uuid.uuid4())
     kml_bytes = Path(args.kml_file).read_bytes()
 
-    print(f"Pipeline smoke test  instance_id={instance_id}")
     print(f"Fetching storage key for {args.storage_account}…")
     account_key = get_storage_key(args.storage_account, args.resource_group)
 
-    print(f"Uploading to {args.storage_account}…")
-    upload_smoke_blobs(args.storage_account, account_key, instance_id, kml_bytes)
-
     print(f"Fetching Durable key for {args.orch_app_name}…")
     durable_key = get_durable_key(args.resource_group, args.orch_app_name)
+
+    print(f"Fetching pipeline smoke function key for {args.orch_app_name}…")
+    smoke_function_key = get_pipeline_smoke_function_key(args.resource_group, args.orch_app_name)
+
+    instance_id = str(uuid.uuid4())
+    print("Reserving the parsed parcels in the stable pipeline smoke org…")
+    reservation = create_pipeline_smoke_reservation(args.orch_hostname, smoke_function_key, instance_id, kml_bytes)
+    instance_id = reservation["instance_id"]
+    print(f"Pipeline smoke test  instance_id={instance_id}")
+
+    print(f"Uploading to {args.storage_account}…")
+    upload_smoke_blobs(
+        args.storage_account,
+        account_key,
+        instance_id,
+        kml_bytes,
+        org_id=reservation["org_id"],
+        user_id=reservation["user_id"],
+    )
 
     print(f"Polling {args.orch_hostname} (max {args.max_attempts} × {args.poll_interval}s)…")
     result = poll_orchestration(

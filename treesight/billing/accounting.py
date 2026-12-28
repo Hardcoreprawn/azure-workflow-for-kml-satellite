@@ -2,12 +2,12 @@
 
 A single source of truth for "how many parcels has this org consumed in
 the current period". Replaces the divergent per-user ``quota`` and
-per-org ``eudr_assessments_used`` counters.
+legacy per-org EUDR trial counter.
 
 Model
 -----
 * **1 run = 1 parcel processed.** EUDR is just a flag on the run for
-  reporting/audit, not a separate counter.
+    reporting/audit and EUDR-specific shadow pricing.
 * **Pool = sum of member allowances.** Each member contributes their
   plan's ``run_limit`` to the org pool every period. Org with one Pro
   member (50) and two Free members (5) has a pool of 60 parcels/period.
@@ -22,8 +22,8 @@ Model
 Period
 ------
 Periods are calendar months in UTC. The block is initialised lazily on
-the first reservation of a new month. Stripe-driven billing periods can
-overlay this in a later stage without changing the public API here.
+the first reservation of a new month. EUDR shadow pricing uses a separate
+EUDR completed-parcel count inside this same block.
 
 This module is the only writer for the org ``usage`` block. Readers can
 load the org doc directly or use :func:`get_pool_status` for a serialised
@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+
+from treesight.constants import RESERVATION_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,10 @@ class QuotaExhaustedError(AccountingError):
 
 class MemberCapExceededError(AccountingError):
     reason = "member_cap_exceeded"
+
+
+class ReservationAlreadyFinalizedError(AccountingError):
+    reason = "reservation_already_finalized"
 
 
 class ConcurrencyError(AccountingError):
@@ -107,27 +113,82 @@ def _current_period_bounds(now: datetime) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 
+def _reservation_is_expired(reservation: dict[str, Any], now: datetime) -> bool:
+    retention_cutoff = now - timedelta(days=RESERVATION_RETENTION_DAYS)
+    try:
+        reserved_at = datetime.fromisoformat(str(reservation.get("ts", "")).replace("Z", "+00:00"))
+    except ValueError:
+        reserved_at = retention_cutoff - timedelta(microseconds=1)
+    if reserved_at.tzinfo is None:
+        reserved_at = reserved_at.replace(tzinfo=UTC)
+    if reserved_at >= retention_cutoff:
+        return False
+
+    terminal_status = reservation.get("terminal_status")
+    return reservation.get("claimed") is not True or terminal_status in {"completed", "failed"}
+
+
+def _expire_orphaned_reservations(usage: dict[str, Any], now: datetime) -> None:
+    reservations = usage.get("reservations")
+    if not isinstance(reservations, dict):
+        return
+
+    for instance_id, reservation in list(reservations.items()):
+        if not isinstance(reservation, dict):
+            continue
+        if not _reservation_is_expired(reservation, now):
+            continue
+        terminal_status = reservation.get("terminal_status")
+
+        parcel_count = int(reservation["parcel_count"])
+        usage["runs_reserved"] = max(0, int(usage.get("runs_reserved", 0)) - parcel_count)
+        if terminal_status == "completed":
+            usage["runs_completed"] = int(usage.get("runs_completed", 0)) + parcel_count
+            if reservation.get("is_eudr") is True:
+                _record_completed_eudr_usage(usage, parcel_count)
+        else:
+            usage["runs_refunded"] = int(usage.get("runs_refunded", 0)) + parcel_count
+            user_id = reservation.get("user_id")
+            if user_id:
+                member_used = usage.setdefault("member_used", {})
+                member_used[user_id] = max(0, int(member_used.get(user_id, 0)) - parcel_count)
+        del reservations[instance_id]
+        usage.setdefault("finalized_instance_ids", []).append(instance_id)
+
+
 def _ensure_usage_block(org: dict[str, Any], now: datetime) -> None:
     """Initialise or roll over the ``usage`` block in place.
 
-    A rollover archives the previous block to ``usage_history`` (capped at
-    twelve entries) so audits can answer "how many parcels in March".
+    A rollover retains unfinished reservation periods for late finalization
+    and caps completed history to the most recent twelve entries.
     """
+    current_usage = org.get("usage")
+    if isinstance(current_usage, dict):
+        _expire_orphaned_reservations(current_usage, now)
+    for historical_usage in org.get("usage_history", []):
+        if isinstance(historical_usage, dict):
+            _expire_orphaned_reservations(historical_usage, now)
+
     period_start, period_end = _current_period_bounds(now)
     usage = org.get("usage")
     if usage and usage.get("period_end") == period_end:
         return
 
     if usage:
-        history = org.get("usage_history", [])
-        history.append(usage)
-        org["usage_history"] = history[-12:]
+        history = [*org.get("usage_history", []), usage]
+        pending = [block for block in history if block.get("reservations")]
+        completed = [block for block in history if not block.get("reservations")]
+        org["usage_history"] = sorted(
+            [*pending, *completed[-12:]],
+            key=lambda block: block.get("period_start", ""),
+        )
 
     org["usage"] = {
         "period_start": period_start,
         "period_end": period_end,
         "runs_reserved": 0,
         "runs_completed": 0,
+        "eudr_runs_completed": 0,
         "runs_refunded": 0,
         "reservations": {},
         "finalized_instance_ids": [],
@@ -181,109 +242,9 @@ def _member_period_usage(usage: dict[str, Any], user_id: str) -> int:
     return int(usage.get("member_used", {}).get(user_id, 0))
 
 
-def _record_completed_eudr_counters(org: dict[str, Any], parcel_count: int) -> None:
-    """Persist completed EUDR counters on the org document in place."""
-    org["eudr_assessments_used"] = int(org.get("eudr_assessments_used", 0)) + parcel_count
-
-    billing = org.get("billing", {})
-    if billing.get("eudr_status") != "active":
-        return
-
-    billing["eudr_period_parcels"] = int(billing.get("eudr_period_parcels", 0)) + parcel_count
-    org["billing"] = billing
-
-
-def _should_report_completed_eudr_metering(org: dict[str, Any]) -> bool:
-    """Return True when EUDR metering should be reported for this org."""
-    billing = org.get("billing")
-    return isinstance(billing, dict) and billing.get("eudr_status") == "active"
-
-
-def _report_completed_eudr_metering(
-    *,
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-    parcel_count: int,
-) -> bool:
-    """Report completed EUDR metering without failing finalization.
-
-    Returns True when metering was reported, False when the call failed.
-    """
-    try:
-        from treesight.security.eudr_billing import report_eudr_stripe_usage
-
-        report_eudr_stripe_usage(
-            org_id,
-            parcel_count=parcel_count,
-            idempotency_key=instance_id,
-            org=org,
-        )
-        return True
-    except Exception:
-        logger.exception(
-            "finalize_run metering report failed org=%s instance=%s parcels=%d",
-            org_id,
-            instance_id,
-            parcel_count,
-        )
-        return False
-
-
-def _queue_failed_metering_for_retry(
-    *,
-    usage: dict[str, Any],
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-    parcel_count: int,
-) -> None:
-    """Report metering and queue retry marker when reporting fails."""
-    if not _should_report_completed_eudr_metering(org):
-        return
-    if _report_completed_eudr_metering(
-        org=org,
-        org_id=org_id,
-        instance_id=instance_id,
-        parcel_count=parcel_count,
-    ):
-        return
-    usage.setdefault("pending_eudr_metering", {})[instance_id] = parcel_count
-
-
-def _replay_pending_eudr_metering(
-    *,
-    usage: dict[str, Any],
-    org: dict[str, Any],
-    org_id: str,
-    instance_id: str,
-) -> bool:
-    """Retry pending metering for an already-finalized instance.
-
-    Returns True when pending markers were cleared and storage should be saved.
-    """
-    pending_metering = (usage.get("pending_eudr_metering") or {}).get(instance_id)
-    if not isinstance(pending_metering, int) or pending_metering <= 0:
-        return False
-
-    if not _report_completed_eudr_metering(
-        org=org,
-        org_id=org_id,
-        instance_id=instance_id,
-        parcel_count=pending_metering,
-    ):
-        return False
-
-    pending = usage.get("pending_eudr_metering") or {}
-    if instance_id not in pending:
-        return False
-
-    del pending[instance_id]
-    if pending:
-        usage["pending_eudr_metering"] = pending
-    else:
-        usage.pop("pending_eudr_metering", None)
-    return True
+def _record_completed_eudr_usage(usage: dict[str, Any], parcel_count: int) -> None:
+    """Persist completed EUDR parcels in the current org usage period."""
+    usage["eudr_runs_completed"] = int(usage.get("eudr_runs_completed", 0)) + parcel_count
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -307,8 +268,8 @@ def reserve_run(
         org_id: Cosmos org doc id.
         user_id: Member submitting the run.
         parcel_count: Number of parcels in this submission.
-        is_eudr: Whether the run will produce an EUDR report. Recorded
-            on the reservation for audit and Stripe-overage attribution;
+            is_eudr: Whether the run will produce an EUDR report. Recorded
+            on the reservation for audit and product usage attribution;
             does not gate the debit (report capability is checked
             separately at output time).
         instance_id: Durable Functions orchestrator instance id, used as
@@ -334,19 +295,21 @@ def reserve_run(
         _ensure_usage_block(org, now)
         usage = org["usage"]
 
-        # Idempotency — replay returns the existing receipt.
-        existing = usage.get("reservations", {}).get(instance_id)
-        if existing:
+        # Idempotency spans the current and retained historical periods.
+        existing_usage, existing_reservation = _find_usage_for_finalization(org, instance_id)
+        if existing_usage is not None and existing_reservation is None:
+            raise ReservationAlreadyFinalizedError(f"run {instance_id} was already finalized")
+        if existing_reservation is not None and existing_usage is not None:
             allowance = compute_pool_allowance(org)
-            in_flight = int(usage.get("runs_reserved", 0)) + int(usage.get("runs_completed", 0))
+            in_flight = int(existing_usage.get("runs_reserved", 0)) + int(existing_usage.get("runs_completed", 0))
             return Reservation(
                 org_id=org_id,
-                user_id=existing["user_id"],
+                user_id=existing_reservation["user_id"],
                 instance_id=instance_id,
-                parcel_count=int(existing["parcel_count"]),
-                is_eudr=bool(existing.get("is_eudr", False)),
-                period_start=usage["period_start"],
-                period_end=usage["period_end"],
+                parcel_count=int(existing_reservation["parcel_count"]),
+                is_eudr=bool(existing_reservation.get("is_eudr", False)),
+                period_start=existing_usage["period_start"],
+                period_end=existing_usage["period_end"],
                 pool_remaining=max(allowance - in_flight, 0),
             )
 
@@ -412,7 +375,226 @@ def reserve_run(
     )
 
 
-def finalize_run(  # noqa: C901
+def claim_run(
+    *,
+    org_id: str,
+    instance_id: str,
+    claim_id: str,
+    previous_claim_id: str | None = None,
+    claim_generation: int | None = None,
+) -> bool:
+    """Claim a live reservation before orchestration admission.
+
+    Repeated claims by the same attempt are idempotent. A new attempt may
+    transfer ownership only from the token in an expired start marker.
+    """
+    if not claim_id:
+        raise ValueError("claim_id must be non-empty")
+    if claim_generation is not None and (
+        not isinstance(claim_generation, int) or isinstance(claim_generation, bool) or claim_generation <= 0
+    ):
+        raise ValueError("claim_generation must be a positive integer")
+
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            logger.warning("claim_run org=%s not found", org_id)
+            return False
+        org, etag = loaded
+
+        _ensure_usage_block(org, _now())
+        _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if reservation is not None and _finalize_terminal_claim(org_id, instance_id, reservation):
+            return False
+
+        claimed = reservation is not None and _claim_reservation(
+            reservation,
+            claim_id=claim_id,
+            previous_claim_id=previous_claim_id,
+            claim_generation=claim_generation,
+        )
+
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("claim_run etag conflict org=%s instance=%s", org_id, instance_id)
+            continue
+
+        if claimed:
+            logger.info("claim_run org=%s instance=%s claimed", org_id, instance_id)
+        else:
+            logger.info("claim_run org=%s instance=%s reservation unavailable", org_id, instance_id)
+        return claimed
+
+    raise ConcurrencyError(
+        f"claim_run org={org_id} instance={instance_id}: {MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def _finalize_terminal_claim(org_id: str, instance_id: str, reservation: dict[str, Any]) -> bool:
+    status = reservation.get("terminal_status")
+    if status not in {"completed", "failed"}:
+        return False
+    finalize_run(org_id=org_id, instance_id=instance_id, status=status)
+    logger.info("claim_run org=%s instance=%s is terminal; refusing restart", org_id, instance_id)
+    return True
+
+
+def _claim_reservation(
+    reservation: dict[str, Any],
+    *,
+    claim_id: str,
+    previous_claim_id: str | None,
+    claim_generation: int | None,
+) -> bool:
+    current_claim_id = reservation.get("claim_id")
+    current_claim_root_id = reservation.get("claim_root_id")
+    current_generation = reservation.get("claim_generation", 0)
+    if not isinstance(current_generation, int) or isinstance(current_generation, bool):
+        current_generation = 0
+
+    claim_is_available = reservation.get("claimed") is not True and not current_claim_id
+    claim_is_reentrant = current_claim_id == claim_id and (
+        claim_generation is None or current_generation == claim_generation
+    )
+    claim_is_transferable = (
+        bool(previous_claim_id)
+        and (current_claim_id == previous_claim_id or reservation.get("claim_root_id") == previous_claim_id)
+        and claim_generation is not None
+        and claim_generation > current_generation
+    )
+    if not (claim_is_available or claim_is_reentrant or claim_is_transferable):
+        return False
+
+    reservation["claimed"] = True
+    reservation["claim_id"] = claim_id
+    if claim_generation is not None:
+        reservation["claim_generation"] = claim_generation
+    if current_claim_id != claim_id:
+        reservation["claimed_at"] = _now().isoformat()
+    if not current_claim_root_id:
+        reservation["claim_root_id"] = previous_claim_id or claim_id
+    return True
+
+
+def release_run_claim(*, org_id: str, instance_id: str, claim_id: str) -> bool:
+    """Release an orchestration claim only when owned by this attempt."""
+    if not claim_id:
+        raise ValueError("claim_id must be non-empty")
+
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            logger.warning("release_run_claim org=%s not found", org_id)
+            return False
+        org, etag = loaded
+
+        _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if reservation is None or reservation.get("claimed") is not True or reservation.get("claim_id") != claim_id:
+            return False
+        del reservation["claimed"]
+        del reservation["claim_id"]
+        reservation.pop("claim_root_id", None)
+        reservation.pop("claimed_at", None)
+        reservation.pop("claim_generation", None)
+
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("release_run_claim etag conflict org=%s instance=%s", org_id, instance_id)
+            continue
+
+        logger.info("release_run_claim org=%s instance=%s released", org_id, instance_id)
+        return True
+
+    raise ConcurrencyError(
+        f"release_run_claim org={org_id} instance={instance_id}: "
+        f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def record_run_terminal_status(*, org_id: str, instance_id: str, status: FinalizeStatus) -> bool:
+    """Persist terminal intent so stale claimed reservations can be reconciled."""
+    if status not in ("completed", "failed"):
+        raise ValueError(f"status must be 'completed' or 'failed', got {status!r}")
+
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            logger.warning("record_run_terminal_status org=%s not found", org_id)
+            return False
+        org, etag = loaded
+        _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if reservation is None:
+            return False
+        existing_status = reservation.get("terminal_status")
+        if existing_status and existing_status != status:
+            logger.error(
+                "Conflicting terminal status org=%s instance=%s existing=%s requested=%s",
+                org_id,
+                instance_id,
+                existing_status,
+                status,
+            )
+            return False
+        reservation["terminal_status"] = status
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("record_run_terminal_status etag conflict org=%s instance=%s", org_id, instance_id)
+            continue
+        return True
+
+    raise ConcurrencyError(
+        f"record_run_terminal_status org={org_id} instance={instance_id}: "
+        f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def _find_usage_for_finalization(
+    org: dict[str, Any], instance_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Find the current or archived period owning an instance reservation."""
+    current_usage = org.get("usage")
+    history = org.get("usage_history")
+    usage_blocks = ([current_usage] if isinstance(current_usage, dict) else []) + list(reversed(history or []))
+
+    for usage in usage_blocks:
+        if not isinstance(usage, dict):
+            continue
+        if instance_id in usage.get("finalized_instance_ids", []):
+            return usage, None
+        reservation = (usage.get("reservations") or {}).get(instance_id)
+        if isinstance(reservation, dict):
+            return usage, reservation
+    return None, None
+
+
+def finalize_run(
     *,
     org_id: str,
     instance_id: str,
@@ -424,9 +606,8 @@ def finalize_run(  # noqa: C901
     silently ignored. Unknown reservations are also no-ops (logged at
     warning) so this is safe to call from at-least-once orchestrator
     callbacks for runs that never reserved (e.g. submission rejected
-    before reaching ``reserve_run``). Completed EUDR runs also increment
-    the org's lifetime parcel counter and emit a Stripe metered usage
-    event keyed to the durable instance id.
+    before reaching ``reserve_run``). Completed EUDR runs increment the
+    reservation period's local shadow-pricing counter.
     """
     if status not in ("completed", "failed"):
         raise ValueError(f"status must be 'completed' or 'failed', got {status!r}")
@@ -445,42 +626,15 @@ def finalize_run(  # noqa: C901
             return
         org, etag = loaded
 
-        usage = org.get("usage")
-        if not usage:
-            logger.warning(
-                "finalize_run org=%s instance=%s: no usage block — ignoring",
-                org_id,
-                instance_id,
-            )
-            return
-
-        if instance_id in usage.get("finalized_instance_ids", []):
-            should_save = status == "completed" and _replay_pending_eudr_metering(
-                usage=usage,
-                org=org,
-                org_id=org_id,
-                instance_id=instance_id,
-            )
-            if should_save:
-                try:
-                    replace_item_with_etag("orgs", org, etag=etag)
-                except EtagPreconditionFailedError as exc:
-                    last_error = exc
-                    logger.debug(
-                        "finalize_run etag conflict while clearing metering marker org=%s instance=%s",
-                        org_id,
-                        instance_id,
-                    )
-                    continue
-            return
-
-        reservation = usage.get("reservations", {}).get(instance_id)
-        if not reservation:
+        usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if usage is None:
             logger.warning(
                 "finalize_run org=%s instance=%s: no matching reservation — ignoring",
                 org_id,
                 instance_id,
             )
+            return
+        if not reservation:
             return
 
         n = int(reservation["parcel_count"])
@@ -490,14 +644,7 @@ def finalize_run(  # noqa: C901
         if status == "completed":
             usage["runs_completed"] = int(usage.get("runs_completed", 0)) + n
             if is_eudr:
-                _record_completed_eudr_counters(org, n)
-                _queue_failed_metering_for_retry(
-                    usage=usage,
-                    org=org,
-                    org_id=org_id,
-                    instance_id=instance_id,
-                    parcel_count=n,
-                )
+                _record_completed_eudr_usage(usage, n)
         else:
             usage["runs_refunded"] = int(usage.get("runs_refunded", 0)) + n
             # Refund the per-member counter so failures don't burn caps.
@@ -550,11 +697,18 @@ def get_pool_status(org_id: str) -> dict[str, Any]:
 
     # If usage is from a previous period, surface zeros without writing.
     if usage.get("period_end") != period_end:
-        reserved = completed = refunded = 0
+        reserved = completed = eudr_reserved = eudr_completed = refunded = 0
         per_member_used: dict[str, int] = {}
     else:
         reserved = int(usage.get("runs_reserved", 0))
         completed = int(usage.get("runs_completed", 0))
+        eudr_completed = int(usage.get("eudr_runs_completed", 0))
+        reservations = usage.get("reservations") or {}
+        eudr_reserved = sum(
+            int(reservation.get("parcel_count", 0))
+            for reservation in reservations.values()
+            if isinstance(reservation, dict) and reservation.get("is_eudr") is True
+        )
         refunded = int(usage.get("runs_refunded", 0))
         per_member_used = {uid: int(n) for uid, n in (usage.get("member_used") or {}).items()}
 
@@ -576,6 +730,8 @@ def get_pool_status(org_id: str) -> dict[str, Any]:
         "allowance": allowance,
         "reserved": reserved,
         "completed": completed,
+        "eudr_reserved": eudr_reserved,
+        "eudr_completed": eudr_completed,
         "refunded": refunded,
         "available": max(allowance - reserved - completed, 0),
         "per_member": per_member,

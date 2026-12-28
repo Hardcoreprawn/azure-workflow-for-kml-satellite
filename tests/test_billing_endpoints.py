@@ -70,6 +70,37 @@ class TestBillingWebhook:
 
 
 class TestHandleEvent:
+    @pytest.mark.parametrize(
+        ("event_type", "object_data"),
+        [
+            (
+                "checkout.session.completed",
+                {
+                    "client_reference_id": "user-abc",
+                    "customer": "cus_eudr",
+                    "subscription": "sub_eudr",
+                    "metadata": {"user_id": "user-abc", "product": "eudr"},
+                },
+            ),
+            (
+                "customer.subscription.deleted",
+                {
+                    "customer": "cus_eudr",
+                    "id": "sub_eudr",
+                    "status": "canceled",
+                    "metadata": {"user_id": "user-abc", "product": "eudr"},
+                },
+            ),
+        ],
+    )
+    @patch("treesight.storage.cosmos.upsert_item")
+    def test_retired_eudr_events_do_not_change_personal_subscription(self, mock_upsert, event_type, object_data):
+        from blueprints.billing import _handle_event
+
+        _handle_event({"type": event_type, "data": {"object": object_data}})
+
+        mock_upsert.assert_not_called()
+
     @patch("treesight.storage.cosmos.upsert_item")
     @patch("treesight.storage.cosmos.read_item", return_value=None)
     def test_checkout_completed_saves_pro(self, _mock_read, mock_upsert):

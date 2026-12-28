@@ -1710,12 +1710,12 @@ paths:
     get:
       operationId: eudrBillingStatus
       tags: [billing]
-      summary: Get EUDR subscription and parcel-pool status
+      summary: Get EUDR free-pilot status and organisation quota
       security:
         - bearerAuth: []
       responses:
         "200":
-          description: EUDR billing status for the caller's active organisation.
+          description: EUDR pilot status for the caller's active organisation. No EUDR charge is collected.
           content:
             application/json:
               schema:
@@ -1724,53 +1724,6 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
-  /eudr/subscribe:
-    post:
-      operationId: eudrSubscribe
-      tags: [billing]
-      summary: Create an organisation EUDR checkout session
-      description: Only the current organisation owner may create the subscription.
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: currency
-          in: query
-          schema:
-            $ref: "#/components/schemas/Currency"
-          description: Supported billing currency; defaults to GBP.
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              properties:
-                currency:
-                  $ref: "#/components/schemas/Currency"
-      responses:
-        "200":
-          description: Stripe checkout URL.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  checkout_url:
-                    type: string
-                    format: uri
-                required: [checkout_url]
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "409":
-          $ref: "#/components/responses/Conflict"
-        "502":
-          $ref: "#/components/responses/UpstreamFailure"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1804,7 +1757,8 @@ paths:
     get:
       operationId: eudrUsage
       tags: [billing]
-      summary: Get organisation EUDR usage and billing summary
+      summary: Get EUDR usage, quota, and non-chargeable shadow estimate
+      description: The usage estimate validates the proposed tariff and is not an invoice or payment request.
       security:
         - bearerAuth: []
       responses:
@@ -2897,10 +2851,10 @@ components:
         org_id:
           type: string
         period_start:
-          type: string
+          type: [string, "null"]
           format: date-time
         period_end:
-          type: string
+          type: [string, "null"]
           format: date-time
         allowance:
           type: integer
@@ -3004,31 +2958,48 @@ components:
     EudrBillingStatus:
       type: object
       properties:
+        org_id:
+          type: string
         plan:
           type: string
-          enum: [none, parcel_pool, eudr_pro, free_trial]
-        subscribed:
+          enum: [none, free_pilot]
+        billing_mode:
+          type: string
+          enum: [free_pilot]
+        chargeable:
           type: boolean
-        assessments_used:
-          type: integer
-        trial_remaining:
-          type: integer
+          enum: [false]
+        period_start:
+          type: [string, "null"]
+          format: date-time
+        period_end:
+          type: [string, "null"]
+          format: date-time
         period_parcels_used:
           type: integer
         included_parcels:
           type: integer
+        quota_allowance:
+          type: integer
+        quota_remaining:
+          type: integer
         overage_parcels:
           type: integer
-        stripe_customer_id:
-          type: [string, "null"]
+        quota_overage_parcels:
+          type: integer
       required:
+        - org_id
         - plan
-        - subscribed
-        - assessments_used
-        - trial_remaining
+        - billing_mode
+        - chargeable
+        - period_start
+        - period_end
         - period_parcels_used
         - included_parcels
+        - quota_allowance
+        - quota_remaining
         - overage_parcels
+        - quota_overage_parcels
 
     EudrUsageReport:
       type: object
@@ -3036,9 +3007,28 @@ components:
         current:
           type: object
           properties:
+            orgId:
+              type: string
+            periodStart:
+              type: string
+              format: date-time
+            periodEnd:
+              type: string
+              format: date-time
+            billingMode:
+              type: string
+              enum: [free_pilot, unavailable]
+            chargeable:
+              type: boolean
             periodParcelsUsed:
               type: integer
             includedParcels:
+              type: integer
+            quotaAllowance:
+              type: integer
+            quotaRemaining:
+              type: integer
+            quotaUsed:
               type: integer
             overageParcels:
               type: integer
@@ -3053,8 +3043,16 @@ components:
             within20PercentOfNextTier:
               type: boolean
           required:
+            - orgId
+            - periodStart
+            - periodEnd
+            - billingMode
+            - chargeable
             - periodParcelsUsed
             - includedParcels
+            - quotaAllowance
+            - quotaRemaining
+            - quotaUsed
             - overageParcels
             - estimatedSpendGbp
             - nextTierThreshold

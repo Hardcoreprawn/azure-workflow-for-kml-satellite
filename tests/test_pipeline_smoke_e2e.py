@@ -78,11 +78,11 @@ skip_no_func_host = pytest.mark.skipif(
 
 
 def _upload_kml(kml_path: Path, instance_id: str) -> tuple[str, int]:
-    """Upload ticket + KML to Azurite; return (blob_url, content_length).
+    """Upload a storage-native ticket + KML to Azurite; return URL and size.
 
-    The ticket blob must land before the KML blob so that blob_trigger can
-    read user metadata.  Using ``tier=demo`` tells the orchestrator to skip
-    billing finalization so no quota is consumed.
+    The non-API ``uploads/`` path lets this pipeline smoke focus on AOI handling
+    without requiring a billing reservation. Using ``tier=demo`` skips run
+    billing finalization.
     """
     client = BlobServiceClient.from_connection_string(AZURITE_CONN_STR)
     container = client.get_container_client(_INPUT_CONTAINER)
@@ -102,7 +102,7 @@ def _upload_kml(kml_path: Path, instance_id: str) -> tuple[str, int]:
     )
 
     kml_bytes = kml_path.read_bytes()
-    blob_name = f"analysis/{instance_id}.kml"
+    blob_name = f"uploads/{instance_id}.kml"
     kml_blob = client.get_blob_client(_INPUT_CONTAINER, blob_name)
     kml_blob.upload_blob(
         kml_bytes,
@@ -113,9 +113,8 @@ def _upload_kml(kml_path: Path, instance_id: str) -> tuple[str, int]:
     return blob_url, len(kml_bytes)
 
 
-def _fire_event_grid(blob_url: str, blob_name: str, content_length: int) -> None:
+def _fire_event_grid(blob_url: str, blob_name: str, content_length: int, *, event_id: str) -> None:
     """Send a mock Event Grid BlobCreated event to the local Functions host."""
-    event_id = str(uuid.uuid4())
     event = [
         {
             "id": event_id,
@@ -179,9 +178,9 @@ def _poll_orchestrator(
 def _submit_and_wait(kml_path: Path) -> dict:
     """Upload KML, fire Event Grid, poll to terminal, and return the status payload."""
     instance_id = str(uuid.uuid4())
-    blob_name = f"analysis/{instance_id}.kml"
+    blob_name = f"uploads/{instance_id}.kml"
     blob_url, content_length = _upload_kml(kml_path, instance_id)
-    _fire_event_grid(blob_url, blob_name, content_length)
+    _fire_event_grid(blob_url, blob_name, content_length, event_id=instance_id)
     return _poll_orchestrator(instance_id)
 
 

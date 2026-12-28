@@ -33,6 +33,13 @@
     _d = deps || {};
   }
 
+  function refreshEudrUsage() {
+    if (!_d.loadEudrUsage) return;
+    Promise.resolve().then(_d.loadEudrUsage).catch(function (error) {
+      console.warn('EUDR usage refresh failed:', error);
+    });
+  }
+
   // ── Helpers (reads from canopex-helpers / canopex-geo globals) ──
 
   function _helpers() { return window.CanopexHelpers || {}; }
@@ -439,6 +446,7 @@
           if (_d.updateAnalysisStory) _d.updateAnalysisStory('complete', runtime, data);
           if (_d.clearCacheKey) { _d.clearCacheKey('billing'); _d.clearCacheKey('history'); }
           if (_d.loadBillingStatus) _d.loadBillingStatus();
+          refreshEudrUsage();
           if (_d.loadAnalysisHistory) _d.loadAnalysisHistory({ preferInstanceId: instanceId });
           if (_d.loadRunEvidence) _d.loadRunEvidence(instanceId);
           var evidenceHero = document.getElementById('app-evidence-hero');
@@ -456,6 +464,7 @@
         if (runtime === 'Failed' || runtime === 'Canceled' || runtime === 'Terminated' || runtime === 'Stalled') {
           if (_d.setAnalysisStep) _d.setAnalysisStep(phase, 'failed');
           if (_d.updateAnalysisStory) _d.updateAnalysisStory(phase, runtime, data);
+          refreshEudrUsage();
           if (_d.loadAnalysisHistory) _d.loadAnalysisHistory({ preferInstanceId: instanceId });
           return false;
         }
@@ -783,6 +792,7 @@
       if (_d.selectAnalysisRun) _d.selectAnalysisRun(data.instance_id, { resume: true });
       if (_d.setAnalysisStatus) _d.setAnalysisStatus('Analysis queued. The app will walk through each stage as the pipeline advances.', 'info');
       if (_d.loadBillingStatus) _d.loadBillingStatus();
+      refreshEudrUsage();
     } catch (err) {
       console.error('queueAnalysis failed:', err);
       if (_d.setAnalysisStatus) {

@@ -1,32 +1,14 @@
-"""EUDR per-parcel metered billing (#613).
-
-Org-scoped billing for EUDR compliance assessments:
-- 2 lifetime free assessments per org (no card required)
-- £49/month base subscription + £3/parcel metered overage
-- Graduated tiers: 100+ £2.50, 500+ £1.80
-- Only org owners can subscribe
-
-Subscription state lives on the org document in the ``billing`` sub-dict.
-The free-trial usage counter is stored separately at top level as
-``org["eudr_assessments_used"]``.
-"""
+"""EUDR org usage status and local shadow-pricing calculations."""
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from treesight.constants import (
-    EUDR_FREE_ASSESSMENTS,
     EUDR_INCLUDED_PARCELS,
     EUDR_OVERAGE_BASE_RATE_GBP,
     EUDR_OVERAGE_TIERS,
 )
-
-logger = logging.getLogger(__name__)
-
-_EUDR_EMULATION_TIERS: frozenset[str] = frozenset({"eudr_pro", "pro", "team", "enterprise"})
-
 
 # ---------------------------------------------------------------------------
 # Tier helpers
@@ -62,7 +44,7 @@ def eudr_next_tier(
 
 
 def eudr_graduated_overage_gbp(period_parcels_used: int, included_parcels: int) -> float:
-    """Compute the graduated overage charge for the current period.
+    """Compute the graduated shadow overage estimate for the current period.
 
     Splits overage parcels correctly across tier boundaries so that earlier
     parcels are charged at the higher base rate and later parcels at the
@@ -72,8 +54,8 @@ def eudr_graduated_overage_gbp(period_parcels_used: int, included_parcels: int) 
 
     For example, with 10 included parcels and 120 used:
     - overage = 110
-    - parcels 11–100 (90 parcels) at £3.00 = £270
-    - parcels 101–120 (20 parcels) at £2.50 = £50
+    - parcels 11–100 (90 parcels) at £3.00 = £270 estimated
+    - parcels 101–120 (20 parcels) at £2.50 = £50 estimated
     - total = £320  (not £275 which would wrongly apply £2.50 to all 110)
     """
     overage = max(period_parcels_used - included_parcels, 0)
@@ -103,84 +85,6 @@ def eudr_graduated_overage_gbp(period_parcels_used: int, included_parcels: int) 
 
 
 # ---------------------------------------------------------------------------
-# Free trial
-# ---------------------------------------------------------------------------
-
-
-def get_eudr_trial_remaining(org_id: str) -> int:
-    """Return how many free EUDR assessments this org has left."""
-    from treesight.security.orgs import get_org
-
-    org = get_org(org_id)
-    if not org:
-        return 0
-    used = org.get("eudr_assessments_used", 0)
-    return max(EUDR_FREE_ASSESSMENTS - used, 0)
-
-
-def consume_eudr_trial(org_id: str) -> None:
-    """Consume one free EUDR trial assessment for the org.
-
-    Raises ValueError if the org doesn't exist or the trial is exhausted.
-    """
-    from treesight.security.orgs import update_org_with_etag
-
-    def consume(org: dict[str, Any]) -> dict[str, Any]:
-        used = org.get("eudr_assessments_used", 0)
-        if used >= EUDR_FREE_ASSESSMENTS:
-            raise ValueError(f"Org {org_id} free trial exhausted ({used}/{EUDR_FREE_ASSESSMENTS})")
-        return {**org, "eudr_assessments_used": used + 1}
-
-    org = update_org_with_etag(org_id, consume)
-    if org is None:
-        raise ValueError(f"Org {org_id} not found")
-    logger.info("EUDR trial consumed org=%s used=%d", org_id, org["eudr_assessments_used"])
-
-
-# ---------------------------------------------------------------------------
-# Entitlement check
-# ---------------------------------------------------------------------------
-
-
-def _has_active_eudr_subscription(billing: dict[str, Any]) -> bool:
-    """Return True when org billing has an active EUDR Pro subscription."""
-    return billing.get("eudr_status") == "active" and billing.get("eudr_tier") == "eudr_pro"
-
-
-def _has_emulated_eudr_access(user_id: str | None) -> bool:
-    """Return True when user has active paid-tier emulation for EUDR testing."""
-    if not user_id:
-        return False
-
-    from treesight.security.billing import get_effective_subscription
-
-    sub = get_effective_subscription(user_id)
-    tier = str(sub.get("tier", "")).strip().lower()
-    status = str(sub.get("status", "")).strip().lower()
-    return bool(sub.get("emulated")) and status == "active" and tier in _EUDR_EMULATION_TIERS
-
-
-def check_eudr_entitlement(org_id: str, *, user_id: str | None = None) -> dict[str, Any]:
-    """Check whether an org can submit an EUDR assessment.
-
-    Returns a dict with ``allowed`` (bool) and ``reason`` (str).
-    """
-    del user_id  # Reserved for compatibility with existing call sites.
-
-    from treesight.billing.accounting import OrgNotFoundError, get_pool_status
-
-    try:
-        status = get_pool_status(org_id)
-    except OrgNotFoundError:
-        return {"allowed": False, "reason": "org_not_found"}
-
-    available = int(status.get("available", 0) or 0)
-    if available > 0:
-        return {"allowed": True, "reason": "pool_available"}
-    return {"allowed": False, "reason": "pool_exhausted"}
-
-
-# ---------------------------------------------------------------------------
 # Billing status
 # ---------------------------------------------------------------------------
 
@@ -203,24 +107,34 @@ def get_eudr_billing_status(
         # skip the storage round-trip rather than querying for it (#1260).
         return {
             "plan": "none",
-            "subscribed": False,
-            "assessments_used": 0,
-            "trial_remaining": 0,
+            "org_id": "",
+            "billing_mode": "free_pilot",
+            "chargeable": False,
+            "period_start": None,
+            "period_end": None,
             "period_parcels_used": 0,
             "included_parcels": EUDR_INCLUDED_PARCELS,
+            "quota_allowance": 0,
+            "quota_remaining": 0,
             "overage_parcels": 0,
+            "quota_overage_parcels": 0,
         }
 
     org = org if org is not None else get_org(org_id)
     if not org:
         return {
             "plan": "none",
-            "subscribed": False,
-            "assessments_used": 0,
-            "trial_remaining": 0,
+            "org_id": org_id,
+            "billing_mode": "free_pilot",
+            "chargeable": False,
+            "period_start": None,
+            "period_end": None,
             "period_parcels_used": 0,
             "included_parcels": EUDR_INCLUDED_PARCELS,
+            "quota_allowance": 0,
+            "quota_remaining": 0,
             "overage_parcels": 0,
+            "quota_overage_parcels": 0,
         }
 
     try:
@@ -231,124 +145,28 @@ def get_eudr_billing_status(
             "available": 0,
             "completed": 0,
             "reserved": 0,
+            "eudr_completed": 0,
+            "eudr_reserved": 0,
         }
 
-    billing = org.get("billing", {})
     allowance = int(pool.get("allowance", 0) or 0)
     available = int(pool.get("available", 0) or 0)
-    used = max(allowance - available, 0)
-    period_parcels = int(pool.get("completed", 0) or 0) + int(pool.get("reserved", 0) or 0)
-    overage = max(period_parcels - allowance, 0)
+    total_period_parcels = int(pool.get("completed", 0) or 0) + int(pool.get("reserved", 0) or 0)
+    period_parcels = int(pool.get("eudr_completed", 0) or 0) + int(pool.get("eudr_reserved", 0) or 0)
+    overage = max(period_parcels - EUDR_INCLUDED_PARCELS, 0)
+    quota_overage = max(total_period_parcels - allowance, 0)
 
-    has_active_sub = _has_active_eudr_subscription(billing)
     return {
-        "plan": "eudr_pro" if has_active_sub else "parcel_pool",
-        "subscribed": has_active_sub,
-        "assessments_used": used,
-        "trial_remaining": available,
+        "plan": "free_pilot",
+        "org_id": str(org.get("org_id", org_id)),
+        "billing_mode": "free_pilot",
+        "chargeable": False,
+        "period_start": str(pool.get("period_start", "")),
+        "period_end": str(pool.get("period_end", "")),
         "period_parcels_used": period_parcels,
-        "included_parcels": allowance,
+        "included_parcels": EUDR_INCLUDED_PARCELS,
+        "quota_allowance": allowance,
+        "quota_remaining": available,
         "overage_parcels": overage,
-        "stripe_customer_id": billing.get("stripe_customer_id"),
+        "quota_overage_parcels": quota_overage,
     }
-
-
-# ---------------------------------------------------------------------------
-# Subscription management
-# ---------------------------------------------------------------------------
-
-
-def save_eudr_subscription(
-    org_id: str,
-    *,
-    tier: str,
-    status: str,
-    stripe_customer_id: str | None = None,
-    stripe_subscription_id: str | None = None,
-    stripe_subscription_item_id: str | None = None,
-) -> None:
-    """Persist EUDR subscription state on the org document."""
-    from treesight.security.orgs import update_org_with_etag
-
-    def save_subscription(org: dict[str, Any]) -> dict[str, Any]:
-        billing_raw = org.get("billing", {})
-        if not isinstance(billing_raw, dict):
-            raise ValueError(f"Org {org_id} billing state is malformed")
-        billing = {
-            **billing_raw,
-            "eudr_tier": tier,
-            "eudr_status": status,
-        }
-        if stripe_customer_id:
-            billing["stripe_customer_id"] = stripe_customer_id
-        if stripe_subscription_id:
-            billing["stripe_subscription_id"] = stripe_subscription_id
-        if stripe_subscription_item_id:
-            billing["stripe_subscription_item_id"] = stripe_subscription_item_id
-        return {**org, "billing": billing}
-
-    org = update_org_with_etag(org_id, save_subscription)
-    if org is None:
-        raise ValueError(f"Org {org_id} not found")
-    logger.info(
-        "EUDR subscription saved org=%s tier=%s status=%s",
-        org_id,
-        tier,
-        status,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Stripe usage reporting
-# ---------------------------------------------------------------------------
-
-
-def report_eudr_stripe_usage(
-    org_id: str,
-    *,
-    parcel_count: int,
-    idempotency_key: str,
-    org: dict[str, Any] | None = None,
-) -> str | None:
-    """Report metered parcel usage to Stripe.
-
-    Returns the Stripe UsageRecord ID, or None if reporting was skipped
-    (e.g. free trial, no subscription item).
-    """
-    if org is None:
-        from treesight.security.orgs import get_org
-
-        org = get_org(org_id)
-    if not org:
-        return None
-
-    billing = org.get("billing", {})
-    sub_item_id = billing.get("stripe_subscription_item_id")
-    if not sub_item_id or billing.get("eudr_status") != "active":
-        return None
-
-    from treesight.security.payment_provider import get_payment_provider
-
-    provider = get_payment_provider()
-    return provider.report_usage(
-        user_id=org_id,
-        subscription_item_id=sub_item_id,
-        quantity=parcel_count,
-        idempotency_key=idempotency_key,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Owner check
-# ---------------------------------------------------------------------------
-
-
-def is_org_owner(org_id: str, user_id: str) -> bool:
-    """Return True if user_id is an owner of the org."""
-    from treesight.security.orgs import get_org
-
-    org = get_org(org_id)
-    if not org:
-        return False
-    members = org.get("members", [])
-    return any(m.get("user_id") == user_id and m.get("role") == "owner" for m in members)

@@ -112,10 +112,7 @@ def billing_fields_for_submission(user_id: str) -> dict[str, Any]:
 
 
 def complete_run_billing(user_id: str, instance_id: str) -> None:
-    """Mark a run as successfully completed in the billing ledger.
-
-    For overage runs, reports usage to the configured ``PaymentProvider``.
-    """
+    """Record completed run pricing locally without collecting payment."""
     from treesight.storage.cosmos import read_item, upsert_item
 
     doc = read_item("runs", instance_id, user_id)
@@ -127,23 +124,12 @@ def complete_run_billing(user_id: str, instance_id: str) -> None:
         )
         return
 
-    billing_type = doc.get("billing_type")
-    already_charged = doc.get("billing_status") == "charged"
-    has_payment_ref = bool(doc.get("payment_ref"))
-    if already_charged and (billing_type != "overage" or has_payment_ref):
-        logger.info(
-            "Run already charged instance=%s — skipping",
-            instance_id,
-        )
+    if doc.get("billing_status") == "shadow":
+        logger.info("Run already shadow-accounted instance=%s — skipping", instance_id)
         return
 
-    if billing_type == "overage":
-        _report_overage(user_id, instance_id, doc)
-        if not doc.get("payment_ref"):
-            # Stay pending so Durable retry can re-attempt billing
-            raise RuntimeError(f"Overage billing not confirmed instance={instance_id} user={_redact(user_id)}")
-
-    doc["billing_status"] = "charged"
+    billing_type = doc.get("billing_type")
+    doc["billing_status"] = "shadow"
     upsert_item("runs", doc)
 
     # Inline billing-type sanitisation — only literal strings reach the
@@ -178,7 +164,7 @@ def fail_run_billing(
 ) -> None:
     """Mark a run as failed/refunded in the billing ledger.
 
-    For overage runs that were already reported, credits the payment provider.
+    No payment is collected during the free pilot; failed work is recorded locally.
     """
     from treesight.storage.cosmos import read_item, upsert_item
 
@@ -199,21 +185,6 @@ def fail_run_billing(
         )
         return
 
-    # If it was an overage run that was already charged, credit first
-    needs_credit = doc.get("billing_type") == "overage" and previous_status == "charged"
-
-    if needs_credit:
-        # Write interim status so a crash between credit and final update
-        # is retryable — the run won't appear as "refunded" without credit.
-        doc["billing_status"] = "credit_pending"
-        doc["refund_reason"] = reason
-        upsert_item("runs", doc)
-
-        _credit_overage(user_id, instance_id, doc, reason)
-
-        if not doc.get("payment_ref"):
-            raise RuntimeError(f"Overage credit not confirmed instance={instance_id} user={_redact(user_id)}")
-
     # Preserve estimated cost so refunded work can be tracked as wasted cost.
     estimated_cost_pence = doc.get("estimated_cost_pence")
     if estimated_cost_pence is not None:
@@ -233,60 +204,5 @@ def fail_run_billing(
 
 
 # ---------------------------------------------------------------------------
-# Payment provider integration
+# Retired payment provider integration
 # ---------------------------------------------------------------------------
-
-
-def _report_overage(user_id: str, instance_id: str, doc: dict[str, Any]) -> None:
-    """Report overage usage to the payment provider."""
-    from treesight.security.billing import get_effective_subscription
-    from treesight.security.payment_provider import get_payment_provider
-
-    sub = get_effective_subscription(user_id)
-    stripe_si_id = sub.get("stripe_subscription_item_id", "")
-    if not stripe_si_id:
-        logger.info(
-            "No Stripe subscription item for overage reporting user=%s instance=%s",
-            _redact(user_id),
-            instance_id,
-        )
-        return
-
-    provider = get_payment_provider()
-    ref = provider.report_usage(
-        user_id=user_id,
-        subscription_item_id=stripe_si_id,
-        quantity=1,
-        idempotency_key=f"overage-{instance_id}",
-        metadata={"instance_id": instance_id, "tier": doc.get("tier_at_submission", "")},
-    )
-    if ref:
-        from treesight.storage.cosmos import upsert_item
-
-        doc["payment_ref"] = ref
-        upsert_item("runs", doc)
-
-
-def _credit_overage(user_id: str, instance_id: str, doc: dict[str, Any], reason: str) -> None:
-    """Credit overage usage back via the payment provider."""
-    from treesight.security.billing import get_effective_subscription
-    from treesight.security.payment_provider import get_payment_provider
-
-    sub = get_effective_subscription(user_id)
-    stripe_si_id = sub.get("stripe_subscription_item_id", "")
-    if not stripe_si_id:
-        return
-
-    provider = get_payment_provider()
-    ref = provider.credit_usage(
-        user_id=user_id,
-        subscription_item_id=stripe_si_id,
-        quantity=1,
-        idempotency_key=f"credit-{instance_id}",
-        reason=reason,
-    )
-    if ref:
-        from treesight.storage.cosmos import upsert_item
-
-        doc["payment_ref"] = ref
-        upsert_item("runs", doc)

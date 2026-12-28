@@ -8,10 +8,19 @@ Covers:
 - /api/health/deep (#760) component checks and status derivation
 """
 
+import base64
 import json
 from unittest.mock import patch
 
-from blueprints.health import contract, health, health_deep, internal_health, internal_smoke, readiness
+from blueprints.health import (
+    contract,
+    health,
+    health_deep,
+    internal_health,
+    internal_smoke,
+    pipeline_smoke_reservation,
+    readiness,
+)
 from tests.conftest import TEST_LOCAL_ORIGIN, TEST_ORIGIN, make_test_request
 from treesight import __git_sha__, __version__
 from treesight.constants import API_CONTRACT_VERSION
@@ -184,6 +193,209 @@ class TestInternalSmoke:
             )
         )
         assert resp.status_code == 204
+
+
+class TestPipelineSmokeReservation:
+    def test_creates_stable_test_org_and_reserves_one_run(self):
+        from treesight.billing.accounting import Reservation
+
+        with (
+            patch("treesight.security.orgs.get_org", return_value=None),
+            patch(
+                "treesight.security.orgs.create_org",
+                return_value={
+                    "org_id": "org-canopex-pipeline-smoke",
+                    "members": [{"user_id": "canopex-pipeline-smoke"}],
+                },
+            ) as create_org,
+            patch("treesight.security.billing.get_subscription", return_value={"tier": "free", "status": "none"}),
+            patch("treesight.security.billing.save_subscription") as save_subscription,
+            patch(
+                "treesight.billing.accounting.reserve_run",
+                return_value=Reservation(
+                    org_id="org-canopex-pipeline-smoke",
+                    user_id="canopex-pipeline-smoke",
+                    instance_id="00000000-0000-0000-0000-000000000001",
+                    parcel_count=2,
+                    is_eudr=False,
+                    period_start="2026-12-01T00:00:00+00:00",
+                    period_end="2027-01-01T00:00:00+00:00",
+                    pool_remaining=9998,
+                ),
+            ) as reserve_run,
+            patch(
+                "treesight.pipeline.ingestion.parse_kml_bytes",
+                create=True,
+                return_value=[object(), object()],
+            ),
+        ):
+            response = pipeline_smoke_reservation(
+                make_test_request(
+                    method="POST",
+                    url="https://func-kmlsat-dev-orch.example.uksouth.azurecontainerapps.io/api/pipeline-smoke-reservation",
+                    body={
+                        "instance_id": "00000000-0000-0000-0000-000000000001",
+                        "kml_base64": base64.b64encode(b"two-parcel-kml").decode("ascii"),
+                    },
+                    auth_header=None,
+                )
+            )
+
+        assert response.status_code == 200
+        body = json.loads(response.get_body())
+        assert body == {
+            "org_id": "org-canopex-pipeline-smoke",
+            "user_id": "canopex-pipeline-smoke",
+            "instance_id": "00000000-0000-0000-0000-000000000001",
+            "parcel_count": 2,
+        }
+        create_org.assert_called_once_with(
+            "canopex-pipeline-smoke",
+            name="Canopex deployment smoke",
+            org_id="org-canopex-pipeline-smoke",
+        )
+        save_subscription.assert_called_once_with(
+            "canopex-pipeline-smoke",
+            {"tier": "enterprise", "status": "active"},
+        )
+        reserve_run.assert_called_once_with(
+            org_id="org-canopex-pipeline-smoke",
+            user_id="canopex-pipeline-smoke",
+            parcel_count=2,
+            is_eudr=False,
+            instance_id="00000000-0000-0000-0000-000000000001",
+        )
+
+    def test_rejects_non_uuid_idempotency_key(self):
+        with (
+            patch("treesight.security.orgs.get_org") as get_org,
+            patch("treesight.billing.accounting.reserve_run") as reserve_run,
+        ):
+            response = pipeline_smoke_reservation(
+                make_test_request(
+                    method="POST",
+                    url="https://func-kmlsat-dev-orch.example.uksouth.azurecontainerapps.io/api/pipeline-smoke-reservation",
+                    body={"instance_id": "not-a-uuid"},
+                    auth_header=None,
+                )
+            )
+
+        assert response.status_code == 400
+        get_org.assert_not_called()
+        reserve_run.assert_not_called()
+
+    def test_rejects_invalid_kml_base64_before_org_or_reservation(self):
+        with (
+            patch("treesight.security.orgs.get_org") as get_org,
+            patch("treesight.security.orgs.create_org") as create_org,
+            patch("treesight.billing.accounting.reserve_run") as reserve_run,
+        ):
+            response = pipeline_smoke_reservation(
+                make_test_request(
+                    method="POST",
+                    url="https://func-kmlsat-dev-orch.example.uksouth.azurecontainerapps.io/api/pipeline-smoke-reservation",
+                    body={
+                        "instance_id": "00000000-0000-0000-0000-000000000004",
+                        "kml_base64": "not-base64!",
+                    },
+                    auth_header=None,
+                )
+            )
+
+        assert response.status_code == 400
+        get_org.assert_not_called()
+        create_org.assert_not_called()
+        reserve_run.assert_not_called()
+
+    def test_rejects_non_dev_host_without_provisioning(self):
+        with (
+            patch("treesight.security.orgs.get_org") as get_org,
+            patch("treesight.billing.accounting.reserve_run") as reserve_run,
+        ):
+            response = pipeline_smoke_reservation(
+                _make_req(
+                    method="POST",
+                    url="https://func-kmlsat-prd-orch.example.azurecontainerapps.io/api/pipeline-smoke-reservation",
+                )
+            )
+        assert response.status_code == 404
+        get_org.assert_not_called()
+        reserve_run.assert_not_called()
+
+    def test_quota_exhaustion_fails_closed(self):
+        from treesight.billing.accounting import QuotaExhaustedError
+
+        with (
+            patch(
+                "treesight.security.orgs.get_org",
+                return_value={
+                    "org_id": "org-canopex-pipeline-smoke",
+                    "members": [{"user_id": "canopex-pipeline-smoke"}],
+                },
+            ),
+            patch(
+                "treesight.security.billing.get_subscription",
+                return_value={"tier": "enterprise", "status": "active"},
+            ),
+            patch("treesight.security.billing.save_subscription") as save_subscription,
+            patch("treesight.billing.accounting.reserve_run", side_effect=QuotaExhaustedError("full")),
+            patch(
+                "treesight.pipeline.ingestion.parse_kml_bytes",
+                create=True,
+                return_value=[object()],
+            ),
+        ):
+            response = pipeline_smoke_reservation(
+                make_test_request(
+                    method="POST",
+                    url="https://func-kmlsat-dev-orch.example.uksouth.azurecontainerapps.io/api/pipeline-smoke-reservation",
+                    body={
+                        "instance_id": "00000000-0000-0000-0000-000000000002",
+                        "kml_base64": base64.b64encode(b"one-parcel-kml").decode("ascii"),
+                    },
+                    auth_header=None,
+                )
+            )
+
+        assert response.status_code == 409
+        assert json.loads(response.get_body()) == {"error": "pipeline_smoke_quota_exhausted"}
+        save_subscription.assert_not_called()
+
+    def test_refuses_customer_subscription_and_extra_org_members(self):
+        with (
+            patch(
+                "treesight.security.orgs.get_org",
+                return_value={
+                    "org_id": "org-canopex-pipeline-smoke",
+                    "members": [
+                        {"user_id": "canopex-pipeline-smoke"},
+                        {"user_id": "customer-user"},
+                    ],
+                },
+            ),
+            patch(
+                "treesight.security.billing.get_subscription",
+                return_value={"tier": "pro", "status": "active", "stripe_customer_id": "cus_123"},
+            ),
+            patch("treesight.security.billing.save_subscription") as save_subscription,
+            patch("treesight.billing.accounting.reserve_run") as reserve_run,
+            patch("treesight.pipeline.ingestion.parse_kml_bytes", create=True, return_value=[object()]),
+        ):
+            response = pipeline_smoke_reservation(
+                make_test_request(
+                    method="POST",
+                    url="https://func-kmlsat-dev-orch.example.uksouth.azurecontainerapps.io/api/pipeline-smoke-reservation",
+                    body={
+                        "instance_id": "00000000-0000-0000-0000-000000000003",
+                        "kml_base64": base64.b64encode(b"one-parcel-kml").decode("ascii"),
+                    },
+                    auth_header=None,
+                )
+            )
+
+        assert response.status_code == 503
+        save_subscription.assert_not_called()
+        reserve_run.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

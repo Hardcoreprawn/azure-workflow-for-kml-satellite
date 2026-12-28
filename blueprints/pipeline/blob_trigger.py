@@ -8,6 +8,7 @@ import hashlib
 import logging
 import uuid
 from pathlib import PurePosixPath
+from typing import Any
 
 import azure.durable_functions as df
 import azure.functions as func
@@ -168,40 +169,103 @@ def _enrich_tier_from_billing(orchestrator_input: dict, user_id: str) -> None:
             orchestrator_input.setdefault("max_history_years", max_hist)
 
 
+async def _claim_orchestration_marker(
+    client: df.DurableOrchestrationClient,
+    marker: Any,
+    instance_id: str,
+    marker_path: str,
+    claim_id: str,
+) -> tuple[bool, str | None, int | None]:
+    marker_data = {
+        "instance_id": instance_id,
+        "orchestrator": "treesight_orchestrator",
+        "claim_id": claim_id,
+        "reservation_claim_root_id": claim_id,
+        "claim_generation": 1,
+    }
+    if marker.create_json_if_absent(DEFAULT_INPUT_CONTAINER, marker_path, marker_data):
+        return True, None, 1
+
+    existing = await client.get_status(instance_id)
+    if existing is not None:
+        logger.info("Reused existing orchestration instance=%s", instance_id)
+        return False, None, None
+
+    replacement_generation = 2
+
+    def replacement_for_expired_marker(previous_marker: dict[str, Any]) -> dict[str, Any]:
+        nonlocal replacement_generation
+        root_id = previous_marker.get("reservation_claim_root_id")
+        if not isinstance(root_id, str) or not root_id:
+            root_id = previous_marker.get("claim_id")
+        previous_generation = previous_marker.get("claim_generation", 1)
+        if not isinstance(previous_generation, int) or isinstance(previous_generation, bool) or previous_generation < 1:
+            previous_generation = 1
+        replacement_generation = previous_generation + 1
+        return {
+            **marker_data,
+            "reservation_claim_root_id": root_id or claim_id,
+            "claim_generation": replacement_generation,
+        }
+
+    expired_marker = marker.replace_json_if_older_than(
+        DEFAULT_INPUT_CONTAINER,
+        marker_path,
+        ORCHESTRATION_MARKER_MAX_AGE_SECONDS,
+        replacement_for_expired_marker,
+    )
+    if expired_marker is None:
+        raise RuntimeError(f"Orchestration admission marker is pending for instance={instance_id}")
+    stored_root_id = expired_marker.get("reservation_claim_root_id") or expired_marker.get("claim_id")
+    previous_claim_id = stored_root_id if isinstance(stored_root_id, str) else None
+    logger.info("Reclaimed expired orchestration marker instance=%s", instance_id)
+    return True, previous_claim_id, replacement_generation
+
+
 async def _start_or_reuse_orchestration(
     client: df.DurableOrchestrationClient,
     instance_id: str,
     orchestrator_input: dict,
+    org_id: str | None = None,
 ) -> bool:
     """Start once for an instance ID, treating duplicate delivery as a no-op."""
     from treesight.storage.client import BlobStorageClient
 
+    claim_id = uuid.uuid4().hex
     marker_path = _orchestration_marker_path(instance_id)
     marker = BlobStorageClient()
-    claimed = marker.create_json_if_absent(
-        DEFAULT_INPUT_CONTAINER,
+    marker_claimed, previous_claim_id, claim_generation = await _claim_orchestration_marker(
+        client,
+        marker,
+        instance_id,
         marker_path,
-        {"instance_id": instance_id, "orchestrator": "treesight_orchestrator"},
+        claim_id,
     )
-    if claimed is False:
-        existing = await client.get_status(instance_id)
-        if existing is not None:
-            logger.info("Reused existing orchestration instance=%s", instance_id)
-            return False
-        if not marker.delete_blob_if_older_than(
-            DEFAULT_INPUT_CONTAINER, marker_path, ORCHESTRATION_MARKER_MAX_AGE_SECONDS
-        ):
-            raise RuntimeError(f"Orchestration admission marker is pending for instance={instance_id}")
-        if (
-            marker.create_json_if_absent(
-                DEFAULT_INPUT_CONTAINER,
-                marker_path,
-                {"instance_id": instance_id, "orchestrator": "treesight_orchestrator"},
+    if not marker_claimed:
+        return False
+
+    if org_id:
+        from treesight.billing.accounting import claim_run
+
+        try:
+            reservation_claimed = claim_run(
+                org_id=org_id,
+                instance_id=instance_id,
+                claim_id=claim_id,
+                previous_claim_id=previous_claim_id,
+                claim_generation=claim_generation,
             )
-            is False
-        ):
-            raise RuntimeError(f"Orchestration admission marker was claimed concurrently for instance={instance_id}")
-        logger.info("Reclaimed expired orchestration marker instance=%s", instance_id)
+        except Exception:
+            logger.exception(
+                "Reservation claim outcome is uncertain; retaining admission marker instance=%s",
+                instance_id,
+            )
+            raise
+        if not reservation_claimed:
+            marker.delete_json_if_owner(DEFAULT_INPUT_CONTAINER, marker_path, claim_id=claim_id)
+            logger.info("Skipping blob without a live reservation instance=%s", instance_id)
+            return False
+
     try:
         await client.start_new(
             "treesight_orchestrator",
@@ -214,7 +278,23 @@ async def _start_or_reuse_orchestration(
         except Exception as status_error:
             raise start_error from status_error
         if existing is None:
-            marker.delete_blob(DEFAULT_INPUT_CONTAINER, marker_path)
+            if org_id:
+                from treesight.billing.accounting import release_run_claim
+
+                try:
+                    release_run_claim(org_id=org_id, instance_id=instance_id, claim_id=claim_id)
+                except Exception as release_error:
+                    logger.exception(
+                        "Failed to release reservation claim after orchestration start failure instance=%s",
+                        instance_id,
+                    )
+                    raise start_error from release_error
+            try:
+                marker.delete_json_if_owner(DEFAULT_INPUT_CONTAINER, marker_path, claim_id=claim_id)
+            except Exception:
+                logger.exception(
+                    "Failed to clear orchestration marker after confirmed start failure instance=%s", instance_id
+                )
             raise start_error
         logger.info("Concurrent delivery reused orchestration instance=%s", instance_id)
         return False
@@ -274,6 +354,13 @@ async def _process_blob_trigger(
         _enrich_from_ticket(orchestrator_input, ticket)
 
     instance_id = _derive_instance_id(blob_name, blob_event.correlation_id)
-    started = await _start_or_reuse_orchestration(client, instance_id, orchestrator_input)
+    org_id = ticket.get("org_id") if ticket else None
+    if _is_api_managed_blob(blob_name):
+        user_id = ticket.get("user_id") if isinstance(ticket, dict) else None
+        if not isinstance(user_id, str) or not user_id or not isinstance(org_id, str) or not org_id:
+            logger.error("Skipping API blob with incomplete ticket metadata instance=%s", instance_id)
+            return
+
+    started = await _start_or_reuse_orchestration(client, instance_id, orchestrator_input, org_id=org_id)
     if started:
         logger.info("Started orchestration instance=%s blob=%s", instance_id, blob_name)

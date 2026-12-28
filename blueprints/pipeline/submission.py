@@ -7,7 +7,7 @@ See blueprints/pipeline/__init__.py for details.
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import azure.functions as func
@@ -28,7 +28,12 @@ from treesight.billing.accounting import (
     finalize_run,
     reserve_run,
 )
-from treesight.constants import DEFAULT_INPUT_CONTAINER, DEFAULT_PROVIDER, MAX_KML_FILE_SIZE_BYTES
+from treesight.constants import (
+    DEFAULT_INPUT_CONTAINER,
+    DEFAULT_PROVIDER,
+    MAX_KML_FILE_SIZE_BYTES,
+    RESERVATION_RETENTION_DAYS,
+)
 from treesight.pipeline.concurrency import (
     AdmissionUnavailableError,
     release_admission_slot,
@@ -174,6 +179,15 @@ class PriorSubmissionTicketLookupError(RuntimeError):
     """Raised when a prior upload ticket cannot be verified due to storage failure."""
 
 
+def _prior_ticket_reservation_metadata(ticket: dict[str, Any] | None) -> dict[str, str]:
+    if not ticket:
+        return {}
+    reservation_created_at = ticket.get("reservation_created_at", ticket.get("created_at"))
+    if not isinstance(reservation_created_at, str):
+        return {}
+    return {"reservation_created_at": reservation_created_at}
+
+
 def _load_prior_ticket_for_user(user_id: str, prior_submission_id: str) -> dict[str, Any] | None:
     """Return the prior ticket when it belongs to *user_id*, else ``None``.
 
@@ -188,7 +202,16 @@ def _load_prior_ticket_for_user(user_id: str, prior_submission_id: str) -> dict[
         storage = BlobStorageClient()
         ticket = storage.download_json(DEFAULT_INPUT_CONTAINER, f".tickets/{prior_submission_id}.json")
         if isinstance(ticket, dict) and ticket.get("user_id") == user_id:
-            return ticket
+            try:
+                reservation_created_at = datetime.fromisoformat(
+                    str(ticket.get("reservation_created_at", ticket.get("created_at", ""))).replace("Z", "+00:00")
+                )
+            except ValueError:
+                return None
+            if reservation_created_at.tzinfo is None:
+                reservation_created_at = reservation_created_at.replace(tzinfo=UTC)
+            if reservation_created_at >= datetime.now(UTC) - timedelta(days=RESERVATION_RETENTION_DAYS):
+                return ticket
         return None
     except ResourceNotFoundError:
         return None
@@ -538,6 +561,8 @@ async def _submit_analysis_request(
         if imagery_overrides:
             eudr_input["imagery_filters"] = imagery_overrides
 
+    ticket_metadata = _prior_ticket_reservation_metadata(prior_ticket)
+
     resp = await _submit_kml(
         req,
         body,
@@ -547,6 +572,7 @@ async def _submit_analysis_request(
             "user_id": user_id,
             "org_id": org_id,
             "parcel_count": requested_parcel_count,
+            **ticket_metadata,
             **plan_overrides,
             **eudr_input,
         },
@@ -609,8 +635,10 @@ async def _submit_kml(
         storage = BlobStorageClient()
 
         # Write ticket blob so blob_trigger can read user metadata
+        created_at = datetime.now(UTC).isoformat()
         ticket: dict[str, Any] = {
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": created_at,
+            "reservation_created_at": created_at,
         }
         if extra_input:
             ticket.update(extra_input)

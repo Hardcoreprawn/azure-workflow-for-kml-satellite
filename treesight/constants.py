@@ -135,6 +135,7 @@ RATE_LIMIT_PIPELINE_WINDOW = 60
 EUDR_CUTOFF_DATE = "2020-12-31"
 
 # --- Billing ---
+RESERVATION_RETENTION_DAYS = 30
 DEMO_TIER_RUN_LIMIT = 3
 FREE_TIER_RUN_LIMIT = 5
 STARTER_TIER_RUN_LIMIT = 15
@@ -146,12 +147,10 @@ SUPPORTED_CURRENCIES = ("GBP", "USD", "EUR")
 DEFAULT_CURRENCY = "GBP"
 SUBSCRIPTIONS_PREFIX = "subscriptions"
 
-# --- EUDR Billing (org-scoped, per-parcel metered) ---
-EUDR_FREE_ASSESSMENTS = 2  # Lifetime free parcel assessments per org
-EUDR_INCLUDED_PARCELS = 10  # Parcels included in base subscription per period
-EUDR_BASE_PRICE_PENCE = 49_00  # £49/month base subscription
+# --- EUDR shadow pricing (org-scoped) ---
+EUDR_INCLUDED_PARCELS = 10  # Proposed included parcels per period; shadow-only during pilot
 
-# Graduated overage rates (GBP per parcel) by usage threshold.
+# Graduated shadow rates (GBP per parcel) by usage threshold.
 # At usage <= EUDR_INCLUDED_PARCELS no overage applies.
 # Above included quota, the BASE rate applies until the first tier threshold,
 # then each subsequent tier discount kicks in.

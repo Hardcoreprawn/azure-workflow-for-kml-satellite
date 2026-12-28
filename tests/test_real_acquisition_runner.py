@@ -150,13 +150,19 @@ def readable_exports() -> dict[str, bytes]:
 def proof_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(runner, "OUTPUT_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(runner, "_new_instance_id", Mock(return_value="current-run"))
+    monkeypatch.setattr(runner, "_parcel_count", Mock(return_value=1))
+    monkeypatch.setattr(runner, "reserve_run", Mock())
+    monkeypatch.setattr(runner, "finalize_run", Mock())
     monkeypatch.setattr(runner, "upload_kml", Mock(return_value=("plot.kml", "https://example.test/plot.kml", 10)))
     monkeypatch.setattr(runner, "_upload_ticket", Mock())
     monkeypatch.setattr(runner, "fire_event_grid", Mock(return_value="current-run"))
     monkeypatch.setattr(runner, "poll_orchestration", Mock(return_value={"runtimeStatus": "Completed"}))
     monkeypatch.setattr(runner, "assert_pipeline_succeeded", Mock())
     monkeypatch.setattr(runner, "_persist_pending_run", Mock(return_value="current-run"))
-    return tmp_path / "plot.kml"
+    fixture = tmp_path / "plot.kml"
+    fixture.write_bytes(b"fixture")
+    return fixture
 
 
 @pytest.mark.parametrize("fmt", DEFAULT_FORMATS)
@@ -516,17 +522,30 @@ def test_record_failure_prevents_ticket_and_event(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(runner, "fire_event_grid", event)
     with pytest.raises(RuntimeError, match="run write unavailable"):
         runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_called_once_with(org_id="local-org", instance_id="current-run", status="failed")
     ticket.assert_not_called()
     event.assert_not_called()
 
 
 def test_ticket_and_event_use_the_pending_owner_and_identity(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
+    reserve = Mock()
+    parcel_count = Mock(return_value=2)
+    monkeypatch.setattr(runner, "reserve_run", reserve, raising=False)
+    monkeypatch.setattr(runner, "_parcel_count", parcel_count, raising=False)
     order = Mock()
+    order.attach_mock(reserve, "reserve")
     order.attach_mock(runner._persist_pending_run, "persist")
     order.attach_mock(runner._upload_ticket, "ticket")
+    order.attach_mock(runner.upload_kml, "upload")
     order.attach_mock(runner.fire_event_grid, "event")
     monkeypatch.setattr(runner, "_fetch_export", Mock(return_value=runner.ExportResult("eudr-csv", "passed")))
     assert runner.run_fixture(proof_run, formats=("eudr-csv",), org_id="local-org")
+    reserve.assert_called_once()
+    assert reserve.call_args.kwargs["org_id"] == "local-org"
+    assert reserve.call_args.kwargs["user_id"] == runner._RUNNER_USER_ID
+    assert reserve.call_args.kwargs["parcel_count"] == 2
+    assert reserve.call_args.kwargs["is_eudr"] is True
+    assert reserve.call_args.kwargs["instance_id"] == runner.fire_event_grid.call_args.kwargs["event_id"]
     runner._upload_ticket.assert_called_once_with(
         "plot.kml",
         runner.DEFAULT_CONTAINER,
@@ -535,8 +554,7 @@ def test_ticket_and_event_use_the_pending_owner_and_identity(monkeypatch: pytest
         eudr_mode=True,
         org_id="local-org",
     )
-    assert runner.fire_event_grid.call_args.kwargs["event_id"] == "current-run"
-    assert [call[0] for call in order.mock_calls] == ["persist", "ticket", "event"]
+    assert [call[0] for call in order.mock_calls] == ["reserve", "persist", "ticket", "upload", "event"]
 
 
 def test_ticket_failure_prevents_event(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
@@ -545,7 +563,45 @@ def test_ticket_failure_prevents_event(monkeypatch: pytest.MonkeyPatch, proof_ru
     monkeypatch.setattr(runner, "fire_event_grid", event)
     with pytest.raises(RuntimeError, match="ticket unavailable"):
         runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_called_once_with(org_id="local-org", instance_id="current-run", status="failed")
     event.assert_not_called()
+
+
+def test_rejected_event_refunds_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
+    monkeypatch.setattr(
+        runner,
+        "fire_event_grid",
+        Mock(side_effect=runner.EventGridDeliveryError(401, "event rejected")),
+    )
+    with pytest.raises(RuntimeError, match="event rejected"):
+        runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_called_once_with(org_id="local-org", instance_id="current-run", status="failed")
+
+
+def test_ambiguous_event_grid_5xx_keeps_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
+    monkeypatch.setattr(
+        runner,
+        "fire_event_grid",
+        Mock(side_effect=runner.EventGridDeliveryError(500, "Event Grid response HTTP 500")),
+    )
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_not_called()
+
+
+def test_ambiguous_blob_upload_keeps_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
+    monkeypatch.setattr(runner, "upload_kml", Mock(side_effect=httpx.ReadTimeout("upload outcome unknown")))
+    with pytest.raises(httpx.ReadTimeout, match="upload outcome unknown"):
+        runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_not_called()
+    runner.fire_event_grid.assert_not_called()
+
+
+def test_ambiguous_event_delivery_keeps_reservation(monkeypatch: pytest.MonkeyPatch, proof_run: Path) -> None:
+    monkeypatch.setattr(runner, "fire_event_grid", Mock(side_effect=httpx.ReadTimeout("delivery unknown")))
+    with pytest.raises(httpx.ReadTimeout, match="delivery unknown"):
+        runner.run_fixture(proof_run, formats=DEFAULT_FORMATS, org_id="local-org")
+    runner.finalize_run.assert_not_called()
 
 
 @pytest.mark.parametrize(

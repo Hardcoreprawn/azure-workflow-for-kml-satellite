@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,13 +17,18 @@ class _FakeBlob:
     def __init__(self):
         self.url = "https://example.blob.core.windows.net/c/path"
         self.upload_calls: list[tuple[bytes, bool, object]] = []
+        self.conditional_upload_calls = []
         self.exists_value = True
         self.download_value = b"{}"
+        self.delete_calls = []
 
-    def upload_blob(self, data, *, overwrite, content_settings):
+    def upload_blob(self, data, *, overwrite, content_settings, etag=None, match_condition=None):
         self.upload_calls.append((data, overwrite, content_settings))
+        if etag is not None:
+            self.conditional_upload_calls.append({"etag": etag, "match_condition": match_condition})
+        self.download_value = data
 
-    def download_blob(self):
+    def download_blob(self, **_kwargs):
         return SimpleNamespace(readall=lambda: self.download_value)
 
     def exists(self):
@@ -37,7 +43,8 @@ class _FakeBlob:
             etag='"etag-1"',
         )
 
-    def delete_blob(self, **_kwargs):
+    def delete_blob(self, **kwargs):
+        self.delete_calls.append(kwargs)
         return None
 
 
@@ -201,6 +208,39 @@ class TestBlobStorageClientMethods:
         client._client = fake
 
         assert client.delete_blob_if_older_than("kml-input", "marker.json", 1) is True
+
+    def test_replace_json_if_older_than_atomically_transfers_marker_owner(self):
+        fake = _FakeServiceClient()
+        client = storage_client.BlobStorageClient.__new__(storage_client.BlobStorageClient)
+        client._client = fake
+        fake.blob.download_value = b'{"claim_id":"attempt-a"}'
+
+        prior = client.replace_json_if_older_than(
+            "kml-input",
+            "marker.json",
+            1,
+            {"claim_id": "attempt-b"},
+        )
+
+        assert prior == {"claim_id": "attempt-a"}
+        assert json.loads(fake.blob.upload_calls[-1][0]) == {"claim_id": "attempt-b"}
+        assert fake.blob.conditional_upload_calls == [
+            {"etag": '"etag-1"', "match_condition": storage_client.MatchConditions.IfNotModified}
+        ]
+        assert fake.blob.delete_calls == []
+
+    def test_delete_json_if_owner_requires_matching_owner_and_etag(self):
+        fake = _FakeServiceClient()
+        client = storage_client.BlobStorageClient.__new__(storage_client.BlobStorageClient)
+        client._client = fake
+        fake.blob.download_value = b'{"claim_id":"attempt-a"}'
+
+        assert client.delete_json_if_owner("kml-input", "marker.json", claim_id="attempt-b") is False
+        assert fake.blob.delete_calls == []
+        assert client.delete_json_if_owner("kml-input", "marker.json", claim_id="attempt-a") is True
+        assert fake.blob.delete_calls == [
+            {"etag": '"etag-1"', "match_condition": storage_client.MatchConditions.IfNotModified}
+        ]
 
     def test_download_json_requires_dict(self):
         fake = _FakeServiceClient()

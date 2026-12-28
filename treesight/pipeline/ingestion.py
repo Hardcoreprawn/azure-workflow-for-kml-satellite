@@ -29,8 +29,6 @@ def parse_kml_from_blob(blob_event: BlobEvent, storage: BlobStorageClient) -> li
     if not blob_event.blob_name:
         raise ValueError("blob_event.blob_name must not be empty")
 
-    from treesight.parsers import maybe_unzip, validate_kml_bytes
-
     logger.info(
         "parse_kml_from_blob: downloading container=%s blob=%s",
         blob_event.container_name,
@@ -42,14 +40,20 @@ def parse_kml_from_blob(blob_event: BlobEvent, storage: BlobStorageClient) -> li
         len(raw_bytes),
         blob_event.blob_name,
     )
-    kml_bytes = maybe_unzip(raw_bytes)
     source_file = PurePosixPath(blob_event.blob_name).name
+    return parse_kml_bytes(raw_bytes, source_file=source_file)
 
-    # Reject malformed or dangerous XML before parser dispatch
+
+def parse_kml_bytes(raw_bytes: bytes, *, source_file: str = "") -> list[Feature]:
+    """Validate and parse KML/KMZ bytes through the canonical parser fallback."""
+    from treesight.parsers import maybe_unzip, validate_kml_bytes
+
+    kml_bytes = maybe_unzip(raw_bytes)
+
     validate_kml_bytes(kml_bytes)
     logger.info(
         "parse_kml_from_blob: KML validated, dispatching Fiona parser blob=%s",
-        blob_event.blob_name,
+        source_file,
     )
 
     # Try Fiona first, fall back to lxml
@@ -60,12 +64,12 @@ def parse_kml_from_blob(blob_event: BlobEvent, storage: BlobStorageClient) -> li
         logger.info(
             "parse_kml_from_blob: Fiona parsed features=%d blob=%s",
             len(features),
-            blob_event.blob_name,
+            source_file,
         )
     except Exception:
         logger.warning(
             "parse_kml_from_blob: Fiona failed for %s, falling back to lxml",
-            blob_event.blob_name,
+            source_file,
             exc_info=True,
         )
         from treesight.parsers.lxml_parser import parse_kml_lxml
@@ -74,10 +78,10 @@ def parse_kml_from_blob(blob_event: BlobEvent, storage: BlobStorageClient) -> li
         logger.info(
             "parse_kml_from_blob: lxml parsed features=%d blob=%s",
             len(features),
-            blob_event.blob_name,
+            source_file,
         )
 
-    log_phase("ingestion", "parse_kml", feature_count=len(features), blob_name=blob_event.blob_name)
+    log_phase("ingestion", "parse_kml", feature_count=len(features), blob_name=source_file)
     return features
 
 

@@ -31,6 +31,12 @@ KML_CONTENT_TYPE = "application/vnd.google-earth.kml+xml"
 KMZ_CONTENT_TYPE = "application/vnd.google-earth.kmz"
 
 
+class EventGridDeliveryError(RuntimeError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def input_content_type(file_name: str) -> str:
     """Return the KML or KMZ media type for an uploaded filename."""
     if Path(file_name).suffix.lower() == ".kmz":
@@ -128,10 +134,10 @@ def fire_event_grid(
     if resp.status_code in (200, 202):
         print(f"  Event accepted (HTTP {resp.status_code}).")
     else:
-        msg = f"Event Grid webhook rejected with HTTP {resp.status_code}: {resp.text}"
+        msg = f"Event Grid webhook returned HTTP {resp.status_code}: {resp.text}"
         print(f"  WARNING: {msg}")
         if strict:
-            raise RuntimeError(msg)
+            raise EventGridDeliveryError(resp.status_code, msg)
 
     return event_id
 

@@ -53,7 +53,6 @@ PUBLIC_HTTP_ROUTES = frozenset(
         "convert-coordinates",
         "eudr-assessment",
         "eudr/billing",
-        "eudr/subscribe",
         "eudr/summary-export",
         "eudr/usage",
         "export/{instance_id}/{format}",
@@ -84,6 +83,7 @@ OPERATIONAL_HTTP_ROUTES = {
     "health/deep": ({"GET", "OPTIONS"}, "unauthenticated operational health probe"),
     "internal-health": ({"GET", "OPTIONS"}, "unauthenticated browser warm-up probe"),
     "internal-smoke": ({"GET", "OPTIONS"}, "host-allowlisted deployment smoke probe"),
+    "pipeline-smoke-reservation": ({"POST"}, "function-key-protected dev-only reservation for the fixed smoke org"),
     "ops/dashboard": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
     "ops/users": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
     "ops/users/lookup": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
@@ -113,6 +113,10 @@ def _live_http_bindings() -> list[dict[str, object]]:
 def _live_routes() -> set[str]:
     """Return live HTTP routes with the API prefix."""
     return {f"/api/{binding['route']}" for binding in _live_http_bindings()}
+
+
+def test_eudr_subscription_checkout_endpoint_is_removed() -> None:
+    assert "/api/eudr/subscribe" not in _live_routes()
 
 
 def _reference_routes() -> set[str]:
@@ -147,9 +151,8 @@ def test_eudr_screening_contract_distinguishes_transient_results_from_saved_revi
 def test_org_scoped_billing_openapi_requires_membership_and_documents_outage() -> None:
     spec = yaml.safe_load(OPENAPI.read_text())
     paths = spec["paths"]
-    for path in ("/billing/status", "/billing/pool-status", "/eudr/billing", "/eudr/subscribe"):
-        method = "post" if path == "/eudr/subscribe" else "get"
-        responses = paths[path][method]["responses"]
+    for path in ("/billing/status", "/billing/pool-status", "/eudr/billing"):
+        responses = paths[path]["get"]["responses"]
         assert "403" in responses
         assert "503" in responses
 
@@ -157,7 +160,6 @@ def test_org_scoped_billing_openapi_requires_membership_and_documents_outage() -
     assert "no organisation" not in pool_description
     eudr_description = paths["/eudr/billing"]["get"]["responses"]["200"]["description"].lower()
     assert "no organisation" not in eudr_description
-    assert "404" not in paths["/eudr/subscribe"]["post"]["responses"]
 
 
 def test_optional_org_routes_document_setup_and_profile_bootstrap_failures() -> None:
@@ -296,7 +298,8 @@ def _assert_openapi_public_contract(bindings: list[dict[str, object]], spec: dic
             f"Operational route /{route} methods drifted from its inventory ({guard}): "
             f"expected {sorted(expected_methods)}, got {sorted(actual_methods)}"
         )
-        assert all(binding.get("authLevel") == "ANONYMOUS" for binding in registered), (
+        expected_auth_level = "FUNCTION" if route == "pipeline-smoke-reservation" else "ANONYMOUS"
+        assert all(binding.get("authLevel") == expected_auth_level for binding in registered), (
             f"Operational route /{route} platform auth changed; review its application guard explicitly"
         )
 
@@ -362,13 +365,18 @@ def test_eudr_billing_payload_matches_openapi_schema() -> None:
         spec["paths"]["/eudr/billing"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
     )
     expected = {
+        "org_id": "org-1",
         "plan": "none",
-        "subscribed": False,
-        "assessments_used": 0,
-        "trial_remaining": 0,
+        "billing_mode": "free_pilot",
+        "chargeable": False,
+        "period_start": None,
+        "period_end": None,
         "period_parcels_used": 0,
-        "included_parcels": 50,
+        "included_parcels": 10,
+        "quota_allowance": 50,
+        "quota_remaining": 50,
         "overage_parcels": 0,
+        "quota_overage_parcels": 0,
     }
     with (
         patch.dict(os.environ, {"REQUIRE_AUTH": ""}),

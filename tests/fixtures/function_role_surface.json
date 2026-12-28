@@ -644,24 +644,6 @@
         "type": "http"
       }
     ],
-    "eudr_subscribe": [
-      {
-        "authLevel": "ANONYMOUS",
-        "direction": "IN",
-        "methods": [
-          "POST",
-          "OPTIONS"
-        ],
-        "name": "req",
-        "route": "eudr/subscribe",
-        "type": "httpTrigger"
-      },
-      {
-        "direction": "OUT",
-        "name": "$return",
-        "type": "http"
-      }
-    ],
     "eudr_summary_export": [
       {
         "direction": "IN",
@@ -808,6 +790,23 @@
         ],
         "name": "req",
         "route": "internal-smoke",
+        "type": "httpTrigger"
+      },
+      {
+        "direction": "OUT",
+        "name": "$return",
+        "type": "http"
+      }
+    ],
+    "pipeline_smoke_reservation": [
+      {
+        "authLevel": "FUNCTION",
+        "direction": "IN",
+        "methods": [
+          "POST"
+        ],
+        "name": "req",
+        "route": "pipeline-smoke-reservation",
         "type": "httpTrigger"
       },
       {
