@@ -110,6 +110,17 @@ def _finalize_and_release_admission(
         finalize_run(org_id=org_id, instance_id=instance_id, status=status)
     except Exception as exc:
         finalize_error = exc
+        from treesight.billing.accounting import record_run_terminal_status
+
+        try:
+            record_run_terminal_status(org_id=org_id, instance_id=instance_id, status=status)
+        except Exception:
+            logger.exception(
+                "Failed to record terminal status=%s org=%s instance=%s",
+                status,
+                org_id,
+                instance_id,
+            )
     try:
         release_admission_slot(instance_id)
     except Exception:

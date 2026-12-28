@@ -7,7 +7,7 @@ See blueprints/pipeline/__init__.py for details.
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import azure.functions as func
@@ -28,7 +28,12 @@ from treesight.billing.accounting import (
     finalize_run,
     reserve_run,
 )
-from treesight.constants import DEFAULT_INPUT_CONTAINER, DEFAULT_PROVIDER, MAX_KML_FILE_SIZE_BYTES
+from treesight.constants import (
+    DEFAULT_INPUT_CONTAINER,
+    DEFAULT_PROVIDER,
+    MAX_KML_FILE_SIZE_BYTES,
+    RESERVATION_RETENTION_DAYS,
+)
 from treesight.pipeline.concurrency import (
     AdmissionUnavailableError,
     release_admission_slot,
@@ -188,7 +193,14 @@ def _load_prior_ticket_for_user(user_id: str, prior_submission_id: str) -> dict[
         storage = BlobStorageClient()
         ticket = storage.download_json(DEFAULT_INPUT_CONTAINER, f".tickets/{prior_submission_id}.json")
         if isinstance(ticket, dict) and ticket.get("user_id") == user_id:
-            return ticket
+            try:
+                created_at = datetime.fromisoformat(str(ticket.get("created_at", "")).replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=UTC)
+            if created_at >= datetime.now(UTC) - timedelta(days=RESERVATION_RETENTION_DAYS):
+                return ticket
         return None
     except ResourceNotFoundError:
         return None

@@ -124,17 +124,26 @@ def _expire_orphaned_reservations(usage: dict[str, Any], now: datetime) -> None:
             reserved_at = cutoff - timedelta(microseconds=1)
         if reserved_at.tzinfo is None:
             reserved_at = reserved_at.replace(tzinfo=UTC)
-        if reserved_at >= cutoff:
+        terminal_status = reservation.get("terminal_status")
+        if reserved_at >= cutoff or (
+            reservation.get("claimed") is True and terminal_status not in {"completed", "failed"}
+        ):
             continue
 
         parcel_count = int(reservation["parcel_count"])
         usage["runs_reserved"] = max(0, int(usage.get("runs_reserved", 0)) - parcel_count)
-        usage["runs_refunded"] = int(usage.get("runs_refunded", 0)) + parcel_count
-        user_id = reservation.get("user_id")
-        if user_id:
-            member_used = usage.setdefault("member_used", {})
-            member_used[user_id] = max(0, int(member_used.get(user_id, 0)) - parcel_count)
+        if terminal_status == "completed":
+            usage["runs_completed"] = int(usage.get("runs_completed", 0)) + parcel_count
+            if reservation.get("is_eudr") is True:
+                _record_completed_eudr_usage(usage, parcel_count)
+        else:
+            usage["runs_refunded"] = int(usage.get("runs_refunded", 0)) + parcel_count
+            user_id = reservation.get("user_id")
+            if user_id:
+                member_used = usage.setdefault("member_used", {})
+                member_used[user_id] = max(0, int(member_used.get(user_id, 0)) - parcel_count)
         del reservations[instance_id]
+        usage.setdefault("finalized_instance_ids", []).append(instance_id)
 
 
 def _ensure_usage_block(org: dict[str, Any], now: datetime) -> None:
@@ -350,6 +359,134 @@ def reserve_run(
 
     raise ConcurrencyError(
         f"reserve_run org={org_id} instance={instance_id}: "
+        f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def claim_run(*, org_id: str, instance_id: str) -> bool:
+    """Claim a live reservation before orchestration admission.
+
+    A repeated claim remains successful so Event Grid can retry after an
+    orchestration-start failure. Claim and expiration both replace the same
+    org document with its ETag, so exactly one lifecycle transition wins.
+    """
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            logger.warning("claim_run org=%s not found", org_id)
+            return False
+        org, etag = loaded
+
+        _ensure_usage_block(org, _now())
+        _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        claimed = reservation is not None
+        if claimed:
+            reservation["claimed"] = True
+
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("claim_run etag conflict org=%s instance=%s", org_id, instance_id)
+            continue
+
+        if claimed:
+            logger.info("claim_run org=%s instance=%s claimed", org_id, instance_id)
+        else:
+            logger.info("claim_run org=%s instance=%s reservation unavailable", org_id, instance_id)
+        return claimed
+
+    raise ConcurrencyError(
+        f"claim_run org={org_id} instance={instance_id}: {MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def release_run_claim(*, org_id: str, instance_id: str) -> bool:
+    """Release an orchestration claim without refunding its reservation."""
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            logger.warning("release_run_claim org=%s not found", org_id)
+            return False
+        org, etag = loaded
+
+        _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if reservation is None or reservation.get("claimed") is not True:
+            return False
+        del reservation["claimed"]
+
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("release_run_claim etag conflict org=%s instance=%s", org_id, instance_id)
+            continue
+
+        logger.info("release_run_claim org=%s instance=%s released", org_id, instance_id)
+        return True
+
+    raise ConcurrencyError(
+        f"release_run_claim org={org_id} instance={instance_id}: "
+        f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
+    )
+
+
+def record_run_terminal_status(*, org_id: str, instance_id: str, status: FinalizeStatus) -> bool:
+    """Persist terminal intent so stale claimed reservations can be reconciled."""
+    if status not in ("completed", "failed"):
+        raise ValueError(f"status must be 'completed' or 'failed', got {status!r}")
+
+    from treesight.storage.cosmos import (
+        EtagPreconditionFailedError,
+        read_item_with_etag,
+        replace_item_with_etag,
+    )
+
+    last_error: Exception | None = None
+    for _ in range(MAX_ETAG_RETRIES):
+        loaded = read_item_with_etag("orgs", org_id, org_id)
+        if not loaded:
+            logger.warning("record_run_terminal_status org=%s not found", org_id)
+            return False
+        org, etag = loaded
+        _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if reservation is None:
+            return False
+        existing_status = reservation.get("terminal_status")
+        if existing_status and existing_status != status:
+            logger.error(
+                "Conflicting terminal status org=%s instance=%s existing=%s requested=%s",
+                org_id,
+                instance_id,
+                existing_status,
+                status,
+            )
+            return False
+        reservation["terminal_status"] = status
+        try:
+            replace_item_with_etag("orgs", org, etag=etag)
+        except EtagPreconditionFailedError as exc:
+            last_error = exc
+            logger.debug("record_run_terminal_status etag conflict org=%s instance=%s", org_id, instance_id)
+            continue
+        return True
+
+    raise ConcurrencyError(
+        f"record_run_terminal_status org={org_id} instance={instance_id}: "
         f"{MAX_ETAG_RETRIES} etag retries exhausted (last={last_error})"
     )
 

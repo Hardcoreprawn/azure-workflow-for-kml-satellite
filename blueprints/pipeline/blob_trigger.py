@@ -172,6 +172,7 @@ async def _start_or_reuse_orchestration(
     client: df.DurableOrchestrationClient,
     instance_id: str,
     orchestrator_input: dict,
+    org_id: str | None = None,
 ) -> bool:
     """Start once for an instance ID, treating duplicate delivery as a no-op."""
     from treesight.storage.client import BlobStorageClient
@@ -214,7 +215,23 @@ async def _start_or_reuse_orchestration(
         except Exception as status_error:
             raise start_error from status_error
         if existing is None:
-            marker.delete_blob(DEFAULT_INPUT_CONTAINER, marker_path)
+            if org_id:
+                from treesight.billing.accounting import release_run_claim
+
+                try:
+                    release_run_claim(org_id=org_id, instance_id=instance_id)
+                except Exception as release_error:
+                    logger.exception(
+                        "Failed to release reservation claim after orchestration start failure instance=%s",
+                        instance_id,
+                    )
+                    raise start_error from release_error
+            try:
+                marker.delete_blob(DEFAULT_INPUT_CONTAINER, marker_path)
+            except Exception:
+                logger.exception(
+                    "Failed to clear orchestration marker after confirmed start failure instance=%s", instance_id
+                )
             raise start_error
         logger.info("Concurrent delivery reused orchestration instance=%s", instance_id)
         return False
@@ -274,6 +291,20 @@ async def _process_blob_trigger(
         _enrich_from_ticket(orchestrator_input, ticket)
 
     instance_id = _derive_instance_id(blob_name, blob_event.correlation_id)
-    started = await _start_or_reuse_orchestration(client, instance_id, orchestrator_input)
+    org_id = ticket.get("org_id") if ticket else None
+    if _is_api_managed_blob(blob_name):
+        user_id = ticket.get("user_id") if isinstance(ticket, dict) else None
+        if not isinstance(user_id, str) or not user_id or not isinstance(org_id, str) or not org_id:
+            logger.error("Skipping API blob with incomplete ticket metadata instance=%s", instance_id)
+            return
+
+    if isinstance(org_id, str) and org_id:
+        from treesight.billing.accounting import claim_run
+
+        if not claim_run(org_id=org_id, instance_id=instance_id):
+            logger.info("Skipping blob without a live reservation instance=%s", instance_id)
+            return
+
+    started = await _start_or_reuse_orchestration(client, instance_id, orchestrator_input, org_id=org_id)
     if started:
         logger.info("Started orchestration instance=%s blob=%s", instance_id, blob_name)

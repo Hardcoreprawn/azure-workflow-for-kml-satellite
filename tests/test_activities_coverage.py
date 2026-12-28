@@ -1048,6 +1048,96 @@ class TestBillingActivities:
 
 
 class TestFinalizeRun:
+    def test_terminal_finalization_failure_reconciles_once_after_retention(self):
+        from copy import deepcopy
+        from datetime import UTC, datetime, timedelta
+
+        from blueprints.pipeline.activities import finalize_run_completed
+        from treesight.billing.accounting import finalize_run, reserve_run
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+        from treesight.storage.cosmos import EtagPreconditionFailedError
+
+        now = datetime(2026, 6, 15, tzinfo=UTC)
+        org = {
+            "id": "org-1",
+            "org_id": "org-1",
+            "members": [{"user_id": "u1", "role": "owner"}],
+            "usage": {
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "eudr_runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-terminal": {
+                        "user_id": "u1",
+                        "parcel_count": 1,
+                        "is_eudr": True,
+                        "ts": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+                        "claimed": True,
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u1": 1},
+            },
+        }
+        version = 1
+
+        def read_org(_container, _item_id, _partition_key):
+            return deepcopy(org), f"etag-{version}"
+
+        def replace_org(_container, updated_org, *, etag):
+            nonlocal version
+            if etag != f"etag-{version}":
+                raise EtagPreconditionFailedError("stale test etag")
+            org.clear()
+            org.update(updated_org)
+            version += 1
+
+        with (
+            patch("treesight.storage.cosmos.read_item_with_etag", side_effect=read_org),
+            patch("treesight.storage.cosmos.replace_item_with_etag", side_effect=replace_org),
+            patch("treesight.billing.accounting.finalize_run", side_effect=RuntimeError("Cosmos unavailable")),
+            patch("treesight.pipeline.concurrency.release_admission_slot"),
+            pytest.raises(RuntimeError, match="Cosmos unavailable"),
+        ):
+            finalize_run_completed({"org_id": "org-1", "instance_id": "inst-terminal"})
+
+        reservation = org["usage"]["reservations"]["inst-terminal"]
+        assert reservation["terminal_status"] == "completed"
+        with (
+            patch("treesight.storage.cosmos.read_item_with_etag", side_effect=read_org),
+            patch("treesight.storage.cosmos.replace_item_with_etag", side_effect=replace_org),
+            patch("treesight.billing.accounting._now", return_value=now),
+            patch(
+                "treesight.security.billing.get_effective_subscription",
+                return_value={"tier": "pro", "status": "active"},
+            ),
+        ):
+            reserve_run(
+                org_id="org-1",
+                user_id="u1",
+                parcel_count=1,
+                is_eudr=False,
+                instance_id="inst-next",
+            )
+
+        assert org["usage"]["runs_reserved"] == 1
+        assert org["usage"]["runs_completed"] == 1
+        assert org["usage"]["eudr_runs_completed"] == 1
+        assert set(org["usage"]["reservations"]) == {"inst-next"}
+
+        with (
+            patch("treesight.storage.cosmos.read_item_with_etag", side_effect=read_org),
+            patch("treesight.storage.cosmos.replace_item_with_etag", side_effect=replace_org),
+        ):
+            finalize_run(org_id="org-1", instance_id="inst-terminal", status="completed")
+
+        assert org["usage"]["runs_reserved"] == 1
+        assert org["usage"]["runs_completed"] == 1
+        assert org["usage"]["eudr_runs_completed"] == 1
+
     def test_finalize_completed_success(self):
         from blueprints.pipeline.activities import finalize_run_completed
 
@@ -1069,10 +1159,12 @@ class TestFinalizeRun:
                 "treesight.billing.accounting.finalize_run",
                 side_effect=RuntimeError("boom"),
             ),
+            patch("treesight.billing.accounting.record_run_terminal_status") as terminal_status,
             patch("treesight.pipeline.concurrency.release_admission_slot") as release_mock,
         ):
             with pytest.raises(RuntimeError, match="boom"):
                 finalize_run_completed({"org_id": "org-1", "instance_id": "inst-1"})
+        terminal_status.assert_called_once_with(org_id="org-1", instance_id="inst-1", status="completed")
         release_mock.assert_called_once_with("inst-1")
 
     def test_finalize_failed_success(self):
@@ -1096,10 +1188,12 @@ class TestFinalizeRun:
                 "treesight.billing.accounting.finalize_run",
                 side_effect=ValueError("db error"),
             ),
+            patch("treesight.billing.accounting.record_run_terminal_status") as terminal_status,
             patch("treesight.pipeline.concurrency.release_admission_slot") as release_mock,
         ):
             with pytest.raises(ValueError, match="db error"):
                 finalize_run_failed({"org_id": "org-1", "instance_id": "inst-1"})
+        terminal_status.assert_called_once_with(org_id="org-1", instance_id="inst-1", status="failed")
         release_mock.assert_called_once_with("inst-1")
 
 

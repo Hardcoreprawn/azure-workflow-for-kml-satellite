@@ -1464,6 +1464,35 @@ class TestAnalysisSubmissionRoutes:
 
         assert result is None
 
+    def test_expired_prior_ticket_is_not_reusable(self):
+        from blueprints.pipeline.submission import _load_prior_ticket_for_user
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+
+        ticket = {
+            "user_id": "user-123",
+            "org_id": "org-123",
+            "created_at": (datetime.now(UTC) - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+        }
+        with patch("treesight.storage.client.BlobStorageClient") as storage_cls:
+            storage_cls.return_value.download_json.return_value = ticket
+            result = _load_prior_ticket_for_user("user-123", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+        assert result is None
+
+    def test_fresh_prior_ticket_remains_reusable(self):
+        from blueprints.pipeline.submission import _load_prior_ticket_for_user
+
+        ticket = {
+            "user_id": "user-123",
+            "org_id": "org-123",
+            "created_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+        }
+        with patch("treesight.storage.client.BlobStorageClient") as storage_cls:
+            storage_cls.return_value.download_json.return_value = ticket
+            result = _load_prior_ticket_for_user("user-123", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+        assert result == ticket
+
     def test_prior_submission_retry_after_history_outage_keeps_reservation(self):
         from blueprints.pipeline.submission import _submit_analysis_request
 
@@ -1773,6 +1802,19 @@ class TestBlobTriggerIngress:
         }
         return event
 
+    def test_api_blob_with_user_ticket_missing_org_does_not_start(self):
+        from blueprints.pipeline.blob_trigger import _process_blob_trigger
+
+        sub_id = "550e8400-e29b-41d4-a716-446655440000"
+        client = _FakeDurableClient()
+        event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-no-org")
+
+        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
+            mock_storage_cls.return_value.download_json.return_value = {"user_id": "user-abc"}
+            asyncio.run(_process_blob_trigger(event, client))
+
+        assert client.calls == []
+
     def test_blob_trigger_processes_analysis_prefix_blobs(self):
         """After event-driven unification, blob_trigger processes ALL blobs."""
         from blueprints.pipeline.blob_trigger import _process_blob_trigger
@@ -1781,8 +1823,12 @@ class TestBlobTriggerIngress:
         client = _FakeDurableClient()
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-analysis")
 
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+        ):
             mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
                 "user_id": "user-abc",
                 "provider_name": "planetary_computer",
                 "created_at": "2026-04-05T15:11:00Z",
@@ -1794,6 +1840,7 @@ class TestBlobTriggerIngress:
         # Uses submission_id (UUID) from blob path, not event.id
         assert client.calls[0]["instance_id"] == sub_id
         assert client.calls[0]["client_input"]["blob_name"] == f"analysis/{sub_id}.kml"
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
 
     def test_duplicate_completed_analysis_does_not_start_new_generation(self):
         """A redelivered API event must preserve the existing Durable instance."""
@@ -1809,12 +1856,19 @@ class TestBlobTriggerIngress:
         client = _HistoryDurableClient({sub_id: status})
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-duplicate")
 
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
-            mock_storage_cls.return_value.download_json.return_value = {"user_id": "user-abc"}
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-abc",
+            }
             mock_storage_cls.return_value.create_json_if_absent.return_value = False
             asyncio.run(_process_blob_trigger(event, client))
 
         assert client.calls == []
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
 
     def test_concurrent_duplicate_reuses_instance_after_atomic_start_conflict(self):
         """A start race must resolve to the instance that won Durable admission."""
@@ -1830,11 +1884,21 @@ class TestBlobTriggerIngress:
         client = _RacingDurableClient({sub_id: status})
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-race")
 
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
-            mock_storage_cls.return_value.download_json.return_value = {"user_id": "user-abc"}
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+            patch("treesight.billing.accounting.release_run_claim", create=True) as release_claim,
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-abc",
+                "tier": "pro",
+            }
             asyncio.run(_process_blob_trigger(event, client))
 
         assert client.calls == []
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
+        release_claim.assert_not_called()
 
     def test_atomic_marker_winner_is_required_before_start(self):
         """A duplicate with no Durable status still loses to the marker winner."""
@@ -1844,14 +1908,81 @@ class TestBlobTriggerIngress:
         client = _HistoryDurableClient({})
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-marker-duplicate")
 
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
-            mock_storage_cls.return_value.download_json.return_value = {"user_id": "user-abc"}
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-abc",
+            }
             mock_storage_cls.return_value.create_json_if_absent.return_value = False
             mock_storage_cls.return_value.delete_blob_if_older_than.return_value = False
             with pytest.raises(RuntimeError, match="admission marker is pending"):
                 asyncio.run(_process_blob_trigger(event, client))
 
         assert client.calls == []
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
+
+    def test_expired_reservation_blocks_late_api_blob_event(self):
+        """An expired ticket cannot start orchestration after cleanup refunds its reservation."""
+        from copy import deepcopy
+
+        from blueprints.pipeline.blob_trigger import _process_blob_trigger
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+
+        now = datetime(2026, 4, 5, tzinfo=UTC)
+        sub_id = "550e8400-e29b-41d4-a716-446655440000"
+        org = {
+            "id": "org-123",
+            "org_id": "org-123",
+            "members": [{"user_id": "user-123", "role": "owner"}],
+            "usage": {
+                "period_start": "2026-04-01T00:00:00+00:00",
+                "period_end": "2026-05-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    sub_id: {
+                        "user_id": "user-123",
+                        "parcel_count": 1,
+                        "is_eudr": False,
+                        "ts": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"user-123": 1},
+            },
+        }
+
+        def read_org(_container, _item_id, _partition_key):
+            return deepcopy(org), "etag-1"
+
+        def replace_org(_container, updated_org, *, etag):
+            assert etag == "etag-1"
+            org.clear()
+            org.update(updated_org)
+            return updated_org
+
+        client = _FakeDurableClient()
+        event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-late")
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.storage.cosmos.read_item_with_etag", side_effect=read_org),
+            patch("treesight.storage.cosmos.replace_item_with_etag", side_effect=replace_org),
+            patch("treesight.billing.accounting._now", return_value=now),
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-123",
+                "created_at": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+            }
+            asyncio.run(_process_blob_trigger(event, client))
+
+        assert client.calls == []
+        assert org["usage"]["runs_reserved"] == 0
+        assert org["usage"]["runs_refunded"] == 1
 
     def test_start_failure_preserves_original_error_when_status_is_unavailable(self):
         """A transport failure must not be rewritten as duplicate delivery."""
@@ -1861,11 +1992,79 @@ class TestBlobTriggerIngress:
         client = _UncertainDurableClient()
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-uncertain")
 
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
-            mock_storage_cls.return_value.download_json.return_value = {"user_id": "user-abc"}
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+            patch("treesight.billing.accounting.release_run_claim", create=True) as release_claim,
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-abc",
+                "tier": "pro",
+            }
             mock_storage_cls.return_value.create_json_if_absent.return_value = True
             with pytest.raises(RuntimeError, match="start unavailable"):
                 asyncio.run(_process_blob_trigger(event, client))
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
+        release_claim.assert_not_called()
+
+    def test_start_failure_with_confirmed_missing_status_releases_reservation_claim(self):
+        """Only a successful empty status lookup proves the claim can be released."""
+        from blueprints.pipeline.blob_trigger import _process_blob_trigger
+
+        class StartFailureWithoutInstance(_FakeDurableClient):
+            async def start_new(self, name: str, instance_id: str, client_input: dict[str, object]) -> str:
+                del name, instance_id, client_input
+                raise RuntimeError("start unavailable")
+
+        sub_id = "550e8400-e29b-41d4-a716-446655440000"
+        client = StartFailureWithoutInstance()
+        event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-not-started")
+
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+            patch("treesight.billing.accounting.release_run_claim", create=True) as release_claim,
+            pytest.raises(RuntimeError, match="start unavailable"),
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-abc",
+                "tier": "pro",
+            }
+            mock_storage_cls.return_value.create_json_if_absent.return_value = True
+            asyncio.run(_process_blob_trigger(event, client))
+
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
+        release_claim.assert_called_once_with(org_id="org-123", instance_id=sub_id)
+
+    def test_marker_cleanup_failure_still_releases_confirmed_unstarted_claim(self):
+        from blueprints.pipeline.blob_trigger import _process_blob_trigger
+
+        class StartFailureWithoutInstance(_FakeDurableClient):
+            async def start_new(self, name: str, instance_id: str, client_input: dict[str, object]) -> str:
+                del name, instance_id, client_input
+                raise RuntimeError("start unavailable")
+
+        sub_id = "550e8400-e29b-41d4-a716-446655440000"
+        event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-cleanup-failed")
+        client = StartFailureWithoutInstance()
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+            patch("treesight.billing.accounting.release_run_claim", create=True) as release_claim,
+            pytest.raises(RuntimeError, match="start unavailable"),
+        ):
+            mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-123",
+                "user_id": "user-abc",
+            }
+            mock_storage_cls.return_value.create_json_if_absent.return_value = True
+            mock_storage_cls.return_value.delete_blob.side_effect = OSError("marker store unavailable")
+            asyncio.run(_process_blob_trigger(event, client))
+
+        claim_run.assert_called_once_with(org_id="org-123", instance_id=sub_id)
+        release_claim.assert_called_once_with(org_id="org-123", instance_id=sub_id)
 
     def test_blob_trigger_enriches_from_ticket(self):
         """Blob trigger reads ticket blob for user metadata."""
@@ -1876,12 +2075,14 @@ class TestBlobTriggerIngress:
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-1")
 
         ticket = {
+            "org_id": "org-xyz",
             "user_id": "user-xyz",
             "provider_name": "planetary_computer",
             "created_at": "2026-04-05T15:00:00Z",
         }
         with (
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
             patch(
                 "blueprints.pipeline.blob_trigger.get_effective_subscription",
                 return_value={"tier": "pro", "status": "active"},
@@ -1890,6 +2091,7 @@ class TestBlobTriggerIngress:
             mock_storage_cls.return_value.download_json.return_value = ticket
             asyncio.run(_process_blob_trigger(event, client))
 
+        claim_run.assert_called_once_with(org_id="org-xyz", instance_id=sub_id)
         orch_input = client.calls[0]["client_input"]
         assert orch_input["user_id"] == "user-xyz"
         assert orch_input["provider_name"] == "planetary_computer"
@@ -1930,6 +2132,7 @@ class TestBlobTriggerIngress:
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-pre")
 
         ticket = {
+            "org_id": "org-pre",
             "user_id": "user-pre",
             "tier": "pro",
             "cadence": "monthly",
@@ -1937,11 +2140,15 @@ class TestBlobTriggerIngress:
             "provider_name": "planetary_computer",
             "created_at": "2026-04-05T15:00:00Z",
         }
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+        ):
             mock_storage_cls.return_value.download_json.return_value = ticket
             # No billing mock — should NOT be called
             asyncio.run(_process_blob_trigger(event, client))
 
+        claim_run.assert_called_once_with(org_id="org-pre", instance_id=sub_id)
         orch_input = client.calls[0]["client_input"]
         assert orch_input["user_id"] == "user-pre"
         assert orch_input["tier"] == "pro"
@@ -2037,9 +2244,10 @@ class TestBlobTriggerIngress:
         sub_id = "12345678-1234-1234-1234-123456789012"
         event = self._make_blob_event(f"analysis/{sub_id}.kml", "evt-free")
 
-        ticket = {"user_id": "free-user", "created_at": "2026-04-05T15:00:00Z"}
+        ticket = {"org_id": "org-free", "user_id": "free-user", "created_at": "2026-04-05T15:00:00Z"}
         with (
             patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
             patch(
                 "blueprints.pipeline.blob_trigger.get_effective_subscription",
                 return_value={"tier": "free", "status": "none"},
@@ -2048,6 +2256,7 @@ class TestBlobTriggerIngress:
             mock_storage_cls.return_value.download_json.return_value = ticket
             asyncio.run(_process_blob_trigger(event, client))
 
+        claim_run.assert_called_once_with(org_id="org-free", instance_id=sub_id)
         orch_input = client.calls[0]["client_input"]
         assert orch_input["tier"] == "free"
         assert orch_input["cadence"] == "seasonal"
@@ -2068,8 +2277,12 @@ class TestBlobTriggerIngress:
             "contentType": "application/vnd.google-earth.kmz",
         }
 
-        with patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls:
+        with (
+            patch("treesight.storage.client.BlobStorageClient") as mock_storage_cls,
+            patch("treesight.billing.accounting.claim_run", return_value=True) as claim_run,
+        ):
             mock_storage_cls.return_value.download_json.return_value = {
+                "org_id": "org-kmz",
                 "user_id": "user-kmz",
                 "created_at": "2026-04-05T15:11:00Z",
             }
@@ -2077,6 +2290,7 @@ class TestBlobTriggerIngress:
 
         assert len(client.calls) == 1
         assert client.calls[0]["client_input"]["blob_name"] == f"analysis/{sub_id}.kmz"
+        claim_run.assert_called_once_with(org_id="org-kmz", instance_id=sub_id)
 
 
 class TestDeriveInstanceId:

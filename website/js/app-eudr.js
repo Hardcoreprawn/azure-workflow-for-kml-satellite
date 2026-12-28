@@ -19,6 +19,7 @@
   var _onVerificationChange = null;
   var _billingSnapshot = null;
   var _periodRefreshTimer = null;
+  var _usageGeneration = 0;
 
   function init(deps) {
     _apiFetch    = deps.apiFetch    || _apiFetch;
@@ -99,28 +100,45 @@
     if (planNoteEl) planNoteEl.textContent = 'Billing status unavailable';
   }
 
-  async function refreshBillingSnapshot() {
+  function isCurrentUsageGeneration(generation) {
+    return generation === _usageGeneration;
+  }
+
+  function setUsageUnavailableForGeneration(generation) {
+    if (!isCurrentUsageGeneration(generation)) return;
     setBillingSnapshot(null);
+    if (isCurrentUsageGeneration(generation)) setUsageUnavailable();
+  }
+
+  async function refreshBillingSnapshot(generation) {
+    if (!isCurrentUsageGeneration(generation)) return null;
+    setBillingSnapshot(null);
+    if (!isCurrentUsageGeneration(generation)) return null;
     try {
       var billingRes = await _apiFetch('/api/eudr/billing');
+      if (!isCurrentUsageGeneration(generation)) return null;
       if (!billingRes.ok) return;
-      _billingSnapshot = await billingRes.json();
+      var billingSnapshot = await billingRes.json();
+      if (!isCurrentUsageGeneration(generation)) return null;
+      _billingSnapshot = billingSnapshot;
+      return billingSnapshot;
     } catch (_err) {
       // Billing snapshot is best-effort and should not block usage rendering.
+      return null;
     }
   }
 
   async function loadUsage() {
+    var generation = ++_usageGeneration;
     try {
       if (_getApiReady) await _getApiReady();
     } catch (e) {
-      setBillingSnapshot(null);
-      setUsageUnavailable();
+      setUsageUnavailableForGeneration(generation);
       return;
     }
+    if (!isCurrentUsageGeneration(generation)) return;
     if (!_getAccount || !_getAccount()) {
-      setBillingSnapshot(null);
-      setUsageUnavailable();
+      setUsageUnavailableForGeneration(generation);
       return;
     }
 
@@ -133,38 +151,41 @@
 
     try {
       // Billing snapshot confirms that this org is in the no-charge pilot.
-      await refreshBillingSnapshot();
+      var billingSnapshot = await refreshBillingSnapshot(generation);
+      if (!isCurrentUsageGeneration(generation)) return;
 
       var res = await _apiFetch('/api/eudr/usage');
+      if (!isCurrentUsageGeneration(generation)) return;
       if (!res.ok) {
-        setBillingSnapshot(null);
-        setUsageUnavailable();
+        setUsageUnavailableForGeneration(generation);
         return;
       }
       var data = await res.json();
+      if (!isCurrentUsageGeneration(generation)) return;
       var cur = data.current || {};
       var periodParcelsUsed = cur.periodParcelsUsed;
       var tariffIncludedParcels = cur.includedParcels;
-      var billingPeriodEnd = _billingSnapshot ? Date.parse(_billingSnapshot.period_end) : NaN;
+      var billingPeriodEnd = billingSnapshot ? Date.parse(billingSnapshot.period_end) : NaN;
       var isNoChargePilot = Boolean(
-        _billingSnapshot && _billingSnapshot.org_id && _billingSnapshot.period_start && _billingSnapshot.period_end &&
-        _billingSnapshot.billing_mode === 'free_pilot' &&
-        _billingSnapshot.chargeable === false && cur.billingMode === 'free_pilot' &&
-        cur.chargeable === false && cur.orgId === _billingSnapshot.org_id &&
-        cur.periodStart === _billingSnapshot.period_start && cur.periodEnd === _billingSnapshot.period_end &&
+        billingSnapshot && billingSnapshot.org_id && billingSnapshot.period_start && billingSnapshot.period_end &&
+        billingSnapshot.billing_mode === 'free_pilot' &&
+        billingSnapshot.chargeable === false && cur.billingMode === 'free_pilot' &&
+        cur.chargeable === false && cur.orgId === billingSnapshot.org_id &&
+        cur.periodStart === billingSnapshot.period_start && cur.periodEnd === billingSnapshot.period_end &&
         Number.isFinite(periodParcelsUsed) && periodParcelsUsed >= 0 &&
         Number.isFinite(tariffIncludedParcels) && tariffIncludedParcels >= 0 &&
         Number.isFinite(billingPeriodEnd) && billingPeriodEnd > Date.now()
       );
       var pilotBilling = isNoChargePilot
-        ? Object.assign({}, _billingSnapshot, {
+        ? Object.assign({}, billingSnapshot, {
           period_parcels_used: periodParcelsUsed,
           included_parcels: tariffIncludedParcels,
           usage_verified: true,
         })
         : null;
       setBillingSnapshot(pilotBilling);
-      if (isNoChargePilot) schedulePeriodRefresh(_billingSnapshot.period_end);
+      if (!isCurrentUsageGeneration(generation)) return;
+      if (isNoChargePilot) schedulePeriodRefresh(billingSnapshot.period_end);
       var planNoteEl = document.getElementById('app-hero-plan-note');
       if (planNoteEl) {
         planNoteEl.textContent = isNoChargePilot ? 'Free pilot · no charges' : 'Billing status unavailable';
@@ -211,9 +232,9 @@
         historyListEl.textContent = 'No usage history yet.';
       }
     } catch (e) {
+      if (!isCurrentUsageGeneration(generation)) return;
       console.warn('EUDR usage load error:', e);
-      setBillingSnapshot(null);
-      setUsageUnavailable();
+      setUsageUnavailableForGeneration(generation);
     }
   }
 

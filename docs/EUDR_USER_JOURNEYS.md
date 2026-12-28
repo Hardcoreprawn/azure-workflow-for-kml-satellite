@@ -193,8 +193,8 @@ it?
 | **Job** | "I need to know what this costs, manage my subscription, understand per-parcel billing, and get invoices for my finance team." |
 | **Current state** | N/A — this is SaaS-specific. |
 | **Canopex today** | ✅ Free EUDR pilot with org-pool monthly quotas. ✅ Local shadow overage estimate for the proposed 10-parcel tariff inclusion and graduated rates; it excludes the proposed £49 monthly base. ✅ No payment method, subscription, invoice, or collection during the pilot. |
-| **Gap 1** | 🟡 **No cost estimator in the UI.** Before running an assessment with 50 parcels, the officer should see "This will use 50 parcel credits, estimated cost: £X." The preflight panel shows parcel count but not cost. |
-| **Gap 2** | 🟡 **No usage dashboard.** "How many parcels have I assessed this month? What's my bill so far? Am I approaching a volume tier break?" |
+| **Gap 1** | 🟡 **No full-cost estimate.** Preflight shows a graduated overage shadow estimate, but excludes the proposed £49 monthly base and is not a quote. |
+| **Gap 2** | 🟡 **No bill or finance export during the pilot.** The dashboard shows current quota and tariff usage, but the free pilot collects no payment and issues no invoice. |
 | **Gap 3** | 🟢 **No annual billing option.** Enterprise customers prefer annual contracts with upfront payment for budget certainty. |
 | **Priority** | Gap 1 is MEDIUM (reduces billing surprises). Gaps 2-3 are LOW. |
 

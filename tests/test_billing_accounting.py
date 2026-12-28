@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -472,6 +472,137 @@ class TestReserveRunRejections:
 
 
 class TestPeriodRollover:
+    def test_record_terminal_status_updates_claimed_reservation(self):
+        from treesight.billing.accounting import record_run_terminal_status
+
+        org = _org(
+            usage={
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-terminal": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": True,
+                        "ts": "2026-06-10T00:00:00+00:00",
+                        "claimed": True,
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        state, read, replace = _stub_storage(org)
+
+        with patch(_READ_ETAG, side_effect=read), patch(_REPLACE_ETAG, side_effect=replace):
+            assert record_run_terminal_status(org_id="org-1", instance_id="inst-terminal", status="completed") is True
+
+        assert org["usage"]["reservations"]["inst-terminal"]["terminal_status"] == "completed"
+        assert state["replace_calls"] == 1
+
+    def test_expired_terminal_reservations_reconcile_completed_and_failed_work(self):
+        from treesight.billing.accounting import _expire_orphaned_reservations
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+
+        now = datetime(2026, 6, 15, tzinfo=UTC)
+        usage = {
+            "runs_reserved": 2,
+            "runs_completed": 0,
+            "eudr_runs_completed": 0,
+            "runs_refunded": 0,
+            "reservations": {
+                "completed": {
+                    "user_id": "u-pro",
+                    "parcel_count": 1,
+                    "is_eudr": True,
+                    "ts": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+                    "claimed": True,
+                    "terminal_status": "completed",
+                },
+                "failed": {
+                    "user_id": "u-pro",
+                    "parcel_count": 1,
+                    "is_eudr": False,
+                    "ts": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+                    "claimed": True,
+                    "terminal_status": "failed",
+                },
+            },
+            "finalized_instance_ids": [],
+            "member_used": {"u-pro": 2},
+        }
+
+        _expire_orphaned_reservations(usage, now)
+
+        assert usage["runs_reserved"] == 0
+        assert usage["runs_completed"] == 1
+        assert usage["eudr_runs_completed"] == 1
+        assert usage["runs_refunded"] == 1
+        assert usage["member_used"]["u-pro"] == 1
+        assert usage["reservations"] == {}
+        assert set(usage["finalized_instance_ids"]) == {"completed", "failed"}
+
+    def test_expiry_winning_etag_conflict_prevents_claim(self):
+        from copy import deepcopy
+
+        from treesight.billing.accounting import _expire_orphaned_reservations, claim_run
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+        from treesight.storage.cosmos import EtagPreconditionFailedError
+
+        now = datetime(2026, 6, 15, tzinfo=UTC)
+        org = _org(
+            usage={
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-race": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": False,
+                        "ts": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        version = 1
+        conflict_injected = False
+
+        def read_org(_container, _item_id, _pk):
+            return deepcopy(org), f"etag-{version}"
+
+        def replace_org(_container, item, *, etag):
+            nonlocal version, conflict_injected
+            if not conflict_injected:
+                assert etag == "etag-1"
+                _expire_orphaned_reservations(org["usage"], now)
+                version = 2
+                conflict_injected = True
+                raise EtagPreconditionFailedError("expiry won the ETag race")
+            assert etag == "etag-2"
+            org.clear()
+            org.update(item)
+            return item
+
+        with (
+            patch(_READ_ETAG, side_effect=read_org),
+            patch(_REPLACE_ETAG, side_effect=replace_org),
+            patch("treesight.billing.accounting._now", return_value=now),
+        ):
+            assert claim_run(org_id="org-1", instance_id="inst-race") is False
+
+        assert conflict_injected is True
+        assert org["usage"]["reservations"] == {}
+        assert org["usage"]["runs_reserved"] == 0
+        assert org["usage"]["runs_refunded"] == 1
+
     def test_rollover_expires_old_orphans_but_preserves_recent_inflight_work(self):
         now = datetime(2026, 12, 28, tzinfo=UTC)
         stale_reservations = {
@@ -573,6 +704,136 @@ class TestPeriodRollover:
         history = org["usage_history"]
         assert len(history) == 1
         assert history[0]["runs_completed"] == 49
+
+    def test_release_run_claim_clears_only_the_claim_with_etag(self):
+        from treesight.billing.accounting import _expire_orphaned_reservations, claim_run, release_run_claim
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+
+        org = _org(
+            usage={
+                "period_start": "2026-04-01T00:00:00+00:00",
+                "period_end": "2026-05-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-start-failed": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": False,
+                        "ts": "2026-04-10T00:00:00+00:00",
+                        "claimed": True,
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        state, read, replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+        ):
+            assert release_run_claim(org_id="org-1", instance_id="inst-start-failed") is True
+
+        reservation = org["usage"]["reservations"]["inst-start-failed"]
+        assert "claimed" not in reservation
+        assert org["usage"]["runs_reserved"] == 1
+        assert org["usage"]["runs_refunded"] == 0
+        assert state["replace_calls"] == 1
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch(
+                "treesight.billing.accounting._now",
+                return_value=datetime(2026, 4, 10, tzinfo=UTC),
+            ),
+        ):
+            assert claim_run(org_id="org-1", instance_id="inst-start-failed") is True
+            assert release_run_claim(org_id="org-1", instance_id="inst-start-failed") is True
+
+        _expire_orphaned_reservations(
+            org["usage"],
+            datetime(2026, 4, 10, tzinfo=UTC) + timedelta(days=RESERVATION_RETENTION_DAYS + 1),
+        )
+        assert org["usage"]["reservations"] == {}
+        assert org["usage"]["runs_reserved"] == 0
+        assert org["usage"]["runs_refunded"] == 1
+        assert org["usage"]["member_used"]["u-pro"] == 0
+        assert state["replace_calls"] == 3
+
+    def test_claimed_historical_reservation_survives_expiry_and_finalizes(self):
+        from treesight.billing.accounting import claim_run
+        from treesight.constants import RESERVATION_RETENTION_DAYS
+
+        claim_time = datetime(2026, 5, 31, tzinfo=UTC)
+        cleanup_time = claim_time + timedelta(days=RESERVATION_RETENTION_DAYS + 32)
+        org = _org(
+            members=[{"user_id": "u-pro", "role": "owner"}],
+            usage={
+                "period_start": "2026-05-01T00:00:00+00:00",
+                "period_end": "2026-06-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {},
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            },
+        )
+        org["usage_history"] = [
+            {
+                "period_start": "2026-04-01T00:00:00+00:00",
+                "period_end": "2026-05-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-claimed": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": True,
+                        "ts": (claim_time - timedelta(days=1)).isoformat(),
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        ]
+        _state, _read, _replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(_GET_SUB, return_value=_sub("pro")),
+            patch("treesight.billing.accounting._now", return_value=claim_time),
+        ):
+            assert claim_run(org_id="org-1", instance_id="inst-claimed") is True
+            assert claim_run(org_id="org-1", instance_id="inst-claimed") is True
+
+        with (
+            patch(_READ_ETAG, side_effect=_read),
+            patch(_REPLACE_ETAG, side_effect=_replace),
+            patch(_GET_SUB, return_value=_sub("pro")),
+            patch("treesight.billing.accounting._now", return_value=cleanup_time),
+        ):
+            reserve_run(
+                org_id="org-1",
+                user_id="u-pro",
+                parcel_count=1,
+                is_eudr=False,
+                instance_id="inst-current",
+            )
+            finalize_run(org_id="org-1", instance_id="inst-claimed", status="completed")
+
+        archived = org["usage_history"][0]
+        assert archived["runs_completed"] == 1
+        assert archived["eudr_runs_completed"] == 1
+        assert archived["runs_refunded"] == 0
+        assert archived["reservations"] == {}
+        assert "inst-claimed" in archived["finalized_instance_ids"]
 
     def test_history_is_capped_at_twelve(self):
         org = _org(

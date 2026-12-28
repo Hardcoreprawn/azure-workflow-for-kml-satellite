@@ -32,6 +32,10 @@ const context = {{
   console,
 }};
 vm.createContext(context);
+const fixedNow = Date.parse('2026-12-15T12:00:00+00:00');
+context.Date = class extends Date {{
+    static now() {{ return fixedNow; }}
+}};
 vm.runInContext(source, context);
 const profile = {{ enableParcelCostEstimate: true }};
 const billing = {json.dumps(billing)};
