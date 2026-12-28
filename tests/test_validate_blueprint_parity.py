@@ -149,6 +149,9 @@ def test_mutating_probes_use_real_wrappers_without_domain_writes(monkeypatch, mu
         "blueprints.billing._handle_event",
         "treesight.security.billing.save_subscription_emulation",
         "treesight.security.billing.clear_subscription_emulation",
+        "treesight.security.orgs.get_org",
+        "treesight.security.orgs.create_org",
+        "treesight.billing.accounting.reserve_run",
         "blueprints.pipeline.submission.reserve_run",
         "blueprints.pipeline.submission.reserve_admission_slot",
         "blueprints.upload.UploadTokenHandler",
@@ -164,9 +167,12 @@ def test_mutating_probes_use_real_wrappers_without_domain_writes(monkeypatch, mu
         def respond(request):
             route = RouteCheck(request.method, request.url.path)
             handler, parameters = mutation_handlers[route]
+            request_url = str(request.url)
+            if route.key == "POST /api/pipeline-smoke-reservation":
+                request_url = f"https://{LOCAL_SMOKE_HOST}{request.url.path}"
             azure_request = func.HttpRequest(
                 method=request.method,
-                url=str(request.url),
+                url=request_url,
                 headers=dict(request.headers),
                 route_params=parameters,
                 body=request.content,

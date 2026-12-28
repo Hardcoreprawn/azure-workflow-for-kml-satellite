@@ -798,6 +798,23 @@
         "type": "http"
       }
     ],
+    "pipeline_smoke_reservation": [
+      {
+        "authLevel": "FUNCTION",
+        "direction": "IN",
+        "methods": [
+          "POST"
+        ],
+        "name": "req",
+        "route": "pipeline-smoke-reservation",
+        "type": "httpTrigger"
+      },
+      {
+        "direction": "OUT",
+        "name": "$return",
+        "type": "http"
+      }
+    ],
     "monitor_detail_endpoint": [
       {
         "authLevel": "ANONYMOUS",

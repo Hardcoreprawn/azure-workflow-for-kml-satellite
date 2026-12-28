@@ -7,6 +7,7 @@ See blueprints/pipeline.py module docstring for details.
 import json
 import logging
 import re
+import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
@@ -22,12 +23,20 @@ probes_bp = func.Blueprint()
 logger = logging.getLogger(__name__)
 
 _INTERNAL_SMOKE_HOST_RE = re.compile(r"^func-kmlsat-(dev|prd)-orch\..+\.azurecontainerapps\.io$")
+_PIPELINE_SMOKE_USER_ID = "canopex-pipeline-smoke"
+_PIPELINE_SMOKE_ORG_ID = "org-canopex-pipeline-smoke"
 
 
 def _internal_smoke_allowed(req: func.HttpRequest) -> bool:
     """Allow internal smoke checks only on dev/prd orchestrator ingress hosts."""
     hostname = (urlparse(req.url).hostname or "").lower()
     return bool(_INTERNAL_SMOKE_HOST_RE.fullmatch(hostname))
+
+
+def _pipeline_smoke_allowed(req: func.HttpRequest) -> bool:
+    hostname = (urlparse(req.url).hostname or "").lower()
+    match = _INTERNAL_SMOKE_HOST_RE.fullmatch(hostname)
+    return bool(match and match.group(1) == "dev")
 
 
 @probes_bp.route(route="health", methods=["GET", "OPTIONS"], auth_level=func.AuthLevel.ANONYMOUS)
@@ -111,6 +120,84 @@ def internal_smoke(req: func.HttpRequest) -> func.HttpResponse:
         status_code=200,
         mimetype="application/json",
         headers=cors_headers(req),
+    )
+
+
+@bp.route(
+    route="pipeline-smoke-reservation",
+    methods=["POST"],
+    auth_level=func.AuthLevel.FUNCTION,
+)
+def pipeline_smoke_reservation(req: func.HttpRequest) -> func.HttpResponse:
+    """Provision the stable internal org and reserve one deploy-smoke parcel."""
+    if not _pipeline_smoke_allowed(req):
+        return func.HttpResponse(status_code=404)
+
+    try:
+        request_body = req.get_json()
+        instance_id = request_body.get("instance_id") if isinstance(request_body, dict) else None
+        if not isinstance(instance_id, str) or str(uuid.UUID(instance_id)) != instance_id:
+            return func.HttpResponse(status_code=400)
+    except (ValueError, TypeError, AttributeError):
+        return func.HttpResponse(status_code=400)
+
+    from treesight.billing.accounting import QuotaExhaustedError, reserve_run
+    from treesight.security.billing import get_subscription, save_subscription
+    from treesight.security.orgs import create_org, get_org
+
+    try:
+        org = get_org(_PIPELINE_SMOKE_ORG_ID)
+        if org is None:
+            org = create_org(
+                _PIPELINE_SMOKE_USER_ID,
+                name="Canopex deployment smoke",
+                org_id=_PIPELINE_SMOKE_ORG_ID,
+            )
+        members = org.get("members")
+        if (
+            not isinstance(members, list)
+            or len(members) != 1
+            or not isinstance(members[0], dict)
+            or members[0].get("user_id") != _PIPELINE_SMOKE_USER_ID
+        ):
+            logger.error("Pipeline smoke org has unexpected membership org=%s", _PIPELINE_SMOKE_ORG_ID)
+            return func.HttpResponse(status_code=503)
+
+        subscription = get_subscription(_PIPELINE_SMOKE_USER_ID)
+        if subscription.get("stripe_customer_id") or subscription.get("stripe_subscription_id"):
+            logger.error("Pipeline smoke identity has Stripe-backed subscription user=%s", _PIPELINE_SMOKE_USER_ID)
+            return func.HttpResponse(status_code=503)
+        if subscription.get("tier") != "enterprise" or subscription.get("status") != "active":
+            save_subscription(_PIPELINE_SMOKE_USER_ID, {"tier": "enterprise", "status": "active"})
+
+        reservation = reserve_run(
+            org_id=_PIPELINE_SMOKE_ORG_ID,
+            user_id=_PIPELINE_SMOKE_USER_ID,
+            parcel_count=1,
+            is_eudr=False,
+            instance_id=instance_id,
+        )
+    except QuotaExhaustedError:
+        logger.warning("Pipeline smoke org quota exhausted org=%s", _PIPELINE_SMOKE_ORG_ID)
+        return func.HttpResponse(
+            json.dumps({"error": "pipeline_smoke_quota_exhausted"}),
+            status_code=409,
+            mimetype="application/json",
+        )
+    except Exception:
+        logger.exception("Failed to reserve pipeline smoke run org=%s", _PIPELINE_SMOKE_ORG_ID)
+        return func.HttpResponse(status_code=503)
+
+    return func.HttpResponse(
+        json.dumps(
+            {
+                "org_id": reservation.org_id,
+                "user_id": reservation.user_id,
+                "instance_id": reservation.instance_id,
+            }
+        ),
+        status_code=200,
+        mimetype="application/json",
     )
 
 

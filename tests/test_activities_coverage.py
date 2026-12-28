@@ -1138,10 +1138,33 @@ class TestFinalizeRun:
         assert org["usage"]["runs_completed"] == 1
         assert org["usage"]["eudr_runs_completed"] == 1
 
+    def test_terminal_intent_is_recorded_before_finalization(self):
+        from blueprints.pipeline.activities import finalize_run_completed
+
+        calls: list[str] = []
+        with (
+            patch(
+                "treesight.billing.accounting.record_run_terminal_status",
+                side_effect=lambda **_kwargs: calls.append("intent"),
+            ),
+            patch(
+                "treesight.billing.accounting.finalize_run",
+                side_effect=lambda **_kwargs: calls.append("finalize"),
+            ),
+            patch(
+                "treesight.pipeline.concurrency.release_admission_slot",
+                side_effect=lambda _instance_id: calls.append("release"),
+            ),
+        ):
+            finalize_run_completed({"org_id": "org-1", "instance_id": "inst-1"})
+
+        assert calls == ["intent", "finalize", "release"]
+
     def test_finalize_completed_success(self):
         from blueprints.pipeline.activities import finalize_run_completed
 
         with (
+            patch("treesight.billing.accounting.record_run_terminal_status"),
             patch("treesight.billing.accounting.finalize_run") as mock_fn,
             patch("treesight.pipeline.concurrency.release_admission_slot") as release_mock,
         ):
@@ -1171,6 +1194,7 @@ class TestFinalizeRun:
         from blueprints.pipeline.activities import finalize_run_failed
 
         with (
+            patch("treesight.billing.accounting.record_run_terminal_status"),
             patch("treesight.billing.accounting.finalize_run") as mock_fn,
             patch("treesight.pipeline.concurrency.release_admission_slot") as release_mock,
         ):

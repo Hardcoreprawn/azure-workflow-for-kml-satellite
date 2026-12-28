@@ -524,9 +524,9 @@ class TestPeriodRollover:
         assert "inst-terminal" in org["usage"]["finalized_instance_ids"]
         assert state["replace_calls"] == 1
 
-    def test_expired_claim_lease_refunds_and_rejects_late_claim(self):
+    def test_expired_claim_without_terminal_status_remains_reserved(self):
         from treesight.billing.accounting import claim_run
-        from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS
+        from treesight.constants import RESERVATION_RETENTION_DAYS
 
         now = datetime(2026, 6, 15, tzinfo=UTC)
         org = _org(
@@ -541,10 +541,10 @@ class TestPeriodRollover:
                         "user_id": "u-pro",
                         "parcel_count": 1,
                         "is_eudr": True,
-                        "ts": (now - timedelta(days=RESERVATION_CLAIM_LEASE_DAYS + 2)).isoformat(),
+                        "ts": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 2)).isoformat(),
                         "claimed": True,
                         "claim_id": "lost-attempt",
-                        "claimed_at": (now - timedelta(days=RESERVATION_CLAIM_LEASE_DAYS + 1)).isoformat(),
+                        "claimed_at": (now - timedelta(days=RESERVATION_RETENTION_DAYS + 1)).isoformat(),
                     }
                 },
                 "finalized_instance_ids": [],
@@ -560,10 +560,10 @@ class TestPeriodRollover:
         ):
             assert claim_run(org_id="org-1", instance_id="inst-expired-claim", claim_id="late-attempt") is False
 
-        assert org["usage"]["reservations"] == {}
-        assert org["usage"]["runs_reserved"] == 0
-        assert org["usage"]["runs_refunded"] == 1
-        assert org["usage"]["member_used"]["u-pro"] == 0
+        assert "inst-expired-claim" in org["usage"]["reservations"]
+        assert org["usage"]["runs_reserved"] == 1
+        assert org["usage"]["runs_refunded"] == 0
+        assert org["usage"]["member_used"]["u-pro"] == 1
 
     def test_finalized_instance_replay_after_rollover_does_not_reserve_again(self):
         from treesight.billing.accounting import ReservationAlreadyFinalizedError
@@ -965,10 +965,10 @@ class TestPeriodRollover:
 
     def test_claimed_historical_reservation_survives_expiry_and_finalizes(self):
         from treesight.billing.accounting import claim_run
-        from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS
+        from treesight.constants import RESERVATION_RETENTION_DAYS
 
         claim_time = datetime(2026, 5, 31, tzinfo=UTC)
-        cleanup_time = claim_time + timedelta(days=RESERVATION_CLAIM_LEASE_DAYS - 1)
+        cleanup_time = claim_time + timedelta(days=RESERVATION_RETENTION_DAYS + 1)
         org = _org(
             members=[{"user_id": "u-pro", "role": "owner"}],
             usage={

@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS, RESERVATION_RETENTION_DAYS
+from treesight.constants import RESERVATION_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
 
@@ -125,16 +125,7 @@ def _reservation_is_expired(reservation: dict[str, Any], now: datetime) -> bool:
         return False
 
     terminal_status = reservation.get("terminal_status")
-    if reservation.get("claimed") is True and terminal_status not in {"completed", "failed"}:
-        claim_cutoff = now - timedelta(days=RESERVATION_CLAIM_LEASE_DAYS)
-        try:
-            claimed_at = datetime.fromisoformat(str(reservation.get("claimed_at", "")).replace("Z", "+00:00"))
-        except ValueError:
-            claimed_at = reserved_at
-        if claimed_at.tzinfo is None:
-            claimed_at = claimed_at.replace(tzinfo=UTC)
-        return claimed_at < claim_cutoff
-    return True
+    return reservation.get("claimed") is not True or terminal_status in {"completed", "failed"}
 
 
 def _expire_orphaned_reservations(usage: dict[str, Any], now: datetime) -> None:

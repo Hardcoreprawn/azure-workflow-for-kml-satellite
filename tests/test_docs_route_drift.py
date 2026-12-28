@@ -83,6 +83,7 @@ OPERATIONAL_HTTP_ROUTES = {
     "health/deep": ({"GET", "OPTIONS"}, "unauthenticated operational health probe"),
     "internal-health": ({"GET", "OPTIONS"}, "unauthenticated browser warm-up probe"),
     "internal-smoke": ({"GET", "OPTIONS"}, "host-allowlisted deployment smoke probe"),
+    "pipeline-smoke-reservation": ({"POST"}, "function-key-protected dev-only reservation for the fixed smoke org"),
     "ops/dashboard": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
     "ops/users": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
     "ops/users/lookup": ({"GET"}, "OPS_DASHBOARD_KEY bearer"),
@@ -297,7 +298,8 @@ def _assert_openapi_public_contract(bindings: list[dict[str, object]], spec: dic
             f"Operational route /{route} methods drifted from its inventory ({guard}): "
             f"expected {sorted(expected_methods)}, got {sorted(actual_methods)}"
         )
-        assert all(binding.get("authLevel") == "ANONYMOUS" for binding in registered), (
+        expected_auth_level = "FUNCTION" if route == "pipeline-smoke-reservation" else "ANONYMOUS"
+        assert all(binding.get("authLevel") == expected_auth_level for binding in registered), (
             f"Operational route /{route} platform auth changed; review its application guard explicitly"
         )
 

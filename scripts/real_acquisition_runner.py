@@ -74,7 +74,9 @@ from e2e_local import (
 )
 from simulate_upload import DEFAULT_CONTAINER, fire_event_grid, upload_kml
 
+from treesight.billing.accounting import finalize_run, reserve_run
 from treesight.constants import LOCAL_AUDIT_MAX_ARTIFACT_BYTES
+from treesight.parsers.lxml_parser import parse_kml_lxml
 
 SCENARIOS_DIR = REPO_ROOT / "tests" / "fixtures" / "eudr_scenarios"
 OUTPUT_DIR = REPO_ROOT / ".real-acquisition-output"
@@ -85,6 +87,7 @@ FUNC_HOST_LOG_PATH = REPO_ROOT / ".real-acquisition-func-host.log"
 _RUNNER_TIER = "enterprise"
 _RUNNER_USER_ID = "real-acquisition-runner"
 _RUNNER_FRAME_CONCURRENCY = "1"
+logger = logging.getLogger(__name__)
 
 DEFAULT_FORMATS = ("eudr-pdf", "eudr-geojson", "eudr-csv")
 
@@ -96,6 +99,24 @@ _REVIEW_CHECKLIST = (
     "AI narrative is coherent and non-contradictory",
     "eudr-pdf, eudr-geojson, eudr-csv exports open cleanly",
 )
+
+
+def _new_instance_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _parcel_count(fixture: Path) -> int:
+    features = parse_kml_lxml(fixture.read_bytes(), source_file=fixture.name)
+    if not features:
+        raise ValueError(f"Fixture contains no polygon parcels: {fixture}")
+    return len(features)
+
+
+def _refund_unpublished_reservation(org_id: str, instance_id: str) -> None:
+    try:
+        finalize_run(org_id=org_id, instance_id=instance_id, status="failed")
+    except Exception:
+        logger.exception("Failed to release reservation after setup failure instance=%s", instance_id)
 
 
 def _build_run_summary(status_payload: dict[str, Any]) -> dict[str, Any]:
@@ -147,14 +168,20 @@ def _prepare_local_ownership() -> str:
     return org_id
 
 
-def _persist_pending_run(blob_name: str, content_length: int, org_id: str) -> str:
+def _persist_pending_run(
+    blob_name: str,
+    content_length: int,
+    org_id: str,
+    *,
+    instance_id: str | None = None,
+) -> str:
     """Create genuine pending ownership before publishing this run's Event Grid event."""
     from treesight.models.records import RunRecord
     from treesight.storage.cosmos import get_container
 
     if not org_id.strip():
         raise ValueError("Local runner organisation is required")
-    instance_id = str(uuid.uuid4())
+    instance_id = instance_id or _new_instance_id()
     record = RunRecord(
         submission_id=instance_id,
         instance_id=instance_id,
@@ -329,17 +356,38 @@ def run_fixture(fixture: Path, *, formats: tuple[str, ...], org_id: str) -> bool
     print(f"\n{'─' * 60}")
     print(f"Fixture: {fixture.name}")
 
-    blob_name, blob_url, content_length = upload_kml(fixture, DEFAULT_CONTAINER)
-    instance_id = _persist_pending_run(blob_name, content_length, org_id)
-    # eudr_mode=True: these are EUDR commodity scenarios (#1379) — without it,
-    # blob_trigger never sets eudr_mode on the orchestrator input, so the
-    # WorldCover/WDPA enrichment phase (the actual EUDR evidence) is skipped
-    # entirely and every parcel comes back "insufficient_evidence".
-    _upload_ticket(
-        blob_name, DEFAULT_CONTAINER, tier=_RUNNER_TIER, user_id=_RUNNER_USER_ID, eudr_mode=True, org_id=org_id
+    instance_id = _new_instance_id()
+    blob_name = fixture.name
+    content_length = fixture.stat().st_size
+    reserve_run(
+        org_id=org_id,
+        user_id=_RUNNER_USER_ID,
+        parcel_count=_parcel_count(fixture),
+        is_eudr=True,
+        instance_id=instance_id,
     )
-
-    fire_event_grid(blob_url, blob_name, content_length, DEFAULT_CONTAINER, event_id=instance_id)
+    try:
+        _persist_pending_run(blob_name, content_length, org_id, instance_id=instance_id)
+        # eudr_mode=True: these are EUDR commodity scenarios (#1379) — without it,
+        # blob_trigger never sets eudr_mode on the orchestrator input, so the
+        # WorldCover/WDPA enrichment phase (the actual EUDR evidence) is skipped.
+        _upload_ticket(
+            blob_name,
+            DEFAULT_CONTAINER,
+            tier=_RUNNER_TIER,
+            user_id=_RUNNER_USER_ID,
+            eudr_mode=True,
+            org_id=org_id,
+        )
+    except Exception:
+        _refund_unpublished_reservation(org_id, instance_id)
+        raise
+    blob_name, blob_url, content_length = upload_kml(fixture, DEFAULT_CONTAINER)
+    try:
+        fire_event_grid(blob_url, blob_name, content_length, DEFAULT_CONTAINER, event_id=instance_id)
+    except RuntimeError:
+        _refund_unpublished_reservation(org_id, instance_id)
+        raise
     print(f"  instance_id: {instance_id}")
     dest_dir = OUTPUT_DIR / fixture.stem / instance_id
 
