@@ -415,19 +415,33 @@ def claim_run(
 
         _ensure_usage_block(org, _now())
         _usage, reservation = _find_usage_for_finalization(org, instance_id)
+        if reservation is not None and reservation.get("terminal_status") in {"completed", "failed"}:
+            finalize_run(
+                org_id=org_id,
+                instance_id=instance_id,
+                status=reservation["terminal_status"],
+            )
+            logger.info("claim_run org=%s instance=%s is terminal; refusing restart", org_id, instance_id)
+            return False
+
         claimed = False
         if reservation is not None:
             current_claim_id = reservation.get("claim_id")
+            current_claim_root_id = reservation.get("claim_root_id")
             currently_claimed = reservation.get("claimed") is True
             claim_is_available = not currently_claimed and not current_claim_id
             claim_is_reentrant = current_claim_id == claim_id
-            claim_is_transferable = bool(previous_claim_id) and current_claim_id == previous_claim_id
+            claim_is_transferable = bool(previous_claim_id) and (
+                current_claim_id == previous_claim_id or current_claim_root_id == previous_claim_id
+            )
             claimed = claim_is_available or claim_is_reentrant or claim_is_transferable
             if claimed:
                 reservation["claimed"] = True
                 reservation["claim_id"] = claim_id
                 if current_claim_id != claim_id:
                     reservation["claimed_at"] = _now().isoformat()
+                if not current_claim_root_id:
+                    reservation["claim_root_id"] = previous_claim_id or claim_id
 
         try:
             replace_item_with_etag("orgs", org, etag=etag)
@@ -471,6 +485,7 @@ def release_run_claim(*, org_id: str, instance_id: str, claim_id: str) -> bool:
             return False
         del reservation["claimed"]
         del reservation["claim_id"]
+        reservation.pop("claim_root_id", None)
         reservation.pop("claimed_at", None)
 
         try:

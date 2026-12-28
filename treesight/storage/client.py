@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, cast
@@ -135,7 +136,7 @@ class BlobStorageClient:
         container: str,
         blob_path: str,
         max_age_seconds: float,
-        data: dict[str, Any],
+        data: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any] | None:
         """Atomically replace an expired JSON marker and return its prior value."""
         blob_path = _safe_blob_path(blob_path)
@@ -152,7 +153,8 @@ class BlobStorageClient:
             prior_value = json.loads(raw)
             if not isinstance(prior_value, dict):
                 return None
-            payload = json.dumps(data, indent=2, default=str).encode("utf-8")
+            replacement = data(prior_value) if callable(data) else data
+            payload = json.dumps(replacement, indent=2, default=str).encode("utf-8")
             blob.upload_blob(
                 payload,
                 overwrite=True,

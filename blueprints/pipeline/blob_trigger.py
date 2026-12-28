@@ -180,6 +180,7 @@ async def _claim_orchestration_marker(
         "instance_id": instance_id,
         "orchestrator": "treesight_orchestrator",
         "claim_id": claim_id,
+        "reservation_claim_root_id": claim_id,
     }
     if marker.create_json_if_absent(DEFAULT_INPUT_CONTAINER, marker_path, marker_data):
         return True, None
@@ -189,16 +190,22 @@ async def _claim_orchestration_marker(
         logger.info("Reused existing orchestration instance=%s", instance_id)
         return False, None
 
+    def replacement_for_expired_marker(previous_marker: dict[str, Any]) -> dict[str, Any]:
+        root_id = previous_marker.get("reservation_claim_root_id")
+        if not isinstance(root_id, str) or not root_id:
+            root_id = previous_marker.get("claim_id")
+        return {**marker_data, "reservation_claim_root_id": root_id or claim_id}
+
     expired_marker = marker.replace_json_if_older_than(
         DEFAULT_INPUT_CONTAINER,
         marker_path,
         ORCHESTRATION_MARKER_MAX_AGE_SECONDS,
-        marker_data,
+        replacement_for_expired_marker,
     )
     if expired_marker is None:
         raise RuntimeError(f"Orchestration admission marker is pending for instance={instance_id}")
-    stored_claim_id = expired_marker.get("claim_id")
-    previous_claim_id = stored_claim_id if isinstance(stored_claim_id, str) else None
+    stored_root_id = expired_marker.get("reservation_claim_root_id") or expired_marker.get("claim_id")
+    previous_claim_id = stored_root_id if isinstance(stored_root_id, str) else None
     logger.info("Reclaimed expired orchestration marker instance=%s", instance_id)
     return True, previous_claim_id
 

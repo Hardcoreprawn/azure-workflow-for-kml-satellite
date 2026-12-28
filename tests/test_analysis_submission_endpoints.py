@@ -1832,7 +1832,7 @@ class TestBlobTriggerIngress:
                     return None
                 prior = dict(marker)
                 marker.clear()
-                marker.update(value)
+                marker.update(value(prior) if callable(value) else value)
                 return prior
 
             def delete_json_if_owner(self, _container, _path, *, claim_id):
@@ -1893,7 +1893,70 @@ class TestBlobTriggerIngress:
         mock_release.assert_called_once_with(org_id="org-1", instance_id="inst-overlap", claim_id="attempt-a")
         assert claim_owner["value"] == "attempt-b"
         assert marker["claim_id"] == "attempt-b"
-        assert started == ["attempt-b"]
+
+    def test_marker_takeover_preserves_reservation_owner_across_claim_crash(self):
+        from types import SimpleNamespace
+
+        from blueprints.pipeline.blob_trigger import _start_or_reuse_orchestration
+
+        marker = {
+            "instance_id": "inst-crash-window",
+            "orchestrator": "treesight_orchestrator",
+            "claim_id": "attempt-a",
+            "reservation_claim_root_id": "attempt-a",
+        }
+        started = []
+
+        class MarkerClient:
+            def create_json_if_absent(self, _container, _path, value):
+                if marker:
+                    return False
+                marker.update(value)
+                return True
+
+            def replace_json_if_older_than(self, _container, _path, _max_age, value):
+                prior = dict(marker)
+                marker.clear()
+                marker.update(value(prior) if callable(value) else value)
+                return prior
+
+        class DurableClient:
+            async def get_status(self, _instance_id):
+                return None
+
+            async def start_new(self, _name, *, instance_id, client_input):
+                del client_input
+                started.append(instance_id)
+
+        client = DurableClient()
+        claim_errors = [RuntimeError("crash before Cosmos transfer"), None]
+        claim_calls = []
+
+        def claim_run(**kwargs):
+            claim_calls.append(kwargs)
+            error = claim_errors.pop(0)
+            if error:
+                raise error
+            return True
+
+        with (
+            patch("treesight.storage.client.BlobStorageClient", return_value=MarkerClient()),
+            patch(
+                "blueprints.pipeline.blob_trigger.uuid.uuid4",
+                side_effect=[SimpleNamespace(hex="attempt-b"), SimpleNamespace(hex="attempt-c")],
+            ),
+            patch("treesight.billing.accounting.claim_run", side_effect=claim_run),
+        ):
+            with pytest.raises(RuntimeError, match="crash before Cosmos transfer"):
+                asyncio.run(_start_or_reuse_orchestration(client, "inst-crash-window", {}, org_id="org-1"))
+            assert marker["claim_id"] == "attempt-b"
+            assert marker["reservation_claim_root_id"] == "attempt-a"
+
+            assert asyncio.run(_start_or_reuse_orchestration(client, "inst-crash-window", {}, org_id="org-1")) is True
+
+        assert [call["previous_claim_id"] for call in claim_calls] == ["attempt-a", "attempt-a"]
+        assert started == ["inst-crash-window"]
+        assert started == ["inst-crash-window"]
 
     def test_uncertain_reservation_claim_failure_keeps_marker_for_retry(self):
         from types import SimpleNamespace

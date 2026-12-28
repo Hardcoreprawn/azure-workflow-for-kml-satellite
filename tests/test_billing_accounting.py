@@ -472,6 +472,58 @@ class TestReserveRunRejections:
 
 
 class TestPeriodRollover:
+    def test_claim_terminal_intent_finalizes_and_rejects_restart(self):
+        from treesight.billing.accounting import claim_run
+
+        now = datetime(2026, 6, 15, tzinfo=UTC)
+        org = _org(
+            usage={
+                "period_start": "2026-06-01T00:00:00+00:00",
+                "period_end": "2026-07-01T00:00:00+00:00",
+                "runs_reserved": 1,
+                "runs_completed": 0,
+                "eudr_runs_completed": 0,
+                "runs_refunded": 0,
+                "reservations": {
+                    "inst-terminal": {
+                        "user_id": "u-pro",
+                        "parcel_count": 1,
+                        "is_eudr": True,
+                        "ts": now.isoformat(),
+                        "claimed": True,
+                        "claim_id": "old-attempt",
+                        "claim_root_id": "old-attempt",
+                        "terminal_status": "completed",
+                    }
+                },
+                "finalized_instance_ids": [],
+                "member_used": {"u-pro": 1},
+            }
+        )
+        state, read, replace = _stub_storage(org)
+
+        with (
+            patch(_READ_ETAG, side_effect=read),
+            patch(_REPLACE_ETAG, side_effect=replace),
+            patch("treesight.billing.accounting._now", return_value=now),
+        ):
+            assert (
+                claim_run(
+                    org_id="org-1",
+                    instance_id="inst-terminal",
+                    claim_id="late-delivery",
+                    previous_claim_id="old-attempt",
+                )
+                is False
+            )
+
+        assert org["usage"]["runs_reserved"] == 0
+        assert org["usage"]["runs_completed"] == 1
+        assert org["usage"]["eudr_runs_completed"] == 1
+        assert org["usage"]["reservations"] == {}
+        assert "inst-terminal" in org["usage"]["finalized_instance_ids"]
+        assert state["replace_calls"] == 1
+
     def test_expired_claim_lease_refunds_and_rejects_late_claim(self):
         from treesight.billing.accounting import claim_run
         from treesight.constants import RESERVATION_CLAIM_LEASE_DAYS
